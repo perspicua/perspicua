@@ -182,8 +182,15 @@ void process_flush_icache_range(void *start, size_t size)
     }
     asm volatile("dsb ish" : : : "memory");
 
-    for (unsigned long a = addr; a < end; a += 64) {
-        asm volatile("ic ivau, %0" : : "r"(a) : "memory");
+    unsigned long ctr;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    // IC IVAU through this alias reaches the user alias only on a PIPT instruction cache.
+    if (((ctr >> 14) & 3) == 3) {
+        for (unsigned long a = addr; a < end; a += 64) {
+            asm volatile("ic ivau, %0" : : "r"(a) : "memory");
+        }
+    } else {
+        asm volatile("ic ialluis" : : : "memory");
     }
     asm volatile("dsb ish" : : : "memory");
     asm volatile("isb");

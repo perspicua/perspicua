@@ -253,8 +253,11 @@ of the lifetime work it helps debug; 10; 11; 6; 16 (on top of 5); 15; 7.
         bounds check and the ldtr/sttr fixups are the only guard against a stray
         kernel access to user memory; the pointer masking blunts speculative
         out-of-bounds reads. Phase 5 item 5 covers the rest of that hardening.
-        read() and write() heap_malloc a kernel buffer for the whole request,
-        up to SYSCALL_MAX_RW_SIZE (4 MB), copy into it and copy out again.
+        read() and write() bounce the whole request, up to
+        SYSCALL_MAX_RW_SIZE (1 MB), through a kernel buffer (the page
+        allocator for a page or more, the heap below), copying in and out.
+        A read whose copy-out fails has still consumed what it took from a
+        pipe or the tty; copying straight into user memory fixes that.
         That bounce is also what lets the tty and the pipe move bytes under
         their spinlocks, so those two keep it until they are restructured;
         the effort rose from S-M with this scope. The assertion is cheap now
