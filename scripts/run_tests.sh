@@ -53,7 +53,7 @@ KERNEL_SUITES=(
     "Spinlock:34"
     "Physical Memory Manager:790"
     "Slab Allocator:70"
-    "Heap Allocator:1237"
+    "Heap Allocator:1238"
     "Heap Properties:16"
     "Timer:21"
     "SD Driver:42"

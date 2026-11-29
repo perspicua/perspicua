@@ -932,5 +932,17 @@ void test_heap(void)
         heap_free(f);
     }
 
+    // Last, since the block it leaves free is too big for fresh_heap() to fill.
+    {
+        unsigned char *p = (unsigned char *)heap_malloc(HEAP_MAX_ALLOC);
+        int ok = p != NULL;
+        if (p) {
+            p[HEAP_MAX_ALLOC - 1] = 0xAB;
+            ok = heap_test_redzone_ok(p);
+            heap_free(p);
+        }
+        TEST_ASSERT("largest allowed alloc is served", ok);
+    }
+
     TEST_SUITE_END("Heap Allocator");
 }

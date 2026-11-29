@@ -14,9 +14,8 @@
 #include "mm/slab.h"
 #include "panic.h"
 
-#define HEAP_SLAB_MAX  1024
-#define HEAP_MAX_ALLOC (8 * 1024 * 1024)
-#define HEAP_ALIGN(x)  (((x) + 15) & ~15UL)
+#define HEAP_SLAB_MAX 1024
+#define HEAP_ALIGN(x) (((x) + 15) & ~15UL)
 
 // magic is checked before size is trusted, so a pointer this heap never returned cannot steer it.
 struct heap_block_header {
@@ -39,6 +38,10 @@ struct heap_block_footer {
 } __attribute__((aligned(16)));
 
 #define HEAP_FOOTER_SIZE sizeof(struct heap_block_footer)
+
+_Static_assert(HEAP_HEADER_SIZE + HEAP_FOOTER_SIZE == 48,
+               "HEAP_MAX_ALLOC assumes 48 bytes of overhead");
+_Static_assert(HEAP_ALIGN(HEAP_MAX_ALLOC) == HEAP_MAX_ALLOC, "HEAP_MAX_ALLOC must stay aligned");
 
 static struct heap_block_header *heap_free_list = NULL;
 static spinlock_t heap_lock = SPINLOCK_INIT;

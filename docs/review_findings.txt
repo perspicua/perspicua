@@ -475,7 +475,7 @@ R5   [DONE] user/apps/ps.c:63   field(blob, "Pid:") finds its value only because
 PART 6 - KERNEL BUGS SEEN ALONG THE WAY  (for the owner; not part of this work)
 ================================================================================
 
-STATUS: all four are resolved.
+STATUS: all five are resolved.
   K1  was the directory vnode test_vfs.c never released (F10); the card is
       clean after a run and run_tests.sh now gates on fsck.fat.
   K2  bad user pointers now return EFAULT (syscall.c, uaccess.S, process.c).
@@ -483,6 +483,8 @@ STATUS: all four are resolved.
   K4  gettimeofday and CLOCK_REALTIME return the wall clock; CLOCK_MONOTONIC
       stays boot-relative.
   K2-K4 are pinned in user/apps/test_syscall.c.
+  K5  HEAP_MAX_ALLOC is now the largest buddy block less the heap's overhead,
+      and test_heap checks that this size is served.
 
 K1   After a full test run the card image has ONE ORPHANED CLUSTER, allocated
      in the FAT and referenced by no directory entry. A fresh image is clean.
@@ -511,7 +513,7 @@ K4   kernel/core/syscall.c:453 and :476   gettimeofday and CLOCK_REALTIME
      return time since boot, while st_mtime is wall-clock (build date plus
      uptime). The comment marks this as planned work.
 
-K5   kernel/mm/heap.c:18 HEAP_MAX_ALLOC is 8 MiB, but pmm.h:10 PMM_MAX_ORDER 10
+K5   [DONE] kernel/mm/heap.c:18 HEAP_MAX_ALLOC is 8 MiB, but pmm.h:10 PMM_MAX_ORDER 10
      caps a contiguous block at 4 MiB, and heap_expand adds a header and footer
      then rounds up to a power of two. heap_malloc of 4 MiB therefore returns
      NULL (seen as ENOMEM from write at exactly 4 MiB), and so does anything

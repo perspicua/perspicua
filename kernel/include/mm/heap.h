@@ -5,6 +5,11 @@
 #ifndef PERSPICUA_MM_HEAP_H
 #define PERSPICUA_MM_HEAP_H
 
+#include "mm/pmm.h"
+
+// The largest request one buddy block holds alongside its 48 bytes of header and footer.
+#define HEAP_MAX_ALLOC ((unsigned long)PAGE_SIZE * (1UL << PMM_MAX_ORDER) - 48)
+
 void heap_init(void);
 
 void *heap_malloc(unsigned long size);
