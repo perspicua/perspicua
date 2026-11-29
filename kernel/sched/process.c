@@ -968,7 +968,6 @@ void process_wait_commit(int pid)
         return;
     }
     if (child->state != PROCESS_STATE_ZOMBIE) {
-        child->stop_reported = 1;
         spin_unlock_irqrestore(&process_table_lock, flags);
         return;
     }
@@ -1034,9 +1033,7 @@ int process_waitpid(int pid, int *status, int options)
             if ((options & WUNTRACED) && !candidate->stop_reported && candidate->main_task
                 && candidate->main_task->state == SCHED_TASK_STOPPED) {
                 int found_pid = (int)candidate->pid;
-                if (!(options & PROCESS_WAIT_PEEK)) {
-                    candidate->stop_reported = 1;
-                }
+                candidate->stop_reported = 1;
                 if (status) {
                     *status = __W_STOPPED | candidate->stop_sig;
                 }

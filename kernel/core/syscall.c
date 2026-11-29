@@ -38,6 +38,7 @@
 
 #ifdef CONFIG_TESTS
 volatile int syscall_test_fail_copy_out;
+void (*volatile syscall_test_copy_out_hook)(void);
 #endif
 
 // Copies a result out once its side effects are done; a failure is EFAULT.
@@ -47,6 +48,11 @@ static int copy_result_out(void *udest, const void *ksrc, size_t n)
     if (syscall_test_fail_copy_out) {
         syscall_test_fail_copy_out = 0;
         return -EFAULT;
+    }
+    void (*hook)(void) = syscall_test_copy_out_hook;
+    if (hook) {
+        syscall_test_copy_out_hook = NULL;
+        hook();
     }
 #endif
     return copy_to_user(udest, ksrc, n) != 0 ? -EFAULT : 0;
@@ -613,7 +619,9 @@ static int64_t waitpid_handler(struct exception_trap_frame *tf)
         if (copy_result_out(ustatus, &kstatus, sizeof(int)) != 0) {
             return -EFAULT;
         }
-        process_wait_commit(res);
+        if (!WIFSTOPPED(kstatus)) {
+            process_wait_commit(res);
+        }
     }
     return res;
 }

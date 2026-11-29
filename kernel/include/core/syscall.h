@@ -19,6 +19,9 @@ void syscall_handle(struct exception_trap_frame *tf);
 #ifdef CONFIG_TESTS
 // Set to make the next result copied out to user memory fail, as a mapping changed under it would.
 extern volatile int syscall_test_fail_copy_out;
+
+// Run once inside the next result copy-out, so a test can change state in that window.
+extern void (*volatile syscall_test_copy_out_hook)(void);
 #endif
 
 #endif // PERSPICUA_CORE_SYSCALL_H

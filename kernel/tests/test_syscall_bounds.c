@@ -14,6 +14,7 @@
 #include "uapi/mman.h"
 #include "uapi/signals.h"
 #include "uapi/syscalls.h"
+#include "uapi/wait.h"
 
 #include "core/syscall.h"
 #include "fs/vfs.h"
@@ -21,6 +22,7 @@
 #include "mm/heap.h"
 #include "mm/mmu.h"
 #include "sched/process.h"
+#include "sched/sched.h"
 
 // Scratch user addresses, mapped into the borrowed pgd below.
 #define USER_RW_VA 0x0000000050000000UL
@@ -35,6 +37,14 @@
 
 // A kernel address a syscall must never accept as a user buffer.
 static char kernel_target[64];
+
+static int racing_child;
+
+static void child_exits_during_copy_out(void)
+{
+    process_table[racing_child]->exit_status = 3;
+    process_table[racing_child]->state = PROCESS_STATE_ZOMBIE;
+}
 
 struct ptr_probe {
     const char *name;
@@ -567,6 +577,33 @@ void test_syscall_bounds(void)
             TEST_ASSERT_EQ("the next waitpid reaps it", test_syscall(SYS_WAITPID, wargs), child);
             TEST_ASSERT_EQ("and returns its status", *(int *)(rw + 512), 7 << 8);
             if (process_table[child]) {
+                process_test_release_slot((uint32_t)child);
+            }
+        }
+    }
+
+    // a child that exits while its stop is being copied out still reports the exit
+    {
+        static struct task stopped_task;
+        int child = process_test_claim_slot();
+        TEST_ASSERT("setup: a stopped child of slot 0", child > 0);
+        if (child > 0) {
+            stopped_task.state = SCHED_TASK_STOPPED;
+            process_table[child]->main_task = &stopped_task;
+            process_table[child]->stop_sig = SIGTSTP;
+            racing_child = child;
+            uint64_t wargs[6] = {(uint64_t)child, USER_RW_VA + 512, WUNTRACED, 0, 0, 0};
+
+            syscall_test_copy_out_hook = child_exits_during_copy_out;
+            TEST_ASSERT_EQ("waitpid reports the stop", test_syscall(SYS_WAITPID, wargs), child);
+            syscall_test_copy_out_hook = NULL;
+            TEST_ASSERT("as a stop", WIFSTOPPED(*(int *)(rw + 512)));
+            TEST_ASSERT("and leaves the exited child to be waited for",
+                        process_table[child] != NULL);
+            TEST_ASSERT_EQ("the next waitpid reaps it", test_syscall(SYS_WAITPID, wargs), child);
+            TEST_ASSERT_EQ("and returns its exit status", *(int *)(rw + 512), 3);
+            if (process_table[child]) {
+                process_table[child]->main_task = NULL;
                 process_test_release_slot((uint32_t)child);
             }
         }
