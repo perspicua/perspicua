@@ -1,10 +1,13 @@
+/*
+ * test.c - The self-test runners: boot-task suites, multi-task suites, then post-init suites.
+ */
+
 #include "test.h"
 
 int tests_passed = 0;
 int tests_failed = 0;
-int _suite_failed = 0;
-
-// run all pre-interrupt tests
+int test_suite_failed = 0;
+int test_suite_passed = 0;
 
 void run_all_tests(void)
 {
@@ -15,8 +18,8 @@ void run_all_tests(void)
     pr_info("test: perspicua kernel test suite\n");
     printk("\n");
 
-    test_types();
     test_string();
+    test_ksym();
     test_spinlock();
     test_pmm();
     test_slab();
@@ -24,16 +27,22 @@ void run_all_tests(void)
     test_heap_props();
     test_timer();
     test_sd();
+    test_mailbox();
     test_mmu();
     test_mmu_user();
     test_vfs();
     test_fat32();
     test_fat32_corrupt();
     test_pipe();
+    test_procfs();
     test_mutex();
+    test_semaphore();
+    test_completion();
+    test_rwsem();
     test_wait();
     test_uaccess();
     test_process();
+    test_elf();
     test_syscall_bounds();
     test_faultinject();
 
@@ -59,6 +68,13 @@ void run_scheduler_tests(void)
 
     test_scheduler();
     test_wait_scheduler();
+    test_semaphore_scheduler();
+    test_completion_scheduler();
+    test_rwsem_scheduler();
+    test_spinlock_scheduler();
+    test_tty_scheduler();
+    test_lockdep_scheduler();
+    test_lockdep_spin();
 
     printk("\n");
 
@@ -76,12 +92,7 @@ void run_scheduler_tests(void)
     printk("\n");
 }
 
-/*
- * run_post_init_tests - Suites that need a live user process to exist.
- *
- * Called after init has been created, so these can target a real PID rather
- * than the boot task's placeholder pid 0.
- */
+// Suites that target a live user process, so they run once init exists.
 void run_post_init_tests(void)
 {
     int pre_passed = tests_passed;

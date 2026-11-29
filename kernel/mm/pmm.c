@@ -9,24 +9,24 @@
 
 #include "stdio.h"
 #include "string.h"
-#include "panic.h"
 
-#include "mm/addr.h"
+#include "uapi/errno.h"
+
 #include "core/lock.h"
 #include "devicetree/fdt.h"
+#include "mm/addr.h"
 #include "mm/failinject.h"
+#include "panic.h"
 
 #define PMM_MAX_RESERVED_RANGES 64
+
+// TCR_EL1.IPS leaves physical addresses at 32 bits, and mmu_init maps 4 GB.
+#define PMM_PHYS_LIMIT 0x100000000UL
 
 #define PMM_PFN_NULL 0xFFFFFFFFU
 
 #define PMM_PAGE_SLAB 0x01U
 
-/*
- * struct pmm_page - Metadata for a single physical 4 KB page.
- *
- * Each page in RAM is represented by one of these in a global array.
- */
 struct pmm_page {
     uint32_t next;
     uint32_t prev;
@@ -49,7 +49,8 @@ unsigned long pmm_metadata_end = 0;
 
 extern char __kernel_end[];
 
-static unsigned long pmm_phys_mem_size = 1024UL * 1024 * 1024;
+static struct pmm_range pmm_ram[PMM_MAX_RAM_RANGES];
+static int pmm_ram_count = 0;
 static unsigned long pmm_num_pages = 0;
 static unsigned long pmm_managed_pages = 0;
 static unsigned long pmm_free_pages_count = 0;
@@ -203,7 +204,6 @@ void pmm_reserve_range(unsigned long phys_start, unsigned long size, const char 
     unsigned long start = phys_start;
     unsigned long end = phys_start + size;
 
-    // Coalesce with existing ranges
     int merged;
     do {
         merged = 0;
@@ -246,23 +246,78 @@ static uint32_t fdt_root_cells(const char *name, uint32_t fallback)
     return fdt32_to_cpu(*(const uint32_t *)prop.value);
 }
 
-/*
- * fdt_memory_size - Total RAM from the devicetree.
- *
- * The width of the address and size fields in `reg` is set by the root node's
- * #address-cells and #size-cells, so the size cannot be read from a fixed
- * index. This board uses 2 and 1; assuming that layout silently misreads any
- * devicetree with 64-bit sizes, where the size's high word lands where the
- * whole size was expected.
- */
-static unsigned long fdt_memory_size(void)
+static unsigned long read_cells(const uint32_t *cells, uint32_t count)
+{
+    unsigned long value = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        value = (value << 32) | fdt32_to_cpu(cells[i]);
+    }
+    return value;
+}
+
+// Field widths come from the root's #address-cells and #size-cells, never a fixed layout.
+int pmm_parse_ram_ranges(const uint32_t *cells, unsigned long bytes, uint32_t addr_cells,
+                         uint32_t size_cells, unsigned long limit, struct pmm_range *out, int max,
+                         unsigned long *ignored)
+{
+    if (addr_cells == 0 || addr_cells > 2 || size_cells == 0 || size_cells > 2) {
+        return -EINVAL;
+    }
+
+    unsigned long entry_bytes = (addr_cells + size_cells) * sizeof(uint32_t);
+    if (bytes == 0 || bytes % entry_bytes != 0) {
+        return -EINVAL;
+    }
+
+    int count = 0;
+    for (unsigned long e = 0; e < bytes / entry_bytes; e++) {
+        const uint32_t *entry = cells + e * (addr_cells + size_cells);
+        unsigned long start = read_cells(entry, addr_cells);
+        unsigned long size = read_cells(entry + addr_cells, size_cells);
+        unsigned long end = start + size;
+
+        if (end < start) {
+            return -EINVAL;
+        }
+        if (end > limit) {
+            unsigned long cut_from = start > limit ? start : limit;
+            if (ignored) {
+                *ignored += end - cut_from;
+            }
+            end = cut_from;
+        }
+
+        start = (start + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1UL);
+        end &= ~(PAGE_SIZE - 1UL);
+        if (start >= end) {
+            continue;
+        }
+
+        int at = count;
+        while (at > 0 && out[at - 1].start > start) {
+            at--;
+        }
+        if ((at > 0 && out[at - 1].end > start) || (at < count && end > out[at].start)) {
+            return -EINVAL;
+        }
+        if (count == max) {
+            return -ENOSPC;
+        }
+
+        for (int i = count; i > at; i--) {
+            out[i] = out[i - 1];
+        }
+        out[at].start = start;
+        out[at].end = end;
+        count++;
+    }
+    return count;
+}
+
+static void fdt_memory_ranges(void)
 {
     uint32_t addr_cells = fdt_root_cells("#address-cells", 2);
     uint32_t size_cells = fdt_root_cells("#size-cells", 1);
-
-    if (addr_cells == 0 || addr_cells > 2 || size_cells == 0 || size_cells > 2) {
-        PANIC("pmm: unsupported devicetree cell layout");
-    }
 
     const uint32_t *mem_node = fdt_find_node_by_path("/memory@0");
     if (!mem_node) {
@@ -273,31 +328,32 @@ static unsigned long fdt_memory_size(void)
     if (fdt_get_property(mem_node, "reg", &reg) != 0) {
         PANIC("pmm: memory node has no reg property");
     }
-    if (reg.size < (addr_cells + size_cells) * sizeof(uint32_t)) {
-        PANIC("pmm: memory reg property is shorter than its cell layout");
+
+    unsigned long ignored = 0;
+    pmm_ram_count =
+        pmm_parse_ram_ranges((const uint32_t *)reg.value, reg.size, addr_cells, size_cells,
+                             PMM_PHYS_LIMIT, pmm_ram, PMM_MAX_RAM_RANGES, &ignored);
+    if (pmm_ram_count < 0) {
+        PANIC("pmm: memory reg property does not describe disjoint RAM");
+    }
+    if (pmm_ram_count == 0) {
+        PANIC("pmm: no RAM reported");
     }
 
-    const uint32_t *cells = (const uint32_t *)reg.value;
-    unsigned long size = 0;
-    for (uint32_t i = 0; i < size_cells; i++) {
-        size = (size << 32) | fdt32_to_cpu(cells[addr_cells + i]);
+    for (int i = 0; i < pmm_ram_count; i++) {
+        pr_info("pmm: RAM 0x%lx-0x%lx (%lu MB)\n", pmm_ram[i].start, pmm_ram[i].end,
+                (pmm_ram[i].end - pmm_ram[i].start) / (1024UL * 1024));
     }
-
-    if (size == 0) {
-        PANIC("pmm: zero memory reported");
+    if (ignored) {
+        pr_warn("pmm: ignoring %lu MB above the 4 GB the kernel maps\n", ignored / (1024UL * 1024));
     }
-    return size;
 }
 
 void pmm_init(void)
 {
-    pmm_phys_mem_size = fdt_memory_size();
-    pr_info("pmm: memory from DTB: %lu MB\n", pmm_phys_mem_size / (1024UL * 1024));
+    fdt_memory_ranges();
 
-    pmm_num_pages = pmm_phys_mem_size / PAGE_SIZE;
-    if (pmm_num_pages == 0) {
-        PANIC("pmm: RAM too small");
-    }
+    pmm_num_pages = pmm_ram[pmm_ram_count - 1].end / PAGE_SIZE;
     if (pmm_num_pages >= PMM_PFN_NULL) {
         PANIC("pmm: more pages than a free-list link can address");
     }
@@ -314,12 +370,18 @@ void pmm_init(void)
 
     pr_info("pmm: metadata: %lu KB at %p\n", array_bytes / 1024, pmm_page_array);
 
-    // Self-reserve: mark kernel and metadata as occupied
     unsigned long usable_start_phys = V2P(usable_start_va);
-    if (usable_start_phys >= pmm_phys_mem_size) {
-        PANIC("pmm: metadata exceeds RAM");
+    if (usable_start_phys >= pmm_ram[0].end) {
+        PANIC("pmm: kernel and metadata overrun the first RAM range");
     }
     pmm_reserve_range(0, usable_start_phys, "kernel+metadata");
+
+    // The gaps between RAM ranges are firmware memory or nothing at all.
+    unsigned long prev_end = 0;
+    for (int i = 0; i < pmm_ram_count; i++) {
+        pmm_reserve_range(prev_end, pmm_ram[i].start - prev_end, "not RAM");
+        prev_end = pmm_ram[i].end;
+    }
 
     for (int i = 0; i <= PMM_MAX_ORDER; i++) {
         pmm_free_lists[i] = PMM_PFN_NULL;
@@ -327,15 +389,12 @@ void pmm_init(void)
 
     memset(pmm_page_array, 0, array_bytes);
 
-    /* Zeroed links would read as pfn 0, a real page, so a stray unlink would
-     * silently corrupt the head of a list instead of tripping the check in
-     * pmm_list_del. */
+    // Not zero: a zero link names pfn 0, a real page, and hides a stray unlink from pmm_list_del.
     for (unsigned long i = 0; i < pmm_num_pages; i++) {
         pmm_page_array[i].next = PMM_PFN_NULL;
         pmm_page_array[i].prev = PMM_PFN_NULL;
     }
 
-    // Distribute non-reserved physical pages into the buddy lists
     unsigned long pfn = 0;
     while (pfn < pmm_num_pages) {
         if (pfn_is_reserved(pfn)) {
@@ -367,9 +426,23 @@ void pmm_init(void)
 #ifdef CONFIG_TESTS
 static struct fail_arming pmm_fail;
 
-void pmm_test_fail_nth(unsigned long n)
+unsigned long pmm_test_fail_nth(unsigned long n)
 {
-    fail_arm(&pmm_fail, n);
+    return fail_arm(&pmm_fail, n);
+}
+
+int pmm_test_free_order(void *ptr)
+{
+    unsigned long pfn = V2P((unsigned long)ptr) / PAGE_SIZE;
+    if (pfn >= pmm_num_pages) {
+        return -1;
+    }
+
+    unsigned long irq = spin_lock_irqsave(&pmm_lock);
+    struct pmm_page *p = pfn_to_page(pfn);
+    int order = p->is_free ? (int)p->order : -1;
+    spin_unlock_irqrestore(&pmm_lock, irq);
+    return order;
 }
 #endif
 
@@ -409,7 +482,6 @@ void *pmm_alloc_pages_nozero(unsigned long count)
     p->is_free = 0;
     pmm_free_pages_count -= (1UL << current_order);
 
-    // Split larger blocks into buddies down to the target order
     while (current_order > target_order) {
         current_order--;
         unsigned long buddy_pfn = pfn + (1UL << current_order);
@@ -425,8 +497,7 @@ void *pmm_alloc_pages_nozero(unsigned long count)
     p->order = (uint8_t)target_order;
     p->refcount = 1;
 
-    // Every page, not just the head: slab_owns answers from whichever page
-    // holds the pointer, and heap_free asks about pointers inside the block.
+    // Every page, not just the head: slab_owns and heap_free ask about pointers inside the block.
     for (unsigned long i = 0; i < (1UL << target_order); i++) {
         pfn_to_page(pfn + i)->flags = 0;
     }
@@ -544,13 +615,7 @@ int pmm_is_managed(void *ptr)
     return pfn < pmm_num_pages && !pfn_is_reserved(pfn);
 }
 
-/*
- * pmm_is_slab - True if ptr falls in a page the slab allocator owns.
- *
- * Answers from the page's metadata, never from its contents: the bytes of a
- * page belong to whoever allocated it and may hold any value, including one
- * that looks like a header.
- */
+// From the page's metadata, never its contents, which belong to whoever allocated it.
 int pmm_is_slab(void *ptr)
 {
     if (!pmm_is_managed(ptr)) {
@@ -605,4 +670,10 @@ unsigned long pmm_get_free_pages(void)
 unsigned long pmm_get_total_pages(void)
 {
     return pmm_managed_pages;
+}
+
+int pmm_get_ram_ranges(const struct pmm_range **ranges)
+{
+    *ranges = pmm_ram;
+    return pmm_ram_count;
 }

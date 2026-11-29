@@ -1,29 +1,21 @@
 /*
- * kdb.c - UART-based Kernel Debugger (KDB).
- *
- * All I/O goes directly to the PL011 UART so the debugger works even when the
- * TTY subsystem is broken.
- *
- * Entry points:
- *   kdb_enter(reason)       -- from arbitrary kernel code
- *   kdb_enter_tf(reason,tf) -- from exception / panic handler
- *
- * Both disable interrupts and block until the user types 'continue'.
+ * kdb.c - Kernel debugger. All I/O goes straight to the PL011, so it works with the tty broken.
  */
 
+#include "debug/backtrace.h"
 #include "debug/kdb.h"
 
-#include <stddef.h>
-
 #include <stdarg.h>
+#include <stddef.h>
 
 #include "stdio.h"
 #include "string.h"
 
 #include "arch/exception.h"
 #include "arch/irq.h"
-#include "core/timer.h"
+
 #include "core/lock.h"
+#include "core/timer.h"
 #include "driver/uart.h"
 #include "mm/pmm.h"
 #include "panic.h"
@@ -38,7 +30,34 @@
 // Trap frame saved on entry (NULL when entered without an exception frame).
 static struct exception_trap_frame *kdb_tf;
 
-// Low-level I/O – bypass the TTY layer so KDB works in broken states
+// A faulting access resumes at the label after it, through the fixup table.
+asm(".pushsection .text\n"
+    ".balign 4\n"
+    ".global kdb_peek\n"
+    ".type kdb_peek, %function\n"
+    "kdb_peek:\n"
+    "1:  ldr x2, [x0]\n"
+    "    str x2, [x1]\n"
+    "    mov w0, #0\n"
+    "    ret\n"
+    "2:  mov w0, #-1\n"
+    "    ret\n"
+    ".size kdb_peek, . - kdb_peek\n"
+    ".global kdb_poke\n"
+    ".type kdb_poke, %function\n"
+    "kdb_poke:\n"
+    "3:  str x1, [x0]\n"
+    "    mov w0, #0\n"
+    "    ret\n"
+    "4:  mov w0, #-1\n"
+    "    ret\n"
+    ".size kdb_poke, . - kdb_poke\n"
+    ".pushsection __ex_table, \"a\"\n"
+    ".align 3\n"
+    ".quad 1b, 2b\n"
+    ".quad 3b, 4b\n"
+    ".popsection\n"
+    ".popsection\n");
 
 static void kdb_putc(char c)
 {
@@ -55,15 +74,7 @@ static void kdb_puts(const char *s)
     }
 }
 
-/*
- * kdb_printf - Formatted output for the debugger.
- *
- * Not printk: these lines are a register dump or a backtrace, not log records,
- * and a timestamp on every one of them only gets in the way. Not printf
- * either, which takes printf_lock -- kdb runs with the other cores halted, and
- * one of them holding that lock would wedge the debugger just when it is
- * needed. vprintf does the formatting without either.
- */
+// Not printk (no timestamps on a dump) nor printf (a halted core may hold printf_lock).
 __attribute__((format(printf, 1, 2))) static void kdb_printf(const char *fmt, ...)
 {
     va_list args;
@@ -72,12 +83,7 @@ __attribute__((format(printf, 1, 2))) static void kdb_printf(const char *fmt, ..
     va_end(args);
 }
 
-/*
- * kdb_readline - Read a line from UART with minimal line editing.
- *
- * Handles Enter (submit), Backspace / DEL (erase last character).
- * Returns the number of characters stored (excluding the NUL terminator).
- */
+// Enter submits, Backspace or DEL erases; returns the characters stored, NUL excluded.
 static int kdb_readline(char *buf, int maxlen)
 {
     int pos = 0;
@@ -91,14 +97,12 @@ static int kdb_readline(char *buf, int maxlen)
             return pos;
         }
 
-        // Backspace (^H) or DEL
         if ((c == '\b' || c == 0x7f) && pos > 0) {
             pos--;
             kdb_puts("\b \b");
             continue;
         }
 
-        // Ignore control characters and overflow
         if (c < 0x20 || pos >= maxlen - 1) {
             continue;
         }
@@ -108,10 +112,7 @@ static int kdb_readline(char *buf, int maxlen)
     }
 }
 
-/*
- * kdb_tokenize - Split a mutable string into argv-style tokens.
- * Returns the number of tokens found.
- */
+// Splits buf in place into at most maxargs words; returns how many.
 static int kdb_tokenize(char *buf, char **argv, int maxargs)
 {
     int argc = 0;
@@ -276,7 +277,11 @@ static void cmd_tasks(void)
     kdb_printf("  %-5s %-8s %-5s %-18s %-18s  %s\n", "PID", "STATE", "PPID", "CODE_VA", "KSTACK_VA",
                "NAME");
 
-    unsigned long flags = spin_lock_irqsave(&process_table_lock);
+    // A panic can leave the table locked by this core or a halted one; it is read either way.
+    int locked = spin_trylock(&process_table_lock);
+    if (!locked) {
+        kdb_puts("  (the process table is locked; reading it anyway)\n");
+    }
 
     int shown = 0;
     for (int i = 0; i < PROCESS_TABLE_SIZE; i++) {
@@ -297,13 +302,14 @@ static void cmd_tasks(void)
         }
     }
 
-    spin_unlock_irqrestore(&process_table_lock, flags);
+    if (locked) {
+        spin_unlock(&process_table_lock);
+    }
 
     if (!shown) {
         kdb_puts("  (no user processes)\n");
     }
 
-    // Current kernel task
     struct task *cur = sched_current_task();
     kdb_puts("\n  --- Current Kernel Task ---\n");
     if (cur) {
@@ -313,7 +319,6 @@ static void cmd_tasks(void)
         kdb_puts("  (none)\n");
     }
 
-    // Per-core scheduler statistics
     kdb_puts("\n  --- Scheduler Statistics ---\n");
     for (int c = 0; c < CPU_MAX_CORES; c++) {
         kdb_printf("  core%d: ctx_switches=%llu  idle_ticks=%llu\n", c,
@@ -334,13 +339,7 @@ static void cmd_mem(void)
     kdb_printf("  Free   : %6lu pages  (%4lu MiB)\n", free_pages, (free_pages * 4UL) >> 10);
 }
 
-/*
- * cmd_bt - Walk the AArch64 frame pointer chain.
- *
- * If entered from an exception frame, starts at x29 in the frame.
- * Otherwise uses the live x29 (which points into KDB's own call chain,
- * letting you see what called kdb_enter).
- */
+// From the exception frame's x29 when there is one, else from kdb's own caller.
 static void cmd_bt(void)
 {
     unsigned long fp;
@@ -352,36 +351,7 @@ static void cmd_bt(void)
     }
 
     kdb_puts("\n  --- Stack Backtrace ---\n");
-
-    if (!fp) {
-        kdb_puts("  (frame pointer is NULL)\n");
-        return;
-    }
-
-    for (int i = 0; i < KDB_BT_FRAMES; i++) {
-        if (fp & 0x7UL) {
-            kdb_printf("  #%-2d [unaligned fp 0x%016lx]\n", i, fp);
-            break;
-        }
-
-        unsigned long *frame = (unsigned long *)fp;
-        unsigned long prev_fp = frame[0];
-        unsigned long ret_addr = frame[1];
-
-        unsigned long offset = 0;
-        const char *sym = panic_resolve_symbol(ret_addr, &offset);
-
-        if (sym) {
-            kdb_printf("  #%-2d 0x%016lx  <%s+0x%lx>\n", i, ret_addr, sym, offset);
-        } else {
-            kdb_printf("  #%-2d 0x%016lx\n", i, ret_addr);
-        }
-
-        if (!prev_fp || prev_fp <= fp) {
-            break;
-        }
-        fp = prev_fp;
-    }
+    backtrace_print(fp, KDB_BT_FRAMES, kdb_printf);
 }
 
 static void cmd_rd(int argc, char **argv)
@@ -400,8 +370,13 @@ static void cmd_rd(int argc, char **argv)
 
     kdb_puts("\n");
     for (unsigned long i = 0; i < count; i++) {
-        volatile unsigned long *p = (volatile unsigned long *)(addr + i * 8);
-        kdb_printf("  0x%016lx :  0x%016lx\n", (unsigned long)p, *p);
+        const unsigned long *p = (const unsigned long *)(addr + i * 8);
+        unsigned long val;
+        if (kdb_peek(p, &val) != 0) {
+            kdb_printf("  0x%016lx :  (unreadable)\n", (unsigned long)p);
+            break;
+        }
+        kdb_printf("  0x%016lx :  0x%016lx\n", (unsigned long)p, val);
     }
 }
 
@@ -414,14 +389,13 @@ static void cmd_wr(int argc, char **argv)
 
     unsigned long addr = kdb_parse_hex(argv[1]);
     unsigned long val = kdb_parse_hex(argv[2]);
-    unsigned long *p = (unsigned long *)addr;
-
-    *p = val;
+    if (kdb_poke((unsigned long *)addr, val) != 0) {
+        kdb_printf("  [0x%016lx] is not writable\n", addr);
+        return;
+    }
     asm volatile("dsb sy" ::: "memory");
     kdb_printf("  [0x%016lx] <- 0x%016lx\n", addr, val);
 }
-
-// Main REPL
 
 static void kdb_repl(void)
 {
@@ -468,24 +442,28 @@ static void kdb_repl(void)
 
 // Public entry points
 
-void kdb_enter(const char *reason)
+static void kdb_session(const char *reason, struct exception_trap_frame *tf)
 {
-    disable_interrupts();
-    kdb_tf = NULL;
-
-    kdb_printf("\n======== KDB: %s  [uptime %lu ms, core %d] ========\n", reason,
-               timer_get_system_time(), cpu_id());
-    cmd_help();
-    kdb_repl();
-}
-
-void kdb_enter_tf(const char *reason, struct exception_trap_frame *tf)
-{
-    disable_interrupts();
+    unsigned long flags = irq_save();
+    // Keystrokes belong to the prompt, not to a UART interrupt taken on another core.
+    uint32_t rx_irqs = uart_rx_irq_save();
     kdb_tf = tf;
 
     kdb_printf("\n======== KDB: %s  [uptime %lu ms, core %d] ========\n", reason,
                timer_get_system_time(), cpu_id());
     cmd_help();
     kdb_repl();
+
+    uart_rx_irq_restore(rx_irqs);
+    irq_restore(flags);
+}
+
+void kdb_enter(const char *reason)
+{
+    kdb_session(reason, NULL);
+}
+
+void kdb_enter_tf(const char *reason, struct exception_trap_frame *tf)
+{
+    kdb_session(reason, tf);
 }

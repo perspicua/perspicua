@@ -2,21 +2,24 @@
  * syscall.c - POSIX entry points, each one trap into the kernel.
  */
 
-#include "syscall.h"
+#include <stddef.h>
+
+#include "dirent.h"
 #include "errno.h"
+#include "fcntl.h"
+#include "sched.h"
+#include "signal.h"
+#include "stdio.h"
+#include "sys/mman.h"
+#include "sys/stat.h"
+#include "sys/time.h"
+#include "sys/wait.h"
+#include "time.h"
+#include "unistd.h"
 
 #include "uapi/syscalls.h"
-#include "uapi/mman.h"
 
-/*
- * The syscall ABI: arguments in x0-x5, number in x8, result in x0. Naming the
- * registers with register-asm variables lets the compiler place the arguments
- * itself, so each wrapper below is a call rather than a copy of the same
- * hand-written "mov x0, ...; svc #0" block.
- *
- * Six arguments is the ceiling because x5 is the last argument register; only
- * mmap reaches it.
- */
+// Arguments in x0-x5, number in x8, result in x0; register variables let the compiler place them.
 #define SVC_CLOBBERS "memory", "cc"
 
 static inline long __syscall0(long n)
@@ -96,11 +99,7 @@ static inline long __syscall6(long n, long a, long b, long c, long d, long e, lo
     return x0;
 }
 
-/*
- * The kernel returns -errno, so recovering the number is a negation. Nothing
- * translates between two vocabularies any more: both sides name the same
- * values out of uapi/errno.h.
- */
+// The kernel returns -errno in uapi/errno.h's numbering, so errno is a negation.
 static inline int __set_errno_ret(long res)
 {
     errno = (int)-res;
@@ -110,6 +109,12 @@ static inline int __set_errno_ret(long res)
 static inline int __syscall_ret(long res)
 {
     return res < 0 ? __set_errno_ret(res) : (int)res;
+}
+
+// A byte count, kept whole: a transfer over 2 GiB is no error.
+static inline ssize_t __syscall_size_ret(long res)
+{
+    return res < 0 ? __set_errno_ret(res) : (ssize_t)res;
 }
 
 static inline off_t __syscall_off_ret(long res)
@@ -140,11 +145,15 @@ __attribute__((noreturn)) void _exit(int status)
 
 int fork(void)
 {
+    // A child copying output not yet written would print it a second time.
+    fflush(stdout);
     return __syscall_ret(__syscall0(SYS_FORK));
 }
 
 int execve(const char *path, char *const argv[], char *const envp[])
 {
+    // The new image starts with an empty buffer, so anything still held here would be lost.
+    fflush(stdout);
     return __syscall_ret(__syscall3(SYS_EXEC, (long)path, (long)argv, (long)envp));
 }
 
@@ -200,7 +209,7 @@ int tcgetpgrp(int fd)
 
 // Filesystem and I/O
 
-int open(const char *path, int flags)
+int open(const char *path, int flags, ...)
 {
     return __syscall_ret(__syscall2(SYS_OPEN, (long)path, flags));
 }
@@ -210,24 +219,31 @@ int close(int fd)
     return __syscall_ret(__syscall1(SYS_CLOSE, fd));
 }
 
-int read(int fd, void *buf, size_t len)
+static size_t clamp_rw(size_t len)
 {
-    return __syscall_ret(__syscall3(SYS_READ, fd, (long)buf, (long)len));
+    return len > SYSCALL_MAX_RW_SIZE ? SYSCALL_MAX_RW_SIZE : len;
 }
 
-int write(int fd, const char *buf, size_t len)
+ssize_t read(int fd, void *buf, size_t len)
 {
-    return __syscall_ret(__syscall3(SYS_WRITE, fd, (long)buf, (long)len));
+    return __syscall_size_ret(__syscall3(SYS_READ, fd, (long)buf, (long)clamp_rw(len)));
 }
 
-int pread(int fd, void *buf, size_t count, off_t offset)
+ssize_t write(int fd, const void *buf, size_t len)
 {
-    return __syscall_ret(__syscall4(SYS_PREAD, fd, (long)buf, (long)count, (long)offset));
+    return __syscall_size_ret(__syscall3(SYS_WRITE, fd, (long)buf, (long)clamp_rw(len)));
 }
 
-int pwrite(int fd, const char *buf, size_t len, off_t offset)
+ssize_t pread(int fd, void *buf, size_t count, off_t offset)
 {
-    return __syscall_ret(__syscall4(SYS_PWRITE, fd, (long)buf, (long)len, (long)offset));
+    return __syscall_size_ret(
+        __syscall4(SYS_PREAD, fd, (long)buf, (long)clamp_rw(count), (long)offset));
+}
+
+ssize_t pwrite(int fd, const void *buf, size_t len, off_t offset)
+{
+    return __syscall_size_ret(
+        __syscall4(SYS_PWRITE, fd, (long)buf, (long)clamp_rw(len), (long)offset));
 }
 
 int getdents(int fd, void *buf, size_t count)
@@ -250,10 +266,7 @@ int chdir(const char *path)
     return __syscall_ret(__syscall1(SYS_CHDIR, (long)path));
 }
 
-/*
- * POSIX reports success by handing back the buffer, not by returning 0, so a
- * caller can write `if (getcwd(...))`.
- */
+// Success hands back buf, as POSIX has it, so `if (getcwd(...))` works.
 char *getcwd(char *buf, size_t size)
 {
     long res = __syscall2(SYS_GETCWD, (long)buf, (long)size);
@@ -309,8 +322,16 @@ int rename(const char *oldpath, const char *newpath)
     return __syscall_ret(__syscall2(SYS_RENAME, (long)oldpath, (long)newpath));
 }
 
-int fcntl(int fd, int cmd, int arg)
+int fcntl(int fd, int cmd, ...)
 {
+    // Only the set commands take an argument, and reading one that was not passed is undefined.
+    int arg = 0;
+    if (cmd == F_SETFD || cmd == F_SETFL) {
+        va_list ap;
+        va_start(ap, cmd);
+        arg = va_arg(ap, int);
+        va_end(ap);
+    }
     return __syscall_ret(__syscall3(SYS_FCNTL, fd, cmd, arg));
 }
 
@@ -341,11 +362,7 @@ void __sigreturn(void)
 
 extern void __sigrestorer(void);
 
-/*
- * The kernel needs a return trampoline to resume through, and a caller that
- * built its own sigaction by hand will not have supplied one; fill it in here
- * rather than rejecting the call.
- */
+// A hand-built sigaction has no return trampoline, so one is filled in rather than refused.
 int sigaction(int sig, const struct sigaction *act, struct sigaction *oact)
 {
     struct sigaction kact;

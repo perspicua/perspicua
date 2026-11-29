@@ -31,8 +31,8 @@ find_package(Python3 REQUIRED)
 
 # The kernel is linked twice: once to discover the symbol addresses, then again
 # with a table of them compiled in. Only that one generated file differs
-# between the passes, so the sources are compiled once here and both links
-# reuse the objects.
+# between the passes, and it holds data only, so the sources are compiled once
+# here and both links lay out text identically.
 add_library(kernel_objs OBJECT ${KERNEL_SRCS} ${KERNEL_ASMS})
 
 target_include_directories(kernel_objs PUBLIC
@@ -44,6 +44,14 @@ target_include_directories(kernel_objs PUBLIC
 )
 
 target_compile_definitions(kernel_objs PUBLIC __KERNEL__)
+
+# /proc/version names the commit a kernel was built from; refreshed on every build.
+add_custom_target(build_info
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${KERNEL_CONFIG_INCLUDE}/build_info.h
+            -P ${CMAKE_SOURCE_DIR}/cmake/build_info.cmake
+    BYPRODUCTS ${KERNEL_CONFIG_INCLUDE}/build_info.h
+)
+add_dependencies(kernel_objs build_info)
 target_compile_options(kernel_objs PUBLIC ${KERNEL_CONFIG_FORCE_INCLUDE})
 target_link_libraries(kernel_objs PUBLIC libk)
 
@@ -55,9 +63,11 @@ target_link_options(kernel8_pass1.elf PRIVATE
     -T ${CMAKE_CURRENT_BINARY_DIR}/kernel.ld
 )
 
+set(GEN_SYMTAB ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/gen_symtab.py)
+
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/symbol_table.c
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/gen_symtab.py ${CMAKE_CURRENT_BINARY_DIR}/kernel8_pass1.elf ${CMAKE_CURRENT_BINARY_DIR}/symbol_table.c
+    COMMAND ${GEN_SYMTAB} table ${CMAKE_NM} ${CMAKE_CURRENT_BINARY_DIR}/kernel8_pass1.elf ${CMAKE_CURRENT_BINARY_DIR}/symbol_table.c
     DEPENDS kernel8_pass1.elf ${CMAKE_SOURCE_DIR}/scripts/gen_symtab.py
     COMMENT "Generating kernel symbol table"
 )
@@ -68,6 +78,18 @@ target_link_libraries(kernel8.elf PRIVATE kernel_objs libk)
 target_link_options(kernel8.elf PRIVATE
     -nostdlib
     -T ${CMAKE_CURRENT_BINARY_DIR}/kernel.ld
+    -Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/kernel8.map
+)
+
+# -T is invisible to CMake's dependency tracking.
+set_target_properties(kernel8_pass1.elf kernel8.elf PROPERTIES
+    LINK_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/kernel.ld
+)
+
+# The table holds pass-1 addresses, so the image ships only if pass 2 matches them.
+add_custom_command(TARGET kernel8.elf POST_BUILD
+    COMMAND ${GEN_SYMTAB} check ${CMAKE_NM} ${CMAKE_CURRENT_BINARY_DIR}/kernel8_pass1.elf ${CMAKE_CURRENT_BINARY_DIR}/kernel8.elf
+    COMMENT "Checking the symbol table against the final link"
 )
 
 # Post-build: Create binary image
@@ -76,11 +98,5 @@ add_custom_command(TARGET kernel8.elf POST_BUILD
     COMMENT "Generating kernel8.img binary"
 )
 
-# pi4-boot is what gets flashed to real hardware, so only a normal build
-# publishes there; a CONFIG_TESTS image stays inside its own build tree.
-if(NOT CONFIG_TESTS)
-    add_custom_command(TARGET kernel8.elf POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy kernel8.img ${CMAKE_SOURCE_DIR}/pi4-boot/kernel8.img
-        COMMENT "Copying kernel8.img to pi4-boot"
-    )
-endif()
+# pi4-boot is what gets flashed to real hardware: `just build` copies the image
+# there, so no other tree, whatever its configuration, can replace it.

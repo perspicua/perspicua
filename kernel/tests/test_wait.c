@@ -2,11 +2,16 @@
  * test_wait.c - Tests for the generic wait queue implementation.
  */
 
-#include "sched/wait.h"
+#include "test.h"
 
 #include <stddef.h>
 
+#include "string.h"
+
+#include "uapi/errno.h"
+
 #include "arch/irq.h"
+
 #include "core/lock.h"
 #include "core/mutex.h"
 #include "core/signals.h"
@@ -18,9 +23,7 @@
 #include "fs/vfs.h"
 #include "sched/process.h"
 #include "sched/sched.h"
-#include "string.h"
-#include "test.h"
-#include "uapi/errno.h"
+#include "sched/wait.h"
 
 // Simulates a scheduler transition; a failed CAS reports instead of overwriting a READY.
 static void test_move_state(struct task *t, enum sched_task_state from, enum sched_task_state to)
@@ -274,23 +277,7 @@ void test_wait(void)
     TEST_SUITE_END("WaitQueue");
 }
 
-/*
- * Multi-task tests running after sched_init and enable_interrupts.
- */
-
-// Polls for up to about two seconds; the asserts that follow report what was reached.
-#define WAIT_UNTIL(cond)                              \
-    do {                                              \
-        for (int _n = 0; _n < 200 && !(cond); _n++) { \
-            sched_sleep_ms(5);                        \
-        }                                             \
-    } while (0)
-
-// True once a spawned task has reached its blocking point.
-static int task_blocked(struct task *t)
-{
-    return t && __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == SCHED_TASK_BLOCKED;
-}
+// Multi-task tests, run once the scheduler is up.
 
 static struct wait_queue sched_test_wq = WAIT_QUEUE_INIT;
 static volatile int sched_test_cond = 0;
@@ -357,10 +344,7 @@ static int cond_func_a(void)
     if (passon_cond_armed == 1) {
         passon_cond_armed = 2;
         passon_token = 1;
-        struct process *kproc = process_table[0];
-        if (kproc) {
-            __atomic_fetch_or(&kproc->pending_signals, 1u << (SIGUSR1 - 1), __ATOMIC_SEQ_CST);
-        }
+        test_sigusr1_pend();
         wq_wake_one(&passon_wq);
     }
     return 0;
@@ -507,6 +491,32 @@ static char pipe_test_buf[64];
 static int pipe_test_fds[2] = {-1, -1};
 static struct task *pipe_test_reader = NULL;
 
+static volatile int pipe_writer_done;
+static volatile int pipe_writer_ret;
+static const char *pipe_writer_src;
+static size_t pipe_writer_len;
+static struct task *pipe_writer_task;
+static char pipe_big[6000];
+static char pipe_back[PIPE_BUF_SIZE];
+
+static void task_pipe_writer(void)
+{
+    pipe_writer_task = sched_current_task();
+    pipe_writer_ret = vfs_write(pipe_test_fds[1], pipe_writer_src, pipe_writer_len);
+    pipe_writer_done = 1;
+}
+
+static void start_pipe_writer(const char *src, size_t len)
+{
+    pipe_writer_done = 0;
+    pipe_writer_ret = 0;
+    pipe_writer_task = NULL;
+    pipe_writer_src = src;
+    pipe_writer_len = len;
+    sched_create_task(task_pipe_writer);
+    WAIT_UNTIL(task_blocked(pipe_writer_task));
+}
+
 static void task_pipe_reader(void)
 {
     pipe_test_reader = sched_current_task();
@@ -615,9 +625,7 @@ void test_wait_scheduler(void)
         // Mark signal pending on kernel process (pid 0) with atomic OR
         struct process *kproc = process_table[0];
         TEST_ASSERT("kproc exists", kproc != NULL);
-        if (kproc) {
-            __atomic_fetch_or(&kproc->pending_signals, 1u << (SIGUSR1 - 1), __ATOMIC_SEQ_CST);
-        }
+        test_sigusr1_pend();
 
         // Real signal unblocks the task without popping from wq
         if (sched_test_task_ptr) {
@@ -630,9 +638,7 @@ void test_wait_scheduler(void)
                        (long)-ERESTARTSYS);
         TEST_ASSERT("wq empty after signal interrupt", sched_test_wq.head == NULL);
 
-        if (kproc) {
-            __atomic_fetch_and(&kproc->pending_signals, ~(1u << (SIGUSR1 - 1)), __ATOMIC_SEQ_CST);
-        }
+        test_sigusr1_clear();
     }
 
     // 4. An uninterruptible wait that ignores a signal
@@ -648,10 +654,7 @@ void test_wait_scheduler(void)
         TEST_ASSERT("uninterruptible task is waiting", sched_test_done == 0);
 
         // Mark signal pending with atomic OR
-        struct process *kproc = process_table[0];
-        if (kproc) {
-            __atomic_fetch_or(&kproc->pending_signals, 1u << (SIGUSR1 - 1), __ATOMIC_SEQ_CST);
-        }
+        test_sigusr1_pend();
 
         // Unblock task while condition is still 0
         if (sched_test_task_ptr) {
@@ -670,9 +673,7 @@ void test_wait_scheduler(void)
         TEST_ASSERT("uninterruptible task completed on condition", sched_test_done == 1);
         TEST_ASSERT("wq is empty", sched_test_wq.head == NULL);
 
-        if (kproc) {
-            __atomic_fetch_and(&kproc->pending_signals, ~(1u << (SIGUSR1 - 1)), __ATOMIC_SEQ_CST);
-        }
+        test_sigusr1_clear();
     }
 
     // 5. Regression test: task never overwrites its own READY state
@@ -718,10 +719,7 @@ void test_wait_scheduler(void)
         TEST_ASSERT("task B woke and finished", passon_task_b_done == 1);
         TEST_ASSERT("passon_wq is empty", passon_wq.head == NULL);
 
-        struct process *kproc = process_table[0];
-        if (kproc) {
-            __atomic_fetch_and(&kproc->pending_signals, ~(1u << (SIGUSR1 - 1)), __ATOMIC_SEQ_CST);
-        }
+        test_sigusr1_clear();
     }
 
     // 7. Contended kmutex with multiple tasks
@@ -801,10 +799,7 @@ void test_wait_scheduler(void)
         TEST_ASSERT("contender task recorded", sig_contender_task != NULL);
 
         // Mark signal pending with atomic OR
-        struct process *kproc = process_table[0];
-        if (kproc) {
-            __atomic_fetch_or(&kproc->pending_signals, 1u << (SIGUSR1 - 1), __ATOMIC_SEQ_CST);
-        }
+        test_sigusr1_pend();
 
         // Unblock contender while holder still owns mutex
         if (sig_contender_task) {
@@ -828,9 +823,7 @@ void test_wait_scheduler(void)
         TEST_ASSERT("mutex unlocked", test_contend_mutex.depth == 0);
         TEST_ASSERT("mutex wq empty", test_contend_mutex.wq.head == NULL);
 
-        if (kproc) {
-            __atomic_fetch_and(&kproc->pending_signals, ~(1u << (SIGUSR1 - 1)), __ATOMIC_SEQ_CST);
-        }
+        test_sigusr1_clear();
     }
 
     // 9. Contended SD driver I/O across 4 tasks
@@ -906,6 +899,74 @@ void test_wait_scheduler(void)
         vfs_close(pipe_test_fds[0]);
     }
 
+    // 11b. A writer blocks on a full pipe, a read lets it finish, and the bytes wrap the ring whole
+    {
+        TEST_ASSERT_EQ("create pipe for blocked writer", pipe_create(pipe_test_fds), 0);
+        for (size_t i = 0; i < sizeof(pipe_big); i++) {
+            pipe_big[i] = (char)(i % 251);
+        }
+
+        start_pipe_writer(pipe_big, sizeof(pipe_big));
+        TEST_ASSERT("writer blocks on a full pipe",
+                    task_blocked(pipe_writer_task) && !pipe_writer_done);
+
+        int first = vfs_read(pipe_test_fds[0], pipe_back, PIPE_BUF_SIZE);
+        TEST_ASSERT_EQ("the pipe held its capacity", first, PIPE_BUF_SIZE);
+        TEST_ASSERT("first bytes intact", memcmp(pipe_back, pipe_big, PIPE_BUF_SIZE) == 0);
+
+        WAIT_UNTIL(pipe_writer_done);
+        TEST_ASSERT_EQ("writer finished the whole write", pipe_writer_ret, (int)sizeof(pipe_big));
+
+        int rest = vfs_read(pipe_test_fds[0], pipe_back, PIPE_BUF_SIZE);
+        TEST_ASSERT_EQ("the rest is queued", rest, (int)sizeof(pipe_big) - PIPE_BUF_SIZE);
+        TEST_ASSERT("wrapped bytes intact",
+                    memcmp(pipe_back, pipe_big + PIPE_BUF_SIZE, sizeof(pipe_big) - PIPE_BUF_SIZE)
+                        == 0);
+
+        vfs_close(pipe_test_fds[0]);
+        vfs_close(pipe_test_fds[1]);
+    }
+
+    // 11c. A write that fits the pipe waits for room for all of it, so none of it lands early
+    {
+        TEST_ASSERT_EQ("create pipe for atomic write", pipe_create(pipe_test_fds), 0);
+        memset(pipe_big, 'f', 4000);
+        vfs_write(pipe_test_fds[1], pipe_big, 4000);
+
+        static char line[200];
+        memset(line, 'A', sizeof(line));
+        start_pipe_writer(line, sizeof(line));
+        TEST_ASSERT("atomic writer waits for room",
+                    task_blocked(pipe_writer_task) && !pipe_writer_done);
+
+        TEST_ASSERT_EQ("none of the 200 landed beside the 4000",
+                       vfs_read(pipe_test_fds[0], pipe_back, PIPE_BUF_SIZE), 4000);
+        WAIT_UNTIL(pipe_writer_done);
+        TEST_ASSERT_EQ("atomic writer wrote it all", pipe_writer_ret, (int)sizeof(line));
+        TEST_ASSERT("the 200 arrive together",
+                    vfs_read(pipe_test_fds[0], pipe_back, PIPE_BUF_SIZE) == (int)sizeof(line)
+                        && memcmp(pipe_back, line, sizeof(line)) == 0);
+
+        vfs_close(pipe_test_fds[0]);
+        vfs_close(pipe_test_fds[1]);
+    }
+
+    // 11d. A writer blocked on a full pipe gets EPIPE when the last reader closes
+    {
+        TEST_ASSERT_EQ("create pipe for reader close", pipe_create(pipe_test_fds), 0);
+        memset(pipe_big, 'f', PIPE_BUF_SIZE);
+        vfs_write(pipe_test_fds[1], pipe_big, PIPE_BUF_SIZE);
+
+        start_pipe_writer(pipe_big, 100);
+        TEST_ASSERT("writer blocked before the reader closes", task_blocked(pipe_writer_task));
+
+        vfs_close(pipe_test_fds[0]);
+        WAIT_UNTIL(pipe_writer_done);
+        TEST_ASSERT_EQ("writer woke with EPIPE", pipe_writer_ret, -EPIPE);
+
+        vfs_close(pipe_test_fds[1]);
+    }
+
     // 12. TTY reader blocks on empty input and wakes on received byte
     {
         unsigned long flags = spin_lock_irqsave(&console_tty.lock);
@@ -938,8 +999,6 @@ void test_wait_scheduler(void)
         tty_test_bytes = 0;
         tty_test_reader_task = NULL;
 
-        struct process *kproc = process_table[0];
-
         sched_create_task(task_tty_reader);
         WAIT_UNTIL(task_blocked(tty_test_reader_task) && console_tty.rx_wq.head != NULL);
 
@@ -947,21 +1006,14 @@ void test_wait_scheduler(void)
         TEST_ASSERT("tty reader is in rx_wq", console_tty.rx_wq.head != NULL);
         TEST_ASSERT("tty reader task ptr set", tty_test_reader_task != NULL);
 
-        if (kproc) {
-            __atomic_fetch_or(&kproc->pending_signals, 1u << (SIGUSR1 - 1), __ATOMIC_SEQ_CST);
-        }
-        if (tty_test_reader_task) {
-            sched_unblock(tty_test_reader_task);
-        }
+        test_sigusr1_interrupt(tty_test_reader_task);
 
         WAIT_UNTIL(tty_test_done);
 
         TEST_ASSERT("tty reader woke on signal", tty_test_done == 1);
         TEST_ASSERT_EQ("tty reader returned -ERESTARTSYS", tty_test_bytes, -ERESTARTSYS);
 
-        if (kproc) {
-            __atomic_fetch_and(&kproc->pending_signals, ~(1u << (SIGUSR1 - 1)), __ATOMIC_SEQ_CST);
-        }
+        test_sigusr1_clear();
 
         unsigned long flags = spin_lock_irqsave(&console_tty.lock);
         console_tty.rx_head = 0;

@@ -1,8 +1,17 @@
+/*
+ * test_spinlock.c - Spinlocks: IRQ masking, nesting, and mutual exclusion across cores.
+ */
+
 #include "test.h"
-#include "core/lock.h"
-#include "arch/irq.h"
-#include "core/timer.h"
+
 #include "string.h"
+
+#include "arch/cpu.h"
+#include "arch/irq.h"
+
+#include "core/lock.h"
+#include "core/timer.h"
+#include "sched/sched.h"
 
 void test_spinlock(void)
 {
@@ -14,7 +23,7 @@ void test_spinlock(void)
         TEST_ASSERT_EQ("init unlocked", lock.locked, 0);
     }
 
-    // spinlock_init zeroes the struct
+    // SPINLOCK_INIT is a single zeroed word
     {
         spinlock_t lock = SPINLOCK_INIT;
         TEST_ASSERT_EQ("init struct size", sizeof(lock.locked), sizeof(unsigned int));
@@ -71,7 +80,6 @@ void test_spinlock(void)
     {
         spinlock_t lock = SPINLOCK_INIT;
 
-        // disable IRQs first, then take the lock
         unsigned long outer = irq_save();
 
         unsigned long daif_disabled;
@@ -81,7 +89,7 @@ void test_spinlock(void)
         unsigned long inner = spin_lock_irqsave(&lock);
         spin_unlock_irqrestore(&lock, inner);
 
-        // IRQs should still be disabled (outer save hasn't been restored)
+        // the inner restore returns to the outer save's masked state
         unsigned long daif_after;
         asm volatile("mrs %0, daif" : "=r"(daif_after));
         TEST_ASSERT("irqs still disabled after inner", (daif_after & (1 << 7)) != 0);
@@ -191,7 +199,6 @@ void test_spinlock(void)
         unsigned long fa = spin_lock_irqsave(&la);
         unsigned long fb = spin_lock_irqsave(&lb);
 
-        // both must be held
         TEST_ASSERT_EQ("nested irq a held", la.locked, 1);
         TEST_ASSERT_EQ("nested irq b held", lb.locked, 1);
 
@@ -212,7 +219,6 @@ void test_spinlock(void)
         shared = 0xDEADBEEFCAFEBABEUL;
         spin_unlock(&lock);
 
-        // after release, the value should be globally visible
         spin_lock(&lock);
         TEST_ASSERT("barrier: data visible", shared == 0xDEADBEEFCAFEBABEUL);
         spin_unlock(&lock);
@@ -247,12 +253,14 @@ void test_spinlock(void)
         spinlock_t lock = SPINLOCK_INIT;
         volatile unsigned long val = 0;
 
+        int alt_ok = 1;
         for (int i = 0; i < 200; i++) {
             spin_lock(&lock);
             val = (unsigned long)i;
-            TEST_ASSERT("alt value correct", val == (unsigned long)i);
+            alt_ok &= val == (unsigned long)i;
             spin_unlock(&lock);
         }
+        TEST_ASSERT("alt value correct", alt_ok);
         TEST_ASSERT_EQ("alt final value", val, 199);
     }
 
@@ -268,9 +276,64 @@ void test_spinlock(void)
 
         unsigned long t2 = timer_get_system_time();
         unsigned long elapsed = t2 - t1;
-        // 5000 uncontended lock/unlock cycles should complete in <1s
         TEST_ASSERT("timing: not hung", elapsed < 1000);
     }
 
     TEST_SUITE_END("Spinlock");
+}
+
+#define SPIN_STRESS_WORKERS 4
+#define SPIN_STRESS_ROUNDS  20000
+
+static spinlock_t spin_stress_lock = SPINLOCK_INIT;
+static unsigned long spin_stress_count;
+static int spin_stress_done;
+static unsigned int spin_stress_cores;
+
+// A plain read-modify-write, so only the lock keeps the count whole; sleeps spread the workers.
+static void spin_stress_worker(void)
+{
+    for (int i = 0; i < SPIN_STRESS_ROUNDS; i++) {
+        spin_lock(&spin_stress_lock);
+        unsigned long v = *(volatile unsigned long *)&spin_stress_count;
+        for (volatile int d = 0; d < 8; d++) {}
+        *(volatile unsigned long *)&spin_stress_count = v + 1;
+        __atomic_fetch_or(&spin_stress_cores, 1u << cpu_id(), __ATOMIC_RELAXED);
+        spin_unlock(&spin_stress_lock);
+
+        if (i % 2000 == 1999) {
+            sched_sleep_ms(1);
+        }
+    }
+    __atomic_fetch_add(&spin_stress_done, 1, __ATOMIC_SEQ_CST);
+}
+
+void test_spinlock_scheduler(void)
+{
+    TEST_SUITE_BEGIN("Spinlock-MultiTask");
+
+    spin_stress_count = 0;
+    spin_stress_done = 0;
+    spin_stress_cores = 0;
+
+    int created = 0;
+    for (int i = 0; i < SPIN_STRESS_WORKERS; i++) {
+        created += sched_create_task(spin_stress_worker) == 0;
+    }
+    for (int n = 0; n < 1000 && __atomic_load_n(&spin_stress_done, __ATOMIC_SEQ_CST) < created;
+         n++) {
+        sched_sleep_ms(10);
+    }
+
+    TEST_ASSERT_EQ("spinlock stress: every worker created", created, SPIN_STRESS_WORKERS);
+    TEST_ASSERT_EQ("spinlock stress: every worker finished", spin_stress_done, created);
+    TEST_ASSERT_EQ("spinlock stress: no increment lost", spin_stress_count,
+                   (long)created * SPIN_STRESS_ROUNDS);
+    int cores = 0;
+    for (unsigned int m = spin_stress_cores; m; m &= m - 1) {
+        cores++;
+    }
+    pr_info("test: spinlock stress ran on %d cores\n", cores);
+
+    TEST_SUITE_END("Spinlock-MultiTask");
 }

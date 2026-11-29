@@ -9,6 +9,7 @@
 
 #include "dirent.h"
 #include "errno.h"
+#include "fcntl.h"
 #include "signal.h"
 #include "stdio.h"
 #include "stdlib.h"
@@ -16,20 +17,44 @@
 #include "syscall.h"
 #include "wait.h"
 
-/*
- * Exit status of the last foreground command, exposed to scripts as $? and used
- * to short-circuit && / || lists. Signals report as 128 + signo, matching sh.
- */
+// $?, which && and || test; a signal death is 128 + signo, as sh reports it.
 int g_last_status = 0;
 
-static int stopped_pgid = 0;
+// Off for sh -c: jobs then stay in the shell's group and the terminal is never handed over.
+bool g_job_control = true;
+
+#define MAX_JOBS 8
+
+// A stopped job: its group, and the members not yet reaped when it stopped.
+struct job {
+    int pgid;
+    int pids[MAX_CMDS];
+    int count;
+};
+
+// Most recent last; fg resumes from the end.
+static struct job stopped_jobs[MAX_JOBS];
+static int stopped_count = 0;
+
+static void remember_stopped(int pgid, const int *pids, int count)
+{
+    if (stopped_count == MAX_JOBS) {
+        fprintf(stderr, "sh: too many stopped jobs; group %d is not tracked\n", pgid);
+        return;
+    }
+    struct job *job = &stopped_jobs[stopped_count++];
+    job->pgid = pgid;
+    job->count = count;
+    memcpy(job->pids, pids, sizeof(int) * (size_t)count);
+}
 
 void handle_sigchld(int sig)
 {
     (void)sig;
-    // Reap any finished background children
+    int saved_errno = errno;
     while (waitpid(-1, NULL, WNOHANG) > 0)
         ;
+    errno = saved_errno;
 }
 
 static int is_parent_builtin(const char *name)
@@ -39,45 +64,69 @@ static int is_parent_builtin(const char *name)
             || strcmp(name, "false") == 0 || strcmp(name, ":") == 0);
 }
 
-/*
- * wait_foreground - Waits on a foreground job, holding the terminal.
- *
- * Returns after the job exits or stops. A stop leaves the job parked and
- * recorded rather than reaped, so the prompt comes back with it still alive.
- */
+// Until the job exits or stops, a stopped one parked as a job; reaps background children too.
 static int wait_foreground(int pgid, const int *pids, int count)
 {
     int shell_pgid = getpgid(0);
     int last_status = 0;
 
-    // handle_sigchld reaps with waitpid(-1), which would take a job member's
-    // status before the wait below sees it.
+    // handle_sigchld's waitpid(-1) would take a job member's status before the wait below.
     sigset_t chld = 1u << (SIGCHLD - 1);
     sigset_t old_mask;
     sigprocmask(SIG_BLOCK, &chld, &old_mask);
 
-    tcsetpgrp(0, pgid);
+    if (g_job_control) {
+        tcsetpgrp(0, pgid);
+    }
+
+    // A member that died while its job sat stopped was reaped at the prompt and is no child now.
+    int live[MAX_CMDS];
+    int n = 0;
     for (int i = 0; i < count; i++) {
         int status = 0;
-        int r;
-        do {
-            r = waitpid(pids[i], &status, WUNTRACED);
-        } while (r < 0 && errno == EINTR);
+        int r = waitpid(pids[i], &status, WNOHANG);
+        if (r == 0) {
+            live[n++] = pids[i];
+        } else if (r > 0 && i == count - 1) {
+            last_status = WEXITSTATUS(status);
+        }
+    }
+
+    while (n > 0) {
+        int status = 0;
+        int r = waitpid(-1, &status, WUNTRACED);
         if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        int m = 0;
+        while (m < n && live[m] != r) {
+            m++;
+        }
+        if (m == n) {
             continue;
         }
+        // The stop keeps every member not yet reaped for fg.
         if (WIFSTOPPED(status)) {
-            stopped_pgid = pgid;
+            remember_stopped(pgid, live, n);
             printf("\n[stopped]  use 'fg' to resume\n");
             last_status = 128 + WSTOPSIG(status);
             break;
         }
         // A pipeline's status is that of its last (rightmost) command.
-        if (i == count - 1) {
-            last_status = status & 0xFF;
+        if (r == pids[count - 1]) {
+            last_status = WEXITSTATUS(status);
         }
+        // In pipeline order, so the rightmost member stays last for fg.
+        memmove(&live[m], &live[m + 1], sizeof(int) * (size_t)(n - m - 1));
+        n--;
     }
-    tcsetpgrp(0, shell_pgid);
+
+    if (g_job_control) {
+        tcsetpgrp(0, shell_pgid);
+    }
     sigprocmask(SIG_SETMASK, &old_mask, NULL);
     return last_status;
 }
@@ -92,20 +141,22 @@ static void run_parent_builtin(Command *cmd)
     } else if (strcmp(cmd->argv[0], "false") == 0) {
         g_last_status = 1;
     } else if (strcmp(cmd->argv[0], "fg") == 0) {
-        if (stopped_pgid == 0) {
-            printf("sh: fg: no stopped job\n");
+        if (stopped_count == 0) {
+            fprintf(stderr, "sh: fg: no stopped job\n");
             g_last_status = 1;
         } else {
-            int pgid = stopped_pgid;
-            stopped_pgid = 0;
-            kill(-pgid, SIGCONT);
-            int pids[1] = {pgid};
-            g_last_status = wait_foreground(pgid, pids, 1);
+            struct job job = stopped_jobs[--stopped_count];
+            if (kill(-job.pgid, SIGCONT) < 0) {
+                fprintf(stderr, "sh: fg: job %d has ended\n", job.pgid);
+                g_last_status = 1;
+            } else {
+                g_last_status = wait_foreground(job.pgid, job.pids, job.count);
+            }
         }
     } else if (strcmp(cmd->argv[0], "cd") == 0) {
         const char *target = (cmd->argc > 1) ? cmd->argv[1] : "/";
         if (chdir(target) < 0) {
-            printf("sh: cd: no such directory: %s\n", target);
+            fprintf(stderr, "sh: cd: %s: %s\n", target, strerror(errno));
             g_last_status = 1;
         } else {
             g_last_status = 0;
@@ -140,10 +191,7 @@ static int is_output_builtin(const char *name)
 static void run_output_builtin(Command *cmd)
 {
     if (strcmp(cmd->argv[0], "clear") == 0) {
-        /* \033[H  - Move cursor to home (1,1)
-         * \033[2J - Clear entire screen
-         * \033[3J - Clear scrollback buffer
-         */
+        // Home, clear the screen, clear the scrollback
         printf("\033[H\033[2J\033[3J");
     } else if (strcmp(cmd->argv[0], "echo") == 0) {
         for (int i = 1; i < cmd->argc; i++) {
@@ -162,7 +210,7 @@ static void run_output_builtin(Command *cmd)
         printf("Perspicua Shell\n");
         printf("Built-ins: help, echo, clear, pwd, cd, exit, export, unset, env, "
                "true, false, :, fg\n");
-        printf("Operators: | > >> < & ; && ||\n");
+        printf("Operators: | < > >> 2> 2>> 2>&1 & ; && ||\n");
         printf("Scripting: $?  $$  $VAR  ${VAR}  'single'  \"double\"  # comments\n");
     } else if (strcmp(cmd->argv[0], "env") == 0) {
         if (environ) {
@@ -175,76 +223,59 @@ static void run_output_builtin(Command *cmd)
 
 static void run_exec(Command *cmd)
 {
-    char path[256];
     char *name = cmd->argv[0];
 
-    /* The shell ignores SIGINT so Ctrl-C doesn't kill it, and exec preserves
-     * SIG_IGN. Restore the default so a foreground command responds to Ctrl-C. */
+    // exec keeps SIG_IGN, and a command must stop, die and wait for the terminal as usual.
     signal(SIGINT, SIG_DFL);
+    signal(SIGQUIT, SIG_DFL);
+    signal(SIGTSTP, SIG_DFL);
+    signal(SIGTTIN, SIG_DFL);
+    signal(SIGTTOU, SIG_DFL);
 
     // A name containing a slash is a path: exec it directly, never via PATH.
     if (strchr(name, '/')) {
         execve(name, cmd->argv, environ);
-        printf("sh: %s : no such file or directory\n", name);
+    } else {
+        execvp(name, cmd->argv);
+    }
+
+    // 127 when there is nothing by that name, 126 when there is and it will not run.
+    if (errno == ENOENT || errno == ENOTDIR) {
+        if (strchr(name, '/')) {
+            fprintf(stderr, "sh: %s: %s\n", name, strerror(errno));
+        } else {
+            fprintf(stderr, "sh: command not found: %s\n", name);
+        }
         _exit(127);
     }
-
-    char *path_env = getenv("PATH");
-    if (!path_env) {
-        path_env = "/bin:/";
-    }
-
-    char path_copy[256];
-    strncpy(path_copy, path_env, sizeof(path_copy));
-    path_copy[sizeof(path_copy) - 1] = '\0';
-
-    // dir/name.elf first, then dir/name; a candidate that does not fit is skipped.
-    static const char *const suffixes[] = {".elf", ""};
-
-    char *dir = strtok(path_copy, ":");
-    while (dir) {
-        size_t dlen = strlen(dir);
-        const char *sep = (dlen > 0 && dir[dlen - 1] != '/') ? "/" : "";
-
-        for (size_t k = 0; k < sizeof(suffixes) / sizeof(suffixes[0]); k++) {
-            int n = snprintf(path, sizeof(path), "%s%s%s%s", dir, sep, name, suffixes[k]);
-            if (n > 0 && (size_t)n < sizeof(path)) {
-                execve(path, cmd->argv, environ);
-            }
-        }
-
-        dir = strtok(NULL, ":");
-    }
-
-    printf("sh: command not found: %s\n", name);
-    _exit(127);
+    fprintf(stderr, "sh: %s: %s\n", name, strerror(errno));
+    _exit(126);
 }
 
+// In order, so 2>&1 copies wherever fd 1 points by then.
 static int apply_redirections(Command *cmd)
 {
-    if (cmd->infile) {
-        int fd = open(cmd->infile, O_RDONLY);
-        if (fd < 0) {
-            printf("sh: cannot open input file\n");
+    for (int i = 0; i < cmd->nredirs; i++) {
+        const struct redir *r = &cmd->redirs[i];
+        if (r->path) {
+            int fd = open(r->path, r->flags);
+            if (fd < 0) {
+                fprintf(stderr, "sh: %s: %s\n", r->path, strerror(errno));
+                return -1;
+            }
+            if (fd != r->fd) {
+                dup2(fd, r->fd);
+                close(fd);
+            }
+        } else if (dup2(r->dup_from, r->fd) < 0) {
+            fprintf(stderr, "sh: %d: %s\n", r->dup_from, strerror(errno));
             return -1;
         }
-        dup2(fd, 0);
-        close(fd);
-    }
-    if (cmd->outfile) {
-        int flags = O_WRONLY | O_CREAT | (cmd->append ? O_APPEND : O_TRUNC);
-        int fd = open(cmd->outfile, flags);
-        if (fd < 0) {
-            printf("sh: cannot open output file\n");
-            return -1;
-        }
-        dup2(fd, 1);
-        close(fd);
     }
     return 0;
 }
 
-static void execute_pipeline(char *pipe_string)
+static void execute_pipeline(char *pipe_string, int background)
 {
     char *commands_str[MAX_CMDS];
     int num_cmds = 0;
@@ -259,7 +290,7 @@ static void execute_pipeline(char *pipe_string)
             in_double = !in_double;
         } else if (*p == '|' && !in_single && !in_double) {
             if (num_cmds == MAX_CMDS) {
-                printf("sh: more than %d commands in a pipeline\n", MAX_CMDS);
+                fprintf(stderr, "sh: more than %d commands in a pipeline\n", MAX_CMDS);
                 g_last_status = 2;
                 return;
             }
@@ -269,29 +300,32 @@ static void execute_pipeline(char *pipe_string)
     }
 
     static Command cmds[MAX_CMDS];
-    int background = 0;
     for (int i = 0; i < num_cmds; i++) {
-        parse_command(commands_str[i], &cmds[i]);
+        if (parse_command(commands_str[i], &cmds[i]) < 0) {
+            g_last_status = 2;
+            return;
+        }
         if (cmds[i].argc == 0) {
             if (num_cmds > 1) {
-                printf("sh: syntax error: empty command in a pipeline\n");
+                fprintf(stderr, "sh: syntax error: empty command in a pipeline\n");
                 g_last_status = 2;
             }
             return;
         }
-        background |= cmds[i].background;
     }
 
-    if (num_cmds == 1 && is_parent_builtin(cmds[0].argv[0])) {
+    if (num_cmds == 1 && !background && is_parent_builtin(cmds[0].argv[0])) {
         run_parent_builtin(&cmds[0]);
         return;
     }
 
-    // From the first fork to the wait: otherwise handle_sigchld can reap a
-    // stage that exits early, and wait_foreground loses its status.
+    // From the first fork to the wait, or handle_sigchld reaps a stage that exits early.
     sigset_t chld = 1u << (SIGCHLD - 1);
     sigset_t old_mask;
     sigprocmask(SIG_BLOCK, &chld, &old_mask);
+
+    // A child inherits unflushed parent output and would write it a second time.
+    fflush(stdout);
 
     int pids[MAX_CMDS];
     int started = 0;
@@ -302,14 +336,14 @@ static void execute_pipeline(char *pipe_string)
     for (int i = 0; i < num_cmds; i++) {
         int pipefd[2] = {-1, -1};
         if (i < num_cmds - 1 && pipe(pipefd) < 0) {
-            printf("sh: pipe failed\n");
+            fprintf(stderr, "sh: pipe: %s\n", strerror(errno));
             failed = 1;
             break;
         }
 
         int pid = fork();
         if (pid < 0) {
-            printf("sh: fork failed\n");
+            fprintf(stderr, "sh: fork: %s\n", strerror(errno));
             if (pipefd[0] >= 0) {
                 close(pipefd[0]);
                 close(pipefd[1]);
@@ -320,7 +354,13 @@ static void execute_pipeline(char *pipe_string)
 
         if (pid == 0) {
             sigprocmask(SIG_SETMASK, &old_mask, NULL);
-            setpgid(0, pgid);
+            // The child takes the terminal itself, so it never reads before the hand-over.
+            if (g_job_control) {
+                setpgid(0, pgid);
+                if (!background) {
+                    tcsetpgrp(0, getpgid(0));
+                }
+            }
 
             if (prev_pipe != -1) {
                 dup2(prev_pipe, 0);
@@ -337,7 +377,14 @@ static void execute_pipeline(char *pipe_string)
             }
             if (is_output_builtin(cmds[i].argv[0])) {
                 run_output_builtin(&cmds[i]);
+                fflush(stdout);
                 _exit(0);
+            }
+            // In a pipeline or the background, true, cd and the rest run in a subshell (POSIX).
+            if (is_parent_builtin(cmds[i].argv[0])) {
+                run_parent_builtin(&cmds[i]);
+                fflush(stdout);
+                _exit(g_last_status);
             }
             run_exec(&cmds[i]);
             _exit(1);
@@ -346,7 +393,9 @@ static void execute_pipeline(char *pipe_string)
         if (i == 0) {
             pgid = pid;
         }
-        setpgid(pid, pgid);
+        if (g_job_control) {
+            setpgid(pid, pgid);
+        }
         pids[started++] = pid;
 
         if (prev_pipe != -1) {
@@ -364,8 +413,8 @@ static void execute_pipeline(char *pipe_string)
 
     if (failed) {
         // A half-built pipeline is taken down and reaped, not left running.
-        if (pgid > 0) {
-            kill(-pgid, SIGKILL);
+        for (int i = 0; i < started; i++) {
+            kill(pids[i], SIGKILL);
         }
         for (int i = 0; i < started; i++) {
             waitpid(pids[i], NULL, 0);
@@ -380,13 +429,8 @@ static void execute_pipeline(char *pipe_string)
     sigprocmask(SIG_SETMASK, &old_mask, NULL);
 }
 
-/* Run one leaf command (already free of ; && ||) through $-expansion, operator
- * spacing, and the pipeline executor. Whitespace-only segments are no-ops.
- *
- * Variable expansion happens HERE, per command, rather than once for the whole
- * line, so that $? and $VAR reflect commands run earlier in the same line
- * (e.g. `false; echo $?` and `export X=1; echo $X`). */
-static void run_pipeline_segment(char *cmd)
+// Expands per command, so $? and $VAR see earlier commands on the line: `false; echo $?`.
+static void run_pipeline_segment(char *cmd, int background)
 {
     char *s = cmd;
     while (*s == ' ' || *s == '\t') {
@@ -396,36 +440,49 @@ static void run_pipeline_segment(char *cmd)
         return;
     }
 
-    char *vexp = malloc(CMD_MAX_LEN * 2);
-    char *expanded = malloc(CMD_MAX_LEN * 2);
+    char *vexp = malloc(EXPAND_MAX);
+    char *expanded = malloc(EXPAND_MAX);
     if (!vexp || !expanded) {
-        printf("sh: memory allocation failed\n");
-        free(vexp);
-        free(expanded);
-        return;
+        fprintf(stderr, "sh: memory allocation failed\n");
+        g_last_status = 1;
+    } else if (expand_variables(cmd, vexp, EXPAND_MAX) < 0
+               || expand_operators(vexp, expanded, EXPAND_MAX) < 0) {
+        g_last_status = 2;
+    } else {
+        execute_pipeline(expanded, background);
     }
-    expand_variables(cmd, vexp, CMD_MAX_LEN * 2);
-    expand_operators(vexp, expanded, CMD_MAX_LEN * 2);
-    execute_pipeline(expanded);
     free(vexp);
     free(expanded);
 }
 
-/*
- * run_conditional_list - Executes a ';'-free segment whose commands may be joined
- * by && and ||, with short-circuit evaluation driven by $?.
- *
- * Left-associative: each link runs based only on the immediately preceding
- * connector and the running status. Skipping leaves the status untouched, which
- * makes mixed chains like `false && a || b` behave as sh does (b runs).
- */
-static void run_conditional_list(char *segment)
+enum {
+    CONN_ALWAYS,
+    CONN_AND,
+    CONN_OR
+};
+
+// Runs each command whose connector the status so far allows.
+static void run_links(char **cmds, const int *conn, int n, int background)
 {
-    enum {
-        CONN_ALWAYS,
-        CONN_AND,
-        CONN_OR
-    };
+    for (int i = 0; i < n; i++) {
+        int run;
+        if (conn[i] == CONN_AND) {
+            run = (g_last_status == 0);
+        } else if (conn[i] == CONN_OR) {
+            run = (g_last_status != 0);
+        } else {
+            run = 1;
+        }
+
+        if (run) {
+            run_pipeline_segment(cmds[i], background);
+        }
+    }
+}
+
+// && and || left to right on $?; a skipped link keeps the status, so `false && a || b` runs b.
+static void run_conditional_list(char *segment, int background)
+{
     char *cmds[MAX_CMDS];
     int conn[MAX_CMDS];
     int n = 0;
@@ -441,8 +498,10 @@ static void run_conditional_list(char *segment)
         } else if (*p == '"' && !in_single) {
             in_double = !in_double;
         } else if (!in_single && !in_double && (*p == '&' || *p == '|') && p[1] == *p) {
-            if (n >= MAX_CMDS) {
-                break;
+            if (n == MAX_CMDS) {
+                fprintf(stderr, "sh: more than %d commands joined by && and ||\n", MAX_CMDS);
+                g_last_status = 2;
+                return;
             }
             conn[n] = (*p == '&') ? CONN_AND : CONN_OR;
             *p = '\0';
@@ -452,41 +511,54 @@ static void run_conditional_list(char *segment)
         }
     }
 
-    for (int i = 0; i < n; i++) {
-        int run;
-        if (conn[i] == CONN_AND) {
-            run = (g_last_status == 0);
-        } else if (conn[i] == CONN_OR) {
-            run = (g_last_status != 0);
-        } else {
-            run = 1;
+    // A backgrounded && / || list runs in a subshell, so its links still wait on each other.
+    if (background && n > 1) {
+        fflush(stdout);
+        int pid = fork();
+        if (pid < 0) {
+            fprintf(stderr, "sh: fork: %s\n", strerror(errno));
+            g_last_status = 1;
+            return;
         }
-
-        if (run) {
-            run_pipeline_segment(cmds[i]);
+        if (pid == 0) {
+            if (g_job_control) {
+                setpgid(0, 0);
+            }
+            g_job_control = false;
+            run_links(cmds, conn, n, 0);
+            fflush(stdout);
+            _exit(g_last_status);
         }
+        if (g_job_control) {
+            setpgid(pid, pid);
+        }
+        g_last_status = 0;
+        return;
     }
+    run_links(cmds, conn, n, background);
 }
+
+#define MAX_LISTS 16
 
 void execute_line(char *line)
 {
-    char *work = malloc(CMD_MAX_LEN);
+    // A copy, since splitting writes into it, as long as the line itself.
+    char *work = sh_strdup(line);
     if (!work) {
-        printf("sh: memory allocation failed\n");
+        fprintf(stderr, "sh: memory allocation failed\n");
+        g_last_status = 1;
         return;
     }
 
-    /* Comments are stripped once, up front. Operator splitting (below) and
-     * $-expansion (per command, deeper down) run on the raw text so that
-     * expansion cannot inject or hide control operators. */
-    strncpy(work, line, CMD_MAX_LEN - 1);
-    work[CMD_MAX_LEN - 1] = '\0';
+    // Splitting happens before expansion, so expanded text can neither add nor hide an operator.
     strip_comment(work);
 
-    // Split by ';' (quote-aware) into sequential lists.
-    char *seq_commands[16];
-    int num_seq = 0;
-    seq_commands[num_seq++] = work;
+    // Split on ';' and a lone '&' (quote-aware); '&' runs the list before it in the background.
+    char *lists[MAX_LISTS];
+    int background[MAX_LISTS];
+    int num_lists = 0;
+    lists[num_lists] = work;
+    background[num_lists++] = 0;
 
     int in_single = 0, in_double = 0;
     for (char *p = work; *p; p++) {
@@ -494,16 +566,30 @@ void execute_line(char *line)
             in_single = !in_single;
         } else if (*p == '"' && !in_single) {
             in_double = !in_double;
-        } else if (*p == ';' && !in_single && !in_double) {
-            *p = '\0';
-            if (num_seq < 16) {
-                seq_commands[num_seq++] = p + 1;
+        } else if (!in_single && !in_double && (*p == ';' || *p == '&')) {
+            if (*p == '&' && p[1] == '&') {
+                p++;
+                continue;
             }
+            // The & of >&N names a descriptor.
+            if (*p == '&' && p > work && (p[-1] == '>' || p[-1] == '<')) {
+                continue;
+            }
+            if (num_lists == MAX_LISTS) {
+                fprintf(stderr, "sh: more than %d commands separated by ; and &\n", MAX_LISTS);
+                g_last_status = 2;
+                free(work);
+                return;
+            }
+            background[num_lists - 1] = *p == '&';
+            *p = '\0';
+            lists[num_lists] = p + 1;
+            background[num_lists++] = 0;
         }
     }
 
-    for (int i = 0; i < num_seq; i++) {
-        run_conditional_list(seq_commands[i]);
+    for (int i = 0; i < num_lists; i++) {
+        run_conditional_list(lists[i], background[i]);
     }
 
     free(work);

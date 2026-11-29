@@ -3,36 +3,61 @@
  */
 
 #include "core/lock.h"
-#include "core/lockdep.h"
-
-#include "panic.h"
 
 #include "arch/exception.h"
-
 #include "arch/irq.h"
 
-/*
- * Per-core count of spinlocks held. The timer interrupt consults this before
- * preempting: a task holding a spinlock must run on until it releases, or a
- * core spinning for that lock waits on a task that is no longer scheduled.
- *
- * Raised before the acquire rather than after, so there is no window where the
- * lock is held but the count does not yet say so. Acquire and release always
- * happen on the same core, because preemption is exactly what this prevents.
- */
-static volatile int preempt_count[CPU_MAX_CORES];
+#include "core/lockdep.h"
+#include "panic.h"
+#include "sched/sched.h"
+
+// The count lives in the task, so it follows the task if it moves to another core.
+static void preempt_disable(void)
+{
+    struct task *t = sched_current_task();
+
+    if (t == NULL) {
+        return;
+    }
+
+    t->preempt_count++;
+
+    asm volatile("" ::: "memory");
+}
+
+static void preempt_enable(void)
+{
+    asm volatile("" ::: "memory");
+
+    struct task *t = sched_current_task();
+
+    if (t == NULL) {
+        return;
+    }
+
+    t->preempt_count--;
+
+    if (t->preempt_count < 0) {
+        PANIC("preempt_enable: unbalanced unlock");
+    }
+
+    asm volatile("" ::: "memory");
+
+    if (t->preempt_count == 0 && t->need_resched && irqs_enabled() && !irq_in_handler()) {
+        sched_schedule();
+    }
+}
 
 int preempt_active(void)
 {
-    return preempt_count[cpu_id()] != 0;
+    struct task *t = sched_current_task();
+    return t && t->preempt_count != 0;
 }
 
 void spin_lock(spinlock_t *lock)
 {
-    /* Before lockdep, not after: lockdep_acquire takes a global lock of its
-     * own, and being preempted inside it leaves every other core spinning for
-     * that lock behind a task that is no longer scheduled. */
-    preempt_count[cpu_id()]++;
+    // Before lockdep, not after: preempted inside lockdep's lock, other cores would spin on it.
+    preempt_disable();
     lockdep_acquire(lock);
 
     unsigned int tmp;
@@ -49,7 +74,35 @@ void spin_lock(spinlock_t *lock)
                  : "memory");
 }
 
-void spin_unlock(spinlock_t *lock)
+int spin_trylock(spinlock_t *lock)
+{
+    preempt_disable();
+
+    unsigned int old;
+    unsigned int tmp;
+    unsigned int one = 1;
+
+    asm volatile("1: ldaxr   %w0, [%2]\n"
+                 "   cbnz    %w0, 2f\n"
+                 "   stxr    %w1, %w3, [%2]\n"
+                 "   cbnz    %w1, 1b\n"
+                 "   b       3f\n"
+                 "2: clrex\n"
+                 "3:\n"
+                 : "=&r"(old), "=&r"(tmp)
+                 : "r"(&lock->locked), "r"(one)
+                 : "memory");
+
+    if (old) {
+        preempt_enable();
+        return 0;
+    }
+    // After the fact: a trylock cannot deadlock, but it is held like any other lock.
+    lockdep_acquire(lock);
+    return 1;
+}
+
+static inline void spin_unlock_raw(spinlock_t *lock)
 {
     lockdep_release(lock);
 
@@ -58,8 +111,12 @@ void spin_unlock(spinlock_t *lock)
                  :
                  : "r"(0), "r"(&lock->locked)
                  : "memory");
+}
 
-    preempt_count[cpu_id()]--;
+void spin_unlock(spinlock_t *lock)
+{
+    spin_unlock_raw(lock);
+    preempt_enable();
 }
 
 unsigned long spin_lock_irqsave(spinlock_t *lock)
@@ -71,31 +128,22 @@ unsigned long spin_lock_irqsave(spinlock_t *lock)
 
 void spin_unlock_irqrestore(spinlock_t *lock, unsigned long flags)
 {
-    spin_unlock(lock);
+    spin_unlock_raw(lock);
     irq_restore(flags);
+    preempt_enable();
 }
 
-/*
- * atomic_set - Stores an initial value into an atomic.
- */
 void atomic_set(atomic_t *a, int value)
 {
     __atomic_store_n(&a->counter, value, __ATOMIC_RELAXED);
 }
 
-/*
- * atomic_inc - Atomically adds 1 to an atomic variable.
- */
 void atomic_inc(atomic_t *a)
 {
     __atomic_fetch_add(&a->counter, 1, __ATOMIC_RELAXED);
 }
 
-/*
- * atomic_dec_and_test - Atomically subtracts 1 and returns 1 if result is zero.
- *
- * Enforces acquire-release ordering so prior stores are visible before destruction.
- */
+// Acquire-release, so stores made before the last reference drops reach its destructor.
 int atomic_dec_and_test(atomic_t *a)
 {
     int now = __atomic_sub_fetch(&a->counter, 1, __ATOMIC_ACQ_REL);

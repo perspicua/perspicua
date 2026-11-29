@@ -12,6 +12,8 @@
 #include "uapi/errno.h"
 
 #include "fs/vfs.h"
+#include "mm/slab.h"
+#include "sched/sched.h"
 
 // Scratch paths live at the root of the mounted image.
 #define SCRATCH_FILE "/tvfs.tmp"
@@ -49,6 +51,27 @@ static int readdir_arena_intact(size_t count)
     return 1;
 }
 
+#define DEEP_CHAIN 3000
+
+static int deep_released;
+static struct vfs_vnode *deep_leaf;
+static volatile int deep_done;
+
+static void count_release(struct vfs_vnode *node)
+{
+    (void)node;
+    deep_released++;
+}
+
+static struct vfs_vnode_ops deep_ops = {.release = count_release};
+
+// On a task's own kernel stack, which is what a process exiting with a deep cwd uses.
+static void release_deep_chain(void)
+{
+    vfs_vnode_put(deep_leaf);
+    deep_done = 1;
+}
+
 void test_vfs(void)
 {
     TEST_SUITE_BEGIN("VFS");
@@ -59,6 +82,7 @@ void test_vfs(void)
         struct vfs_vnode *root = vfs_resolve_path("/", NULL, &err);
         TEST_ASSERT("resolve root", root != NULL);
         TEST_ASSERT_EQ("root is a directory", root->type, VFS_VNODE_TYPE_DIR);
+        vfs_vnode_put(root);
 
         err = 0;
         struct vfs_vnode *missing = vfs_resolve_path("/definitely_not_here", NULL, &err);
@@ -146,6 +170,7 @@ void test_vfs(void)
         struct vfs_vnode *dir = vfs_resolve_path(SCRATCH_DIR, NULL, &err);
         TEST_ASSERT("resolve new directory", dir != NULL);
         TEST_ASSERT_EQ("new directory is a dir", dir->type, VFS_VNODE_TYPE_DIR);
+        vfs_vnode_put(dir);
 
         TEST_ASSERT_EQ("rmdir", vfs_rmdir(SCRATCH_DIR), 0);
         TEST_ASSERT("removed directory is gone", vfs_stat(SCRATCH_DIR, &st) != 0);
@@ -269,7 +294,11 @@ void test_vfs(void)
 
         TEST_ASSERT_EQ("unlink file with trailing slash fails", vfs_unlink("/tslashf.txt/"),
                        -ENOTDIR);
-        TEST_ASSERT("file survived", vfs_open(f, O_RDONLY) >= 0);
+        int survivor = vfs_open(f, O_RDONLY);
+        TEST_ASSERT("file survived", survivor >= 0);
+        if (survivor >= 0) {
+            vfs_close(survivor);
+        }
         TEST_ASSERT_EQ("cleanup slash file", vfs_unlink(f), 0);
     }
 
@@ -406,6 +435,61 @@ void test_vfs(void)
         vfs_unlink(f);
     }
 
+    // a rename stays inside one filesystem: procfs's internal_info is a pid, not a cluster
+    {
+        const char *f = "/txdev.tmp";
+        int fd = vfs_open(f, O_RDWR | O_CREAT | O_TRUNC);
+        TEST_ASSERT("create cross-device probe", fd >= 0);
+        if (fd >= 0) {
+            vfs_write(fd, "keep", 4);
+            vfs_close(fd);
+        }
+
+        TEST_ASSERT_EQ("rename into a procfs directory is refused",
+                       vfs_rename(f, "/proc/0/txdev.tmp"), -EXDEV);
+        TEST_ASSERT_EQ("rename into the procfs root is refused", vfs_rename(f, "/proc/txdev.tmp"),
+                       -EXDEV);
+
+        struct stat st;
+        TEST_ASSERT("the source survives the refusals", vfs_stat(f, &st) == 0 && st.st_size == 4);
+        vfs_unlink(f);
+    }
+
+    // a create that finds the name already there refuses rather than adding a second entry
+    {
+        const char *name = "tdup_long_name.tmp";
+        int err = 0;
+        struct vfs_vnode *root = vfs_resolve_path("/", NULL, &err);
+        TEST_ASSERT("resolve root for the duplicate create", root != NULL);
+        if (root) {
+            TEST_ASSERT_EQ("first create", root->ops->create(root, name), 0);
+            TEST_ASSERT_EQ("second create of the same name", root->ops->create(root, name),
+                           -EEXIST);
+            vfs_vnode_put(root);
+        }
+
+        int entries = 0;
+        int fd = vfs_open("/", O_RDONLY);
+        static struct dirent batch[8];
+        int n;
+        while (fd >= 0 && (n = vfs_readdir(fd, batch, sizeof(batch))) > 0) {
+            for (int i = 0; i < n; i++) {
+                entries += strcmp(batch[i].d_name, name) == 0;
+            }
+        }
+        if (fd >= 0) {
+            vfs_close(fd);
+        }
+        TEST_ASSERT_EQ("the name has one directory entry", entries, 1);
+
+        int ofd = vfs_open("/tdup_long_name.tmp", O_RDWR | O_CREAT);
+        TEST_ASSERT("O_CREAT on the existing name opens it", ofd >= 0);
+        if (ofd >= 0) {
+            vfs_close(ofd);
+        }
+        while (vfs_unlink("/tdup_long_name.tmp") == 0) {}
+    }
+
     // SEEK_END sees what another descriptor appended, and whence is checked
     {
         const char *f = "/tseek.tmp";
@@ -446,6 +530,31 @@ void test_vfs(void)
             vfs_close(rfd);
         }
         vfs_unlink(f);
+    }
+
+    // releasing the last reference to a deep chain walks it without a stack frame per level
+    {
+        struct vfs_vnode *leaf = NULL;
+        int built = 0;
+        for (int i = 0; i < DEEP_CHAIN; i++) {
+            struct vfs_vnode *n = slab_alloc(sizeof(struct vfs_vnode));
+            if (!n) {
+                break;
+            }
+            memset(n, 0, sizeof(*n));
+            n->ops = &deep_ops;
+            n->parent = leaf;
+            atomic_set(&n->refcount, 1);
+            leaf = n;
+            built++;
+        }
+        deep_released = 0;
+        deep_done = 0;
+        deep_leaf = leaf;
+        sched_create_task(release_deep_chain);
+        WAIT_UNTIL(deep_done);
+        TEST_ASSERT_EQ("a deep chain is released whole", deep_released, built);
+        TEST_ASSERT_EQ("setup: the chain was built", built, DEEP_CHAIN);
     }
 
     TEST_SUITE_END("VFS");

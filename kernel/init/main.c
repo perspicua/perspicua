@@ -1,68 +1,58 @@
 /*
- * kernel/init/main.c - Kernel entry point and system initialization sequence.
+ * main.c - Kernel entry point and system initialization sequence.
  */
 
-#include "mm/asid.h"
-#include "uapi/errno.h"
-
 #include <stdint.h>
+
 #include "stdio.h"
 #include "string.h"
-#include "panic.h"
 
-#include "mm/addr.h"
-#include "mm/pmm.h"
-#include "mm/mmu.h"
-#include "mm/heap.h"
-#include "mm/slab.h"
+#include "uapi/errno.h"
 
+#include "arch/irq.h"
+
+#include "build_info.h"
 #include "core/lock.h"
 #include "core/lockdep.h"
-#include "arch/irq.h"
 #include "core/timer.h"
 #include "core/tty.h"
-
-#include "sched/sched.h"
-#include "sched/process.h"
-
-#include "fs/vfs.h"
-#include "fs/devfs.h"
-#include "fs/procfs.h"
-#include "fs/fat32.h"
-#include "fs/pagecache.h"
-
-#include "driver/gpio.h"
+#include "debug/crash_test.h"
+#include "devicetree/fdt.h"
+#include "driver/block.h"
 #include "driver/device.h"
-#include "driver/uart.h"
-#include "driver/gic.h"
-#include "driver/mailbox.h"
 #include "driver/fb.h"
 #include "driver/fb_console.h"
+#include "driver/gic.h"
+#include "driver/gpio.h"
+#include "driver/mailbox.h"
 #include "driver/sd.h"
-#include "driver/block.h"
-
-#include "devicetree/fdt.h"
+#include "driver/uart.h"
+#include "fs/devfs.h"
+#include "fs/fat32.h"
+#include "fs/pagecache.h"
+#include "fs/procfs.h"
+#include "fs/vfs.h"
+#include "mm/addr.h"
+#include "mm/heap.h"
+#include "mm/mmu.h"
+#include "mm/pmm.h"
+#include "mm/slab.h"
+#include "panic.h"
+#include "sched/process.h"
+#include "sched/sched.h"
 
 #ifdef CONFIG_TESTS
     #include "test.h"
 #endif
-
-// Kernel metadata and versioning
-#define KERNEL_VERSION "0.1.1"
 
 // Defined in arch/boot.S
 extern void _entry(void);
 
 #ifdef CONFIG_SMP
 
-volatile int cores_online_count = 1;
+static volatile int cores_online_count = 1;
 
-/*
- * smp_init - Brings up secondary CPU cores.
- *
- * Reads CPU release addresses from FDT spin tables and signals
- * an event to wake parked cores.
- */
+// Releases the parked secondary cores through the FDT spin-table addresses.
 static void smp_init(void)
 {
     pr_info("smp: Bringing up secondary cores...\n");
@@ -106,6 +96,9 @@ static void smp_init(void)
     }
 }
 
+// Entered from boot.S on each secondary core.
+void secondary_main(void);
+
 __attribute__((used)) void secondary_main(void)
 {
     mmu_secondary_init();
@@ -119,7 +112,6 @@ __attribute__((used)) void secondary_main(void)
 
     sched_secondary_init();
 
-    // Secondary cores enter the scheduler or wait for events
     for (;;) {
         asm volatile("wfe");
     }
@@ -136,7 +128,7 @@ static void smp_init(void)
 
 static void print_banner(void)
 {
-    pr_info("perspicua kernel v%s (" __DATE__ " " __TIME__ ")\n", KERNEL_VERSION);
+    pr_info("perspicua kernel v%s (built %s)\n", PERSPICUA_VERSION, PERSPICUA_BUILD_DATE);
 }
 
 __attribute__((used)) int main(uintptr_t global_dtb_ptr)
@@ -153,6 +145,13 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
 
     print_banner();
 
+    int arm_mhz = mbox_arm_clock_to_max();
+    if (arm_mhz > 0) {
+        pr_info("cpu: ARM clock set to %d MHz\n", arm_mhz);
+    } else {
+        pr_warn("cpu: firmware did not raise the ARM clock\n");
+    }
+
     lockdep_init();
 
     // Stage 2: Memory management initialization
@@ -160,7 +159,6 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
 
     pmm_init();
     mmu_init();
-    asid_init();
 
     pagecache_init();
 
@@ -187,24 +185,22 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
 
     driver_probe_devices();
 
-    // Root filesystem initialization (FAT32)
     if (fat32_init("sd0") == 0) {
         vfs_mount("/", fat32_get_root_node());
     } else {
         PANIC("fat32: failed to mount root filesystem from sd0 — cannot continue");
     }
 
-    // Mount auxiliary filesystems
     vfs_mount("/dev", devfs_get_root());
     procfs_init();
 
     enable_interrupts();
+    crash_test_start();
 #ifdef CONFIG_TESTS
     run_all_tests();
     run_scheduler_tests();
 #endif
 
-    // Launch primary user-space application
     if (process_create_from_file("/bin/init.elf", 1) != 0) {
         pr_err("init: Failed to load init\n");
     }
@@ -214,10 +210,6 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
     run_post_init_tests();
 #endif
 
-    // Main thread parks while scheduler handles execution
-    while (1) {
-        asm volatile("wfe");
-    }
-
-    return 0;
+    // Nothing is left for the boot thread; a parked one would still take turns on a core.
+    sched_exit_current();
 }

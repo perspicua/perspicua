@@ -10,10 +10,13 @@
 #include "stdio.h"
 #include "io.h"
 #include "panic.h"
+#include "uapi/errno.h"
 
 #include "arch/uaccess.h"
 
 #include "arch/irq.h"
+#include "core/lock.h"
+#include "core/lockdep.h"
 #include "core/timer.h"
 #include "core/signals.h"
 #include "core/syscall.h"
@@ -22,6 +25,8 @@
 #include "sched/sched.h"
 #include "sched/process.h"
 #include "driver/gic.h"
+
+uint8_t exception_stacks[CPU_MAX_CORES][EXCEPTION_STACK_SIZE] __attribute__((aligned(16)));
 
 extern unsigned long __ex_table_start[];
 extern unsigned long __ex_table_end[];
@@ -124,8 +129,22 @@ static void handle_abort(struct exception_trap_frame *tf, uint32_t ec, uintptr_t
     if (is_write && (fsc >= FSC_PERMISSION_L1 && fsc <= FSC_PERMISSION_L3) && (far < KERNEL_VMA)) {
         struct process *p = process_current();
         if (p && p->user_pgd) {
-            if (mmu_handle_cow(p->user_pgd, far) == 0) {
+            int cow_ret = mmu_handle_cow(p->user_pgd, far);
+            if (cow_ret == 0) {
                 return;
+            }
+            int pid = process_current_pid();
+            if (cow_ret == -ENOMEM && pid > 0) {
+                printk("\n[OOM] Out of memory for a copy-on-write page in PID %d (%s)\n", pid,
+                       p->name);
+                printk("  FAR_EL1  : 0x%016lx\n", far);
+                printk("  ELR_EL1  : 0x%016lx  (faulting PC)\n", tf->elr_el1);
+                printk("  Action   : SIGKILL to PID %d\n", pid);
+                signal_raise_fault(SIGKILL);
+                // A kernel access still unwinds through its fixup; the kill lands on return to EL0.
+                if (is_user_fault) {
+                    return;
+                }
             }
         }
     }
@@ -137,7 +156,7 @@ static void handle_abort(struct exception_trap_frame *tf, uint32_t ec, uintptr_t
     if (is_user_fault) {
         int pid = process_current_pid();
         if (pid < 0) {
-            pr_err("\n[FAULT] user abort with no owning process — halting\n");
+            pr_err("[FAULT] user abort with no owning process — halting\n");
             while (1) {
                 asm volatile("wfe");
             }
@@ -163,10 +182,20 @@ static void handle_abort(struct exception_trap_frame *tf, uint32_t ec, uintptr_t
             printk("  Action   : %s to PID %d\n", sig == SIGBUS ? "SIGBUS" : "SIGSEGV", pid);
         }
     } else {
+        struct task *t = sched_current_task();
+        if (t && kstack_guard_contains(t->stack, far)) {
+            uintptr_t stack_base = (uintptr_t)t->stack + SCHED_STACK_GUARD_PAGES * PAGE_SIZE;
+            uintptr_t stack_top = kstack_top(t->stack);
+            pr_err("[KERNEL FAULT] Kernel stack overflow in task id=%lu pid=%u: SP=0x%016lx, stack "
+                   "0x%016lx-0x%016lx\n",
+                   t->id, t->pid, tf->sp_el1, stack_base, stack_top);
+            PANIC_TF("Kernel stack overflow", tf);
+        }
+
         if (far < 0x1000) {
-            pr_err("\n[KERNEL FAULT] NULL pointer dereference (FAR=0x%016lx)\n", far);
+            pr_err("[KERNEL FAULT] NULL pointer dereference (FAR=0x%016lx)\n", far);
         } else {
-            pr_err("\n[KERNEL FAULT] %s at FAR=0x%016lx, FSC=%s\n",
+            pr_err("[KERNEL FAULT] %s at FAR=0x%016lx, FSC=%s\n",
                    is_inst ? "Instruction abort" : (is_write ? "Write fault" : "Read fault"), far,
                    fsc_to_string(fsc));
         }
@@ -192,6 +221,13 @@ void exception_unhandled_vector(void)
     printk("  FAR_EL1  : 0x%016lx\n", far);
 
     PANIC("Unhandled exception vector");
+}
+
+static int irq_depth[CPU_MAX_CORES] = {0};
+
+int irq_in_handler(void)
+{
+    return irq_depth[cpu_id()] != 0;
 }
 
 /*
@@ -229,11 +265,26 @@ void exception_irq_handler(void)
         }
     }
 
+    int cpu = cpu_id();
+    irq_depth[cpu]++;
     irq_result_t res = irq_dispatch(irq_id);
+    irq_depth[cpu]--;
 
     mmio_write(gic_c_eoir, iar);
 
-    if (res == IRQ_HANDLED_RESCHED) {
+    struct task *t = sched_current_task();
+
+    if (t == NULL) {
+        return;
+    }
+
+    // The reschedule waits while the interrupted task holds a spinlock.
+    if (res == IRQ_HANDLED_RESCHED || t->need_resched) {
+        if (preempt_active()) {
+            t->need_resched = 1;
+            return;
+        }
+
         sched_schedule();
     }
 }
@@ -296,5 +347,9 @@ void exception_sync_handler(struct exception_trap_frame *tf)
 
             PANIC_TF("Unhandled exception class", tf);
         }
+    }
+
+    if ((tf->spsr_el1 & 0xF) == 0) {
+        lockdep_assert_no_sleep_locks("return to user");
     }
 }

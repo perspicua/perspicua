@@ -1,30 +1,28 @@
 /*
- * test_syscall_bounds.c - Syscall dispatch driven with arguments no caller sends.
- *
- * A bad pointer is refused twice over, by the range checks and by the
- * unprivileged loads and stores the copy helpers use, so one layer regressing
- * alone does not fail a probe. What does is the kernel acting on a pointer it
- * should have refused, which the kernel-address probe makes visible by
- * pointing at the path of a file that exists.
+ * test_syscall_bounds.c - Every syscall driven with arguments no well-behaved caller sends.
  */
+
+#include "test.h"
 
 #include <stddef.h>
 #include <stdint.h>
-
-#include "test.h"
 
 #include "string.h"
 
 #include "uapi/errno.h"
 #include "uapi/fcntl.h"
+#include "uapi/mman.h"
 #include "uapi/signals.h"
 #include "uapi/syscalls.h"
+#include "uapi/wait.h"
 
 #include "core/syscall.h"
 #include "fs/vfs.h"
 #include "mm/addr.h"
+#include "mm/heap.h"
 #include "mm/mmu.h"
 #include "sched/process.h"
+#include "sched/sched.h"
 
 // Scratch user addresses, mapped into the borrowed pgd below.
 #define USER_RW_VA 0x0000000050000000UL
@@ -32,13 +30,21 @@
 
 #define USER_UNMAPPED_VA 0x0000000040000000UL
 
-// Highest number the dispatcher has a slot for.
-#define SYSCALL_MAX_NR SYS_SIGALTSTACK
+// A buffer as large as the read/write cap, mapped page by page for the bounce-buffer check.
+#define USER_BIG_VA 0x0000000060000000UL
 
 #define SCRATCH_PATH "/sbounds.tmp"
 
 // A kernel address a syscall must never accept as a user buffer.
 static char kernel_target[64];
+
+static int racing_child;
+
+static void child_exits_during_copy_out(void)
+{
+    process_table[racing_child]->exit_status = 3;
+    process_table[racing_child]->state = PROCESS_STATE_ZOMBIE;
+}
 
 struct ptr_probe {
     const char *name;
@@ -48,8 +54,7 @@ struct ptr_probe {
     uint64_t args[6];
 };
 
-// Paths and out-parameters only: nothing here is gated behind an fd lookup,
-// so the pointer is what decides the result.
+// Paths and out-parameters behind no fd lookup, so the pointer alone decides the result.
 static const struct ptr_probe ptr_probes[] = {
     {"open", SYS_OPEN, 0, 0, {0, O_RDONLY, 0, 0, 0, 0}},
     {"chdir", SYS_CHDIR, 0, 0, {0, 0, 0, 0, 0, 0}},
@@ -69,8 +74,7 @@ static const struct ptr_probe ptr_probes[] = {
     {"sigaltstack", SYS_SIGALTSTACK, 0, 1, {0, 0, 0, 0, 0, 0}},
 };
 
-// The subset above that the kernel writes through, so a read-only mapping has
-// to be refused as well as an absent one.
+// The subset above the kernel writes through, so a read-only mapping is refused as well.
 static const struct ptr_probe write_probes[] = {
     {"getcwd", SYS_GETCWD, 0, 0, {0, 64, 0, 0, 0, 0}},
     {"gettimeofday", SYS_GETTIMEOFDAY, 0, 0, {0, 0, 0, 0, 0, 0}},
@@ -78,12 +82,14 @@ static const struct ptr_probe write_probes[] = {
     {"sigpending", SYS_SIGPENDING, 0, 0, {0, 0, 0, 0, 0, 0}},
 };
 
-// Numbers the suite must not drive, and why. This list is the one place a
-// syscall is excused from the sweep, so a reason belongs with every entry.
+// The only syscalls excused from the sweep, each with its reason.
 struct skipped_syscall {
     uint64_t nr;
     const char *reason;
 };
+
+// Numbers below SYS_MAX that name no syscall.
+static const uint64_t unassigned[] = {5, 14, 17};
 
 static const struct skipped_syscall skipped[] = {
     {SYS_EXIT, "terminates the caller"},
@@ -96,12 +102,59 @@ static const struct skipped_syscall skipped[] = {
     {SYS_YIELD, "schedules away mid-suite"},
     {SYS_KILL, "signals whatever process the argument names"},
     {SYS_PIPE, "leaks a pipe and two fds into the kernel slot"},
-    {SYS_MMAP, "maps into the kernel slot's address space on success"},
     {SYS_SYNC, "flushes the volume the rest of the suite runs on"},
     {SYS_FSYNC, "flushes the volume the rest of the suite runs on"},
     {SYS_SETSID, "takes no argument to fail on and would resession slot 0"},
     {SYS_SETPGID, "would move slot 0 into another process group"},
     {SYS_TCSETPGRP, "would hand the terminal to whatever group the argument names"},
+};
+
+// Output buffers, behind a valid fd or path so only the pointer can be refused.
+struct out_probe {
+    const char *name;
+    uint64_t nr;
+    int ptr_arg;
+    int null_ok;
+    int fd_arg;  // >= 0: this arg gets the scratch file's fd
+    int dir_arg; // >= 0: this arg gets a directory fd
+    uint64_t args[6];
+};
+
+static const struct out_probe out_probes[] = {
+    {"read buf", SYS_READ, 1, 0, 0, -1, {0, 0, 16, 0, 0, 0}},
+    {"pread buf", SYS_PREAD, 1, 0, 0, -1, {0, 0, 16, 0, 0, 0}},
+    {"getdents buf", SYS_GETDENTS, 1, 0, -1, 0, {0, 0, sizeof(struct dirent), 0, 0, 0}},
+    {"fstat buf", SYS_FSTAT, 1, 0, 0, -1, {0, 0, 0, 0, 0, 0}},
+    {"stat buf", SYS_STAT, 1, 0, -1, -1, {USER_RW_VA, 0, 0, 0, 0, 0}},
+    {"sigaction old", SYS_SIGACTION, 2, 1, -1, -1, {SIGUSR1, 0, 0, 0, 0, 0}},
+    {"sigprocmask old", SYS_SIGPROCMASK, 2, 1, -1, -1, {0, 0, 0, 0, 0, 0}},
+    {"sigaltstack old", SYS_SIGALTSTACK, 1, 1, -1, -1, {0, 0, 0, 0, 0, 0}},
+};
+
+struct fd_probe {
+    const char *name;
+    uint64_t nr;
+    int fd_arg;
+    int open_arg; // >= 0: fd_arg is a target, so may be an empty slot; this arg gets an open fd
+    uint64_t args[6];
+};
+
+// Every unskipped syscall that takes an fd, with the bad fd in fd_arg.
+static const struct fd_probe fd_probes[] = {
+    {"read", SYS_READ, 0, -1, {0, USER_RW_VA, 16, 0, 0, 0}},
+    {"write", SYS_WRITE, 0, -1, {0, USER_RW_VA, 16, 0, 0, 0}},
+    {"close", SYS_CLOSE, 0, -1, {0, 0, 0, 0, 0, 0}},
+    {"dup2 old", SYS_DUP2, 0, -1, {0, 3, 0, 0, 0, 0}},
+    {"dup2 new", SYS_DUP2, 1, 0, {0, 0, 0, 0, 0, 0}},
+    {"getdents", SYS_GETDENTS, 0, -1, {0, USER_RW_VA, sizeof(struct dirent), 0, 0, 0}},
+    {"lseek", SYS_LSEEK, 0, -1, {0, 0, 0, 0, 0, 0}},
+    {"fcntl", SYS_FCNTL, 0, -1, {0, F_GETFL, 0, 0, 0, 0}},
+    {"pread", SYS_PREAD, 0, -1, {0, USER_RW_VA, 16, 0, 0, 0}},
+    {"pwrite", SYS_PWRITE, 0, -1, {0, USER_RW_VA, 16, 0, 0, 0}},
+    {"fstat", SYS_FSTAT, 0, -1, {0, USER_RW_VA, 0, 0, 0, 0}},
+    {"ftruncate", SYS_FTRUNCATE, 0, -1, {0, 0, 0, 0, 0, 0}},
+    {"tcgetpgrp", SYS_TCGETPGRP, 0, -1, {0, 0, 0, 0, 0, 0}},
+    {"mmap", SYS_MMAP, 4, -1, {0, PAGE_SIZE, PROT_READ, MAP_PRIVATE, 0, 0}},
 };
 
 // Pointer values a syscall must refuse whatever else it is handed.
@@ -147,6 +200,18 @@ static int is_skipped(uint64_t nr)
     return 0;
 }
 
+static int open_fds(void)
+{
+    struct process *kernel = process_table[0];
+    int n = 0;
+    unsigned long flags = spin_lock_irqsave(&kernel->fd_lock);
+    for (int i = 0; i < VFS_MAX_FDS; i++) {
+        n += kernel->fd_table[i] != NULL;
+    }
+    spin_unlock_irqrestore(&kernel->fd_lock, flags);
+    return n;
+}
+
 // Slot 0 starts with no cwd, and getcwd fails on that before its pointer.
 static void drop_cwd(void)
 {
@@ -172,8 +237,7 @@ void test_syscall_bounds(void)
 
         TEST_ASSERT_EQ("syscall 0 refused", test_syscall(0, args), -ENOSYS);
         TEST_ASSERT_EQ("gap in the table refused", test_syscall(5, args), -ENOSYS);
-        TEST_ASSERT_EQ("one past the table refused", test_syscall(SYSCALL_MAX_NR + 1, args),
-                       -ENOSYS);
+        TEST_ASSERT_EQ("one past the table refused", test_syscall(SYS_MAX + 1, args), -ENOSYS);
         TEST_ASSERT_EQ("far out of range refused", test_syscall(4096, args), -ENOSYS);
         TEST_ASSERT_EQ("a number that indexes nothing refused", test_syscall((uint64_t)-1, args),
                        -ENOSYS);
@@ -186,6 +250,12 @@ void test_syscall_bounds(void)
         for (size_t i = 0; i < sizeof(ptr_probes) / sizeof(ptr_probes[0]); i++) {
             if (is_skipped(ptr_probes[i].nr)) {
                 pr_err("test: %s is both driven and skipped [FAILED]\n", ptr_probes[i].name);
+                conflict = 1;
+            }
+        }
+        for (size_t i = 0; i < sizeof(fd_probes) / sizeof(fd_probes[0]); i++) {
+            if (is_skipped(fd_probes[i].nr)) {
+                pr_err("test: %s is both driven and skipped [FAILED]\n", fd_probes[i].name);
                 conflict = 1;
             }
         }
@@ -244,6 +314,44 @@ void test_syscall_bounds(void)
         TEST_ASSERT("every bad pointer is refused", ptr_ok);
     }
 
+    // a bad pointer in an output parameter is refused, with every other argument valid
+    {
+        int out_dir = vfs_open("/", O_RDONLY);
+        int out_ok = 1;
+
+        TEST_ASSERT("directory opened for output probes", out_dir >= 0);
+
+        for (size_t p = 0; out_dir >= 0 && p < sizeof(out_probes) / sizeof(out_probes[0]); p++) {
+            const struct out_probe *probe = &out_probes[p];
+
+            for (size_t b = 0; b < sizeof(bad_ptrs) / sizeof(bad_ptrs[0]); b++) {
+                if (bad_ptrs[b] == 0 && probe->null_ok) {
+                    continue;
+                }
+
+                uint64_t args[6];
+                memcpy(args, probe->args, sizeof(args));
+                if (probe->fd_arg >= 0) {
+                    args[probe->fd_arg] = (uint64_t)scratch_fd;
+                }
+                if (probe->dir_arg >= 0) {
+                    args[probe->dir_arg] = (uint64_t)out_dir;
+                }
+                args[probe->ptr_arg] = bad_ptrs[b];
+
+                if (test_syscall(probe->nr, args) >= 0) {
+                    pr_err("test: %s accepted pointer %lx [FAILED]\n", probe->name, bad_ptrs[b]);
+                    out_ok = 0;
+                }
+            }
+        }
+
+        if (out_dir >= 0) {
+            vfs_close(out_dir);
+        }
+        TEST_ASSERT("every bad output pointer is refused", out_ok);
+    }
+
     // a read-only mapping is not somewhere the kernel may write a result
     {
         int rodata_ok = 1;
@@ -264,8 +372,7 @@ void test_syscall_bounds(void)
         TEST_ASSERT("a read-only mapping is refused for output", rodata_ok);
     }
 
-    // the same calls with a writable pointer succeed, so the refusals above
-    // were about the pointer and not the call
+    // the same calls succeed with a writable pointer, so the pointer was what they refused
     {
         int rw_ok = 1;
 
@@ -338,31 +445,55 @@ void test_syscall_bounds(void)
     // The sweep below closes fd 0 and truncates whatever it names.
     vfs_close(scratch_fd);
 
-    // an fd is an index into a table, and every number outside it is an error
+    // an fd outside the table, or a slot in it with nothing open, is EBADF to every call
     {
-        static const int64_t bad_fds[] = {-1, -2147483648LL, 64, 65535, 0x7FFFFFFFFFFFFFFFLL};
+        static const int64_t bad_fds[] = {-1,          -2147483648LL, VFS_MAX_FDS - 1,
+                                          VFS_MAX_FDS, 65535,         0x7FFFFFFFFFFFFFFFLL};
+        int open_fd = vfs_open("/", O_RDONLY);
         int fd_ok = 1;
 
-        for (size_t f = 0; f < sizeof(bad_fds) / sizeof(bad_fds[0]); f++) {
-            uint64_t fd = (uint64_t)bad_fds[f];
+        TEST_ASSERT("fd sweep has an open fd to pair with",
+                    open_fd >= 0 && open_fd < VFS_MAX_FDS - 1);
 
-            uint64_t read_args[6] = {fd, USER_RW_VA, 16, 0, 0, 0};
-            uint64_t close_args[6] = {fd, 0, 0, 0, 0, 0};
-            uint64_t lseek_args[6] = {fd, 0, 0, 0, 0, 0};
-            uint64_t fstat_args[6] = {fd, USER_RW_VA, 0, 0, 0, 0};
-            uint64_t dup2_args[6] = {fd, fd, 0, 0, 0, 0};
-            uint64_t ftruncate_args[6] = {fd, 0, 0, 0, 0, 0};
+        // fd_flags follows fd_table, so with a flag set a bound off by one reads a non-NULL file.
+        struct process *kernel = process_table[0];
+        unsigned long fdflags = spin_lock_irqsave(&kernel->fd_lock);
+        int saved_flag = kernel->fd_flags[0];
+        kernel->fd_flags[0] = FD_CLOEXEC;
+        spin_unlock_irqrestore(&kernel->fd_lock, fdflags);
 
-            if (test_syscall(SYS_READ, read_args) >= 0 || test_syscall(SYS_CLOSE, close_args) >= 0
-                || test_syscall(SYS_LSEEK, lseek_args) >= 0
-                || test_syscall(SYS_FSTAT, fstat_args) >= 0
-                || test_syscall(SYS_DUP2, dup2_args) >= 0
-                || test_syscall(SYS_FTRUNCATE, ftruncate_args) >= 0) {
-                fd_ok = 0;
+        for (size_t p = 0; open_fd >= 0 && p < sizeof(fd_probes) / sizeof(fd_probes[0]); p++) {
+            const struct fd_probe *probe = &fd_probes[p];
+
+            for (size_t f = 0; f < sizeof(bad_fds) / sizeof(bad_fds[0]); f++) {
+                if (probe->open_arg >= 0 && bad_fds[f] >= 0 && bad_fds[f] < VFS_MAX_FDS) {
+                    continue;
+                }
+                uint64_t args[6];
+                memcpy(args, probe->args, sizeof(args));
+                args[probe->fd_arg] = (uint64_t)bad_fds[f];
+                if (probe->open_arg >= 0) {
+                    args[probe->open_arg] = (uint64_t)open_fd;
+                }
+
+                int64_t ret = test_syscall(probe->nr, args);
+                if (ret != -EBADF) {
+                    pr_err("test: %s on fd %ld returned %ld, not -EBADF [FAILED]\n", probe->name,
+                           (long)bad_fds[f], (long)ret);
+                    fd_ok = 0;
+                }
             }
         }
 
-        TEST_ASSERT("no out-of-table fd is accepted", fd_ok);
+        TEST_ASSERT("every fd-taking call refuses a bad fd with EBADF", fd_ok);
+
+        fdflags = spin_lock_irqsave(&kernel->fd_lock);
+        kernel->fd_flags[0] = saved_flag;
+        spin_unlock_irqrestore(&kernel->fd_lock, fdflags);
+
+        if (open_fd >= 0) {
+            vfs_close(open_fd);
+        }
     }
 
     // a kernel address is never a user buffer, whichever argument carries it
@@ -394,22 +525,109 @@ void test_syscall_bounds(void)
         TEST_ASSERT("a kernel address is refused and left untouched", kaddr_ok);
     }
 
-    // everything the table does not name, driven once with zeroed arguments:
-    // a number that faults never reaches the assertion
+    // each number the table does not name, once with zeroed arguments: a fault never returns
     {
         int swept = 0;
 
-        for (uint64_t nr = 1; nr <= SYSCALL_MAX_NR; nr++) {
+        for (uint64_t nr = 1; nr <= SYS_MAX; nr++) {
             if (is_skipped(nr)) {
                 continue;
             }
 
             uint64_t args[6] = {0};
-            test_syscall(nr, args);
-            swept++;
+            if (test_syscall(nr, args) != -ENOSYS) {
+                swept++;
+            }
         }
 
-        TEST_ASSERT("every unskipped syscall survives zeroed arguments", swept > 0);
+        int expected = SYS_MAX - (int)(sizeof(unassigned) / sizeof(unassigned[0]))
+                       - (int)(sizeof(skipped) / sizeof(skipped[0]));
+        TEST_ASSERT_EQ("every unskipped syscall survives zeroed arguments", swept, expected);
+    }
+
+    // a result that cannot be copied out is EFAULT, and pipe takes back the descriptors it made
+    {
+        int fds_before = open_fds();
+        syscall_test_fail_copy_out = 1;
+        uint64_t pargs[6] = {USER_RW_VA, 0, 0, 0, 0, 0};
+        int64_t pipe_rc = test_syscall(SYS_PIPE, pargs);
+        TEST_ASSERT_EQ("a pipe whose fds cannot be returned fails with EFAULT", pipe_rc, -EFAULT);
+        TEST_ASSERT_EQ("and leaves no descriptor open", open_fds(), fds_before);
+
+        strcpy(rw, SCRATCH_PATH);
+        syscall_test_fail_copy_out = 1;
+        uint64_t sargs[6] = {USER_RW_VA, USER_RW_VA + 256, 0, 0, 0, 0};
+        TEST_ASSERT_EQ("a stat whose buffer cannot be filled fails with EFAULT",
+                       test_syscall(SYS_STAT, sargs), -EFAULT);
+        syscall_test_fail_copy_out = 0;
+
+        // a waitpid whose status cannot be returned leaves the child to be waited for again
+        int child = process_test_claim_slot();
+        TEST_ASSERT("setup: a zombie child of slot 0", child > 0);
+        if (child > 0) {
+            process_table[child]->exit_status = 7 << 8;
+            process_table[child]->state = PROCESS_STATE_ZOMBIE;
+            uint64_t wargs[6] = {(uint64_t)child, USER_RW_VA + 512, 0, 0, 0, 0};
+
+            syscall_test_fail_copy_out = 1;
+            TEST_ASSERT_EQ("a waitpid whose status cannot be returned fails with EFAULT",
+                           test_syscall(SYS_WAITPID, wargs), -EFAULT);
+            syscall_test_fail_copy_out = 0;
+            TEST_ASSERT("and the child is still there to wait for", process_table[child] != NULL);
+            TEST_ASSERT_EQ("the next waitpid reaps it", test_syscall(SYS_WAITPID, wargs), child);
+            TEST_ASSERT_EQ("and returns its status", *(int *)(rw + 512), 7 << 8);
+            if (process_table[child]) {
+                process_test_release_slot((uint32_t)child);
+            }
+        }
+    }
+
+    // a child that exits while its stop is being copied out still reports the exit
+    {
+        static struct task stopped_task;
+        int child = process_test_claim_slot();
+        TEST_ASSERT("setup: a stopped child of slot 0", child > 0);
+        if (child > 0) {
+            stopped_task.state = SCHED_TASK_STOPPED;
+            process_table[child]->main_task = &stopped_task;
+            process_table[child]->stop_sig = SIGTSTP;
+            racing_child = child;
+            uint64_t wargs[6] = {(uint64_t)child, USER_RW_VA + 512, WUNTRACED, 0, 0, 0};
+
+            syscall_test_copy_out_hook = child_exits_during_copy_out;
+            TEST_ASSERT_EQ("waitpid reports the stop", test_syscall(SYS_WAITPID, wargs), child);
+            syscall_test_copy_out_hook = NULL;
+            TEST_ASSERT("as a stop", WIFSTOPPED(*(int *)(rw + 512)));
+            TEST_ASSERT("and leaves the exited child to be waited for",
+                        process_table[child] != NULL);
+            TEST_ASSERT_EQ("the next waitpid reaps it", test_syscall(SYS_WAITPID, wargs), child);
+            TEST_ASSERT_EQ("and returns its exit status", *(int *)(rw + 512), 3);
+            if (process_table[child]) {
+                process_table[child]->main_task = NULL;
+                process_test_release_slot((uint32_t)child);
+            }
+        }
+    }
+
+    // a transfer as large as the cap bounces through the page allocator and leaves the heap alone
+    {
+        int mapped = 1;
+        for (size_t i = 0; mapped && i < SYSCALL_MAX_RW_SIZE / PAGE_SIZE; i++) {
+            mapped =
+                test_map_user_page(pgd, USER_BIG_VA + i * PAGE_SIZE, MMU_PAGE_USER_DATA) != NULL;
+        }
+        TEST_ASSERT("setup: a user buffer as large as the cap", mapped);
+
+        int big_fd = vfs_open(SCRATCH_PATH, O_RDONLY);
+        uint64_t args[6] = {(uint64_t)big_fd, USER_BIG_VA, SYSCALL_MAX_RW_SIZE, 0, 0, 0};
+        heap_test_fail_nth(1);
+        int64_t r = mapped && big_fd >= 0 ? test_syscall(SYS_READ, args) : -1;
+        unsigned long left = heap_test_fail_nth(0);
+        if (big_fd >= 0) {
+            vfs_close(big_fd);
+        }
+        TEST_ASSERT_EQ("a read as large as the cap succeeds", r < 0 ? r : 0, 0);
+        TEST_ASSERT("and takes nothing from the heap", left == 1);
     }
 
     drop_cwd();

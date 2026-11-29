@@ -10,33 +10,24 @@
 #define SPINLOCK_INIT  {0}
 #define ATOMIC_INIT(i) {(i)}
 
-/*
- * struct spinlock_t - Simple busy-wait lock for short critical sections.
- *
- * Uses AArch64 exclusive monitors to provide mutual exclusion.
- */
+// Busy-wait lock for short critical sections; holding one disables preemption.
 typedef struct {
     volatile unsigned int locked;
 } spinlock_t;
 
-/*
- * struct atomic_t - Thread-safe integer counter.
- */
 typedef struct {
     volatile int counter;
 } atomic_t;
 
 void spin_lock(spinlock_t *lock);
 void spin_unlock(spinlock_t *lock);
+
+// Takes the lock if it is free and returns 1, or returns 0 at once; release with spin_unlock.
+int spin_trylock(spinlock_t *lock);
 unsigned long spin_lock_irqsave(spinlock_t *lock);
 void spin_unlock_irqrestore(spinlock_t *lock, unsigned long flags);
 
-/*
- * preempt_active - True while the calling core holds at least one spinlock.
- *
- * The timer interrupt must not preempt a lock holder: a core spinning for that
- * lock would then be waiting on a task that is no longer scheduled.
- */
+// True while the task holds a spinlock: switched out, it would leave its lock's waiters spinning.
 int preempt_active(void);
 
 void atomic_set(atomic_t *a, int value);

@@ -2,14 +2,21 @@
  * file.c - Standard I/O FILE streams implementation.
  */
 
+#include "stdio.h"
+
 #include <stddef.h>
+
+#include "errno.h"
+#include "fcntl.h"
+#include "stdlib.h"
+#include "string.h"
+#include "sys/stat.h"
+#include "unistd.h"
 
 #include "uapi/types.h"
 
-#include "stdio.h"
-#include "stdlib.h"
-#include "string.h"
-#include "syscall.h"
+// stdout holds data back when it is a pipe or a file; a terminal gets every write at once.
+#define STDOUT_BUF 4096
 
 static FILE _stdin = {.fd = 0, .error = 0, .eof = 0};
 static FILE _stdout = {.fd = 1, .error = 0, .eof = 0};
@@ -18,6 +25,57 @@ static FILE _stderr = {.fd = 2, .error = 0, .eof = 0};
 FILE *stdin = &_stdin;
 FILE *stdout = &_stdout;
 FILE *stderr = &_stderr;
+
+static char stdout_buf[STDOUT_BUF];
+static size_t stdout_len;
+static int stdout_mode = -1; // decided at the first write: 1 buffered, 0 not
+
+// Returns how many bytes went out; fewer than n only on a real error, never on EINTR.
+static size_t write_most(int fd, const char *s, size_t n)
+{
+    size_t done = 0;
+    while (done < n) {
+        int w = write(fd, s + done, n - done);
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            break;
+        }
+        done += (size_t)w;
+    }
+    return done;
+}
+
+static int write_all(int fd, const char *s, size_t n)
+{
+    return write_most(fd, s, n) == n ? 0 : -1;
+}
+
+static int stdout_buffered(void)
+{
+    if (stdout_mode < 0) {
+        struct stat st;
+        stdout_mode = fstat(1, &st) == 0 && !S_ISCHR(st.st_mode);
+    }
+    return stdout_mode;
+}
+
+static int stdout_put(const char *s, size_t n)
+{
+    if (!stdout_buffered()) {
+        return write_all(1, s, n);
+    }
+    if (stdout_len + n > STDOUT_BUF && fflush(stdout) != 0) {
+        return -1;
+    }
+    if (n >= STDOUT_BUF) {
+        return write_all(1, s, n);
+    }
+    memcpy(stdout_buf + stdout_len, s, n);
+    stdout_len += n;
+    return 0;
+}
 
 FILE *fopen(const char *pathname, const char *mode)
 {
@@ -60,6 +118,7 @@ FILE *fopen(const char *pathname, const char *mode)
     stream->fd = fd;
     stream->error = 0;
     stream->eof = 0;
+    stream->ungot = 0;
 
     return stream;
 }
@@ -70,8 +129,9 @@ int fclose(FILE *stream)
         return EOF;
     }
 
+    // The standard streams stay open, but what stdout holds back still has to go out.
     if (stream == stdin || stream == stdout || stream == stderr) {
-        return 0;
+        return fflush(stream) == 0 ? 0 : EOF;
     }
 
     int res = close(stream->fd);
@@ -86,16 +146,34 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
         return 0;
     }
 
-    int bytes_read = read(stream->fd, ptr, size * nmemb);
-    if (bytes_read < 0) {
+    if (nmemb > (size_t)-1 / size) {
         stream->error = 1;
-        return 0;
-    } else if (bytes_read == 0) {
-        stream->eof = 1;
         return 0;
     }
 
-    return (size_t)bytes_read / size;
+    // A short count must mean end of file or an error, so a pipe is read until either.
+    size_t want = size * nmemb, got = 0;
+    if (stream->ungot) {
+        *(unsigned char *)ptr = (unsigned char)(stream->ungot - 1);
+        stream->ungot = 0;
+        got = 1;
+    }
+    while (got < want) {
+        int r = read(stream->fd, (char *)ptr + got, want - got);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r < 0) {
+            stream->error = 1;
+            break;
+        }
+        if (r == 0) {
+            stream->eof = 1;
+            break;
+        }
+        got += (size_t)r;
+    }
+    return got / size;
 }
 
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream)
@@ -104,19 +182,34 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream)
         return 0;
     }
 
-    int bytes_written = write(stream->fd, ptr, size * nmemb);
-    if (bytes_written < 0) {
+    if (nmemb > (size_t)-1 / size) {
         stream->error = 1;
         return 0;
     }
 
-    return (size_t)bytes_written / size;
+    if (stream == stdout) {
+        if (stdout_put(ptr, size * nmemb) != 0) {
+            stream->error = 1;
+            return 0;
+        }
+        return nmemb;
+    }
+
+    size_t want = size * nmemb;
+    size_t done = write_most(stream->fd, ptr, want);
+    if (done < want) {
+        stream->error = 1;
+    }
+    return done / size;
 }
 
 int fseek(FILE *stream, off_t offset, int whence)
 {
     if (!stream) {
         return -1;
+    }
+    if (stream == stdout) {
+        fflush(stream);
     }
 
     int vfs_whence = SEEK_SET;
@@ -133,6 +226,7 @@ int fseek(FILE *stream, off_t offset, int whence)
     }
 
     stream->eof = 0;
+    stream->ungot = 0;
     return 0;
 }
 
@@ -141,8 +235,13 @@ off_t ftell(FILE *stream)
     if (!stream) {
         return -1;
     }
+    if (stream == stdout) {
+        fflush(stream);
+    }
 
-    return lseek(stream->fd, 0, SEEK_CUR);
+    // A byte ungetc pushed back has not been read yet.
+    off_t at = lseek(stream->fd, 0, SEEK_CUR);
+    return at > 0 && stream->ungot ? at - 1 : at;
 }
 
 int fgetc(FILE *stream)
@@ -163,6 +262,74 @@ int fputc(int c, FILE *stream)
     return EOF;
 }
 
+int getchar(void)
+{
+    return fgetc(stdin);
+}
+
+int putchar(int c)
+{
+    return fputc(c, stdout);
+}
+
+int ungetc(int c, FILE *stream)
+{
+    if (!stream || c == EOF || stream->ungot) {
+        return EOF;
+    }
+    stream->ungot = 1 + (unsigned char)c;
+    stream->eof = 0;
+    return (unsigned char)c;
+}
+
+char *fgets(char *s, int size, FILE *stream)
+{
+    if (!s || size <= 0 || !stream) {
+        return NULL;
+    }
+    int n = 0;
+    while (n < size - 1) {
+        int c = fgetc(stream);
+        if (c == EOF) {
+            break;
+        }
+        s[n++] = (char)c;
+        if (c == '\n') {
+            break;
+        }
+    }
+    if (n == 0 && size > 1) {
+        return NULL;
+    }
+    s[n] = '\0';
+    return s;
+}
+
+int fputs(const char *s, FILE *stream)
+{
+    size_t n = strlen(s);
+    return n == 0 || fwrite(s, 1, n, stream) == n ? 0 : EOF;
+}
+
+int puts(const char *s)
+{
+    return fputs(s, stdout) == 0 && fputc('\n', stdout) != EOF ? 0 : EOF;
+}
+
+int setvbuf(FILE *stream, char *buf, int mode, size_t size)
+{
+    (void)buf;
+    (void)size;
+    if (!stream || mode < _IOFBF || mode > _IONBF) {
+        return -1;
+    }
+    if (stream == stdout) {
+        fflush(stdout);
+        stdout_mode = mode == _IOFBF;
+    }
+    return 0;
+}
+
 int feof(FILE *stream)
 {
     return stream ? stream->eof : 1;
@@ -175,23 +342,46 @@ int ferror(FILE *stream)
 
 int fflush(FILE *stream)
 {
-    /* In this simple implementation, writes are unbuffered, so fflush is a no-op.
-     * If stream is NULL, we would flush all open streams, but we don't track them.
-     * Returns 0 on success, EOF on error.
-     */
-    (void)stream;
+    // Only stdout ever holds data back, and NULL means every stream.
+    if ((stream == stdout || stream == NULL) && stdout_len > 0) {
+        // Only what went out leaves the buffer; the rest waits for the next flush.
+        size_t done = write_most(1, stdout_buf, stdout_len);
+        memmove(stdout_buf, stdout_buf + done, stdout_len - done);
+        stdout_len -= done;
+        if (stdout_len > 0) {
+            stdout->error = 1;
+            return EOF;
+        }
+    }
     return 0;
 }
 
 int vfprintf(FILE *stream, const char *fmt, va_list args)
 {
-    char buf[256];
-    int len = vsnprintf(buf, sizeof(buf), fmt, args);
-    if (len > 0) {
-        size_t write_len = (size_t)len < sizeof(buf) ? (size_t)len : sizeof(buf) - 1;
-        fwrite(buf, 1, write_len, stream);
+    char small[256];
+    va_list again;
+    va_copy(again, args);
+    int len = vsnprintf(small, sizeof(small), fmt, args);
+
+    char *text = small;
+    // Too long for the stack buffer: format it again into one that fits.
+    if (len >= (int)sizeof(small)) {
+        text = malloc((size_t)len + 1);
+        if (text) {
+            vsnprintf(text, (size_t)len + 1, fmt, again);
+        }
     }
-    return len;
+    va_end(again);
+
+    if (len < 0 || !text) {
+        stream->error = 1;
+        return -1;
+    }
+    size_t written = len > 0 ? fwrite(text, 1, (size_t)len, stream) : 0;
+    if (text != small) {
+        free(text);
+    }
+    return written == (size_t)len ? len : -1;
 }
 
 int fprintf(FILE *stream, const char *fmt, ...)

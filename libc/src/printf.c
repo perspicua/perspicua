@@ -11,17 +11,56 @@
 
 #include "uapi/types.h"
 
+#include "libc/internal.h"
+
 #ifdef __KERNEL__
+    #include "arch/cpu.h"
+    #include "arch/irq.h"
     #include "core/lock.h"
     #include "core/timer.h"
+    #include "panic.h"
+
+// Whole messages go out one at a time, with IRQs left on while one is written.
 static spinlock_t printf_lock = SPINLOCK_INIT;
+static int printf_owner = -1;
+
+// An IRQ that prints on the core already writing goes straight through rather than wait on itself.
+static int printf_lock_take(void)
+{
+    // A core halted by a panic may hold it for good.
+    if (kernel_panicked) {
+        return 0;
+    }
+    for (;;) {
+        unsigned long flags = irq_save();
+        int core = cpu_id();
+        if (__atomic_load_n(&printf_owner, __ATOMIC_RELAXED) == core) {
+            irq_restore(flags);
+            return 0;
+        }
+        if (spin_trylock(&printf_lock)) {
+            __atomic_store_n(&printf_owner, core, __ATOMIC_RELAXED);
+            irq_restore(flags);
+            return 1;
+        }
+        irq_restore(flags);
+        while (__atomic_load_n(&printf_lock.locked, __ATOMIC_RELAXED)) {
+            asm volatile("yield");
+        }
+    }
+}
+
+static void printf_lock_drop(int taken)
+{
+    if (taken) {
+        unsigned long flags = irq_save();
+        __atomic_store_n(&printf_owner, -1, __ATOMIC_RELAXED);
+        spin_unlock_irqrestore(&printf_lock, flags);
+    }
+}
 #endif
 
-extern void __libc_write(const char *buf, size_t len);
-
 #define PRINTF_BUF_SIZE 256
-
-// Internal Data Structures
 
 // Output sink abstraction used by fmt_core.
 struct fmt_buf {
@@ -31,9 +70,20 @@ struct fmt_buf {
     size_t total; // Characters produced; this is what the printf family returns
     int crlf;     // 1 = translate \n to \r\n, 0 = pass through
     int sink;     // 1 = buf is a scratch sink: flush when full instead of truncating
+    int count;    // 1 = only count: snprintf with size 0 sizes its output
 };
 
-// Private Helper Functions
+// Length modifiers, which say what type the argument was passed as.
+enum fmt_len {
+    LEN_INT,
+    LEN_CHAR,
+    LEN_SHORT,
+    LEN_LONG,
+    LEN_LLONG,
+    LEN_SIZE,
+    LEN_MAX,
+    LEN_PTRDIFF,
+};
 
 // Writes out whatever a sink buffer currently holds and empties it.
 static inline void fb_flush(struct fmt_buf *fb)
@@ -48,6 +98,10 @@ static inline void fb_flush(struct fmt_buf *fb)
 static inline void fb_putc(struct fmt_buf *fb, char c)
 {
     fb->total++;
+
+    if (fb->count) {
+        return;
+    }
 
     if (!fb->buf) {
         __libc_write(&c, 1);
@@ -113,9 +167,13 @@ static int fmt_core(struct fmt_buf *fb, const char *fmt, va_list args)
         int flag_zero = 0;
         int flag_plus = 0;
         int flag_space = 0;
+        int flag_hash = 0;
 
         for (;;) {
-            if (*p == '-') {
+            if (*p == '#') {
+                flag_hash = 1;
+                p++;
+            } else if (*p == '-') {
                 flag_left = 1;
                 p++;
             } else if (*p == '0') {
@@ -168,26 +226,39 @@ static int fmt_core(struct fmt_buf *fb, const char *fmt, va_list args)
             }
         }
 
-        int is_long = 0;
-        int is_longlong = 0;
-        int is_size = 0;
-
-        if (*p == 'l') {
+        enum fmt_len len = LEN_INT;
+        if (*p == 'h') {
             p++;
-            if (*p == 'l') {
-                is_longlong = 1;
+            len = LEN_SHORT;
+            if (*p == 'h') {
+                len = LEN_CHAR;
                 p++;
-            } else {
-                is_long = 1;
+            }
+        } else if (*p == 'l') {
+            p++;
+            len = LEN_LONG;
+            if (*p == 'l') {
+                len = LEN_LLONG;
+                p++;
             }
         } else if (*p == 'z') {
-            is_size = 1;
+            len = LEN_SIZE;
+            p++;
+        } else if (*p == 'j') {
+            len = LEN_MAX;
+            p++;
+        } else if (*p == 't') {
+            len = LEN_PTRDIFF;
+            p++;
+        } else if (*p == 'L') {
+            // long double: nothing here formats floating point.
             p++;
         }
 
         char num_buf[72];
         int num_len = 0;
         char sign_char = 0;
+        const char *prefix = "";
         int base = 10;
         int uppercase = 0;
 
@@ -195,14 +266,31 @@ static int fmt_core(struct fmt_buf *fb, const char *fmt, va_list args)
             case 'd':
             case 'i': {
                 int64_t val;
-                if (is_longlong) {
-                    val = (int64_t)va_arg(args, long long);
-                } else if (is_long) {
-                    val = (int64_t)va_arg(args, long);
-                } else if (is_size) {
-                    val = (int64_t)va_arg(args, ssize_t);
-                } else {
-                    val = (int64_t)va_arg(args, int);
+                switch (len) {
+                    case LEN_CHAR:
+                        val = (signed char)va_arg(args, int);
+                        break;
+                    case LEN_SHORT:
+                        val = (short)va_arg(args, int);
+                        break;
+                    case LEN_LONG:
+                        val = va_arg(args, long);
+                        break;
+                    case LEN_LLONG:
+                        val = va_arg(args, long long);
+                        break;
+                    case LEN_SIZE:
+                        val = va_arg(args, ssize_t);
+                        break;
+                    case LEN_MAX:
+                        val = va_arg(args, intmax_t);
+                        break;
+                    case LEN_PTRDIFF:
+                        val = va_arg(args, ptrdiff_t);
+                        break;
+                    default:
+                        val = va_arg(args, int);
+                        break;
                 }
 
                 uint64_t uval;
@@ -217,7 +305,8 @@ static int fmt_core(struct fmt_buf *fb, const char *fmt, va_list args)
                     }
                     uval = (uint64_t)val;
                 }
-                num_len = fmt_uint(uval, 10, 0, num_buf);
+                // A precision of 0 prints nothing at all for 0.
+                num_len = (prec == 0 && uval == 0) ? 0 : fmt_uint(uval, 10, 0, num_buf);
                 goto emit_number;
             }
 
@@ -241,24 +330,56 @@ static int fmt_core(struct fmt_buf *fb, const char *fmt, va_list args)
 
 unsigned_common: {
     uint64_t uval;
-    if (is_longlong) {
-        uval = (uint64_t)va_arg(args, unsigned long long);
-    } else if (is_long) {
-        uval = (uint64_t)va_arg(args, unsigned long);
-    } else if (is_size) {
-        uval = (uint64_t)va_arg(args, size_t);
-    } else {
-        uval = (uint64_t)va_arg(args, unsigned int);
+    switch (len) {
+        case LEN_CHAR:
+            uval = (unsigned char)va_arg(args, unsigned int);
+            break;
+        case LEN_SHORT:
+            uval = (unsigned short)va_arg(args, unsigned int);
+            break;
+        case LEN_LONG:
+            uval = va_arg(args, unsigned long);
+            break;
+        case LEN_LLONG:
+            uval = va_arg(args, unsigned long long);
+            break;
+        case LEN_SIZE:
+            uval = va_arg(args, size_t);
+            break;
+        case LEN_MAX:
+            uval = va_arg(args, uintmax_t);
+            break;
+        case LEN_PTRDIFF:
+            uval = (uint64_t)va_arg(args, ptrdiff_t);
+            break;
+        default:
+            uval = va_arg(args, unsigned int);
+            break;
     }
-    num_len = fmt_uint(uval, base, uppercase, num_buf);
+    num_len = (prec == 0 && uval == 0) ? 0 : fmt_uint(uval, base, uppercase, num_buf);
+
+    // '#' marks the base: 0x for a nonzero hex value, and a leading 0 for octal.
+    if (flag_hash && base == 16 && uval != 0) {
+        prefix = uppercase ? "0X" : "0x";
+    } else if (flag_hash && base == 8 && (num_len == 0 || num_buf[0] != '0') && prec <= num_len) {
+        for (int i = num_len; i > 0; i--) {
+            num_buf[i] = num_buf[i - 1];
+        }
+        num_buf[0] = '0';
+        num_len++;
+    }
     goto emit_number;
 }
 
 emit_number: {
-    int field = num_len + (sign_char ? 1 : 0);
+    // Precision is a minimum digit count, and once given it overrides the '0' flag.
+    int zeros = (prec > num_len) ? prec - num_len : 0;
+    int prefix_len = prefix[0] ? 2 : 0;
+    int field = (sign_char ? 1 : 0) + prefix_len + zeros + num_len;
     int pad = (width > field) ? width - field : 0;
+    int zero_pad = !flag_left && flag_zero && prec < 0;
 
-    if (!flag_left && !flag_zero) {
+    if (!flag_left && !zero_pad) {
         for (int i = 0; i < pad; i++) {
             fb_putc(fb, ' ');
         }
@@ -266,10 +387,16 @@ emit_number: {
     if (sign_char) {
         fb_putc(fb, sign_char);
     }
-    if (!flag_left && flag_zero) {
+    for (int i = 0; i < prefix_len; i++) {
+        fb_putc(fb, prefix[i]);
+    }
+    if (zero_pad) {
         for (int i = 0; i < pad; i++) {
             fb_putc(fb, '0');
         }
+    }
+    for (int i = 0; i < zeros; i++) {
+        fb_putc(fb, '0');
     }
     for (int i = 0; i < num_len; i++) {
         fb_putc(fb, num_buf[i]);
@@ -374,12 +501,12 @@ emit_number: {
     return (int)fb->total;
 }
 
-// Public API Implementations
-
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list args)
 {
+    // Nothing to write into: count what would have been written, as the C99 sizing idiom needs.
     if (!buf || size == 0) {
-        return 0;
+        struct fmt_buf counter = {.count = 1};
+        return fmt_core(&counter, fmt, args);
     }
 
     struct fmt_buf fb = {
@@ -413,12 +540,7 @@ int vprintf(const char *fmt, va_list args)
         .size = sizeof(stack_buf),
         .pos = 0,
         .sink = 1,
-/*
- * The kernel writes straight to the UART and must inject CR itself. Userspace
- * output flows through the tty, which already translates \n to \r\n (ONLCR), so
- * it emits plain \n: translating here too would double the CR at the terminal
- * and write \r\n into redirected files and pipes.
- */
+// Only the kernel adds CR: userspace output passes the tty's ONLCR, and may go to a file or pipe.
 #ifdef __KERNEL__
         .crlf = 1,
 #else
@@ -435,7 +557,7 @@ int vprintf(const char *fmt, va_list args)
 int printf(const char *fmt, ...)
 {
 #ifdef __KERNEL__
-    unsigned long irqflags = spin_lock_irqsave(&printf_lock);
+    int taken = printf_lock_take();
 #endif
 
     va_list args;
@@ -444,7 +566,7 @@ int printf(const char *fmt, ...)
     va_end(args);
 
 #ifdef __KERNEL__
-    spin_unlock_irqrestore(&printf_lock, irqflags);
+    printf_lock_drop(taken);
 #endif
 
     return ret;
@@ -453,7 +575,7 @@ int printf(const char *fmt, ...)
 #ifdef __KERNEL__
 int printk(const char *fmt, ...)
 {
-    unsigned long irqflags = spin_lock_irqsave(&printf_lock);
+    int taken = printf_lock_take();
 
     unsigned long ms = timer_get_system_time();
     unsigned long sec = ms / 1000;
@@ -483,7 +605,7 @@ int printk(const char *fmt, ...)
 
     fb_flush(&fb);
 
-    spin_unlock_irqrestore(&printf_lock, irqflags);
+    printf_lock_drop(taken);
 
     return (int)(fb.total - ts_len);
 }

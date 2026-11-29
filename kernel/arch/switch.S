@@ -1,7 +1,10 @@
+/*
+ * switch.S - Context switch between kernel tasks, and the first-run trampoline.
+ */
+
 .section ".text"
 
-// void switch_context(struct cpu_context *prev, struct cpu_context *next)
-// x0 = prev, x1 = next
+// switch_context(prev = x0, next = x1): saves the callee-saved state in prev, then loads next's.
 .global switch_context
 switch_context:
     // save callee-saved registers into prev context
@@ -24,17 +27,14 @@ switch_context:
     ldr x9, [x1, #96]
     mov sp, x9                 // sp
 
-    // for new tasks, x19 holds the entry point arg
-    mov x0, x19
-
     dsb ish
     ret
 
 .global task_wrapper_asm
 task_wrapper_asm:
-    mov x0, x19         // x19 holds the entry point
+    bl  sched_task_start
     bl  enable_interrupts
-    blr x0              // call entry point
+    blr x19             // the entry point, kept across the calls as x19 is callee-saved
     bl  disable_interrupts
     bl  sched_exit_current
 1:  wfe

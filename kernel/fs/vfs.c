@@ -256,6 +256,7 @@ struct vfs_file *vfs_file_alloc(void)
 
     memset(f, 0, sizeof(*f));
     atomic_set(&f->refcount, 1);
+    kmutex_init(&f->pos_lock);
 
 #ifdef CONFIG_TESTS
     atomic_inc(&vfs_live_files);
@@ -286,13 +287,10 @@ void vfs_file_put(struct vfs_file *f)
     slab_free(f);
 }
 
+// A loop, not recursion: a chain as deep as nested chdirs made it costs no stack per level.
 void vfs_vnode_put(struct vfs_vnode *node)
 {
-    if (!node) {
-        return;
-    }
-
-    if (atomic_dec_and_test(&node->refcount)) {
+    while (node && atomic_dec_and_test(&node->refcount)) {
         struct vfs_vnode *parent = node->parent;
 
         if (node->ops && node->ops->write_page) {
@@ -303,9 +301,7 @@ void vfs_vnode_put(struct vfs_vnode *node)
         }
         slab_free(node);
 
-        if (parent) {
-            vfs_vnode_put(parent);
-        }
+        node = parent;
     }
 }
 
@@ -551,22 +547,26 @@ struct vfs_vnode *vfs_resolve_path(const char *path, struct vfs_vnode *cwd, int 
 
 static int vfs_vnode_truncate(struct vfs_vnode *node, vfs_off_t length);
 
-int vfs_open_pid(const char *path, int flags, uint32_t pid)
+// Opens path for pid without a descriptor: the caller holds the only reference.
+struct vfs_file *vfs_open_file(const char *path, int flags, uint32_t pid, int *err)
 {
     int error = 0;
     struct process *p = process_slot(pid);
     if (!p) {
-        return -ESRCH;
+        *err = -ESRCH;
+        return NULL;
     }
 
     struct vfs_vnode *node = vfs_resolve_path(path, p->cwd, &error);
     if (!node) {
         // Only a name that is not there is created; any other failure stands.
         if (!(flags & O_CREAT) || error != -ENOENT) {
-            return error;
+            *err = error;
+            return NULL;
         }
         if (has_trailing_slash(path)) {
-            return -EISDIR;
+            *err = -EISDIR;
+            return NULL;
         }
 
         // Split path into parent + name, resolve parent, call create
@@ -579,28 +579,34 @@ int vfs_open_pid(const char *path, int flags, uint32_t pid)
 
         struct vfs_vnode *parent = vfs_resolve_path(parent_path, p->cwd, &error);
         if (!parent) {
-            return error;
+            *err = error;
+            return NULL;
         }
 
         if (parent->type != VFS_VNODE_TYPE_DIR) {
             vfs_vnode_put(parent);
-            return -ENOTDIR;
+            *err = -ENOTDIR;
+            return NULL;
         }
 
         if (!parent->ops || !parent->ops->create) {
             vfs_vnode_put(parent);
-            return -ENOTSUP;
+            *err = -ENOTSUP;
+            return NULL;
         }
 
+        // EEXIST: another open created it since the lookup, so open that one.
         int cres = parent->ops->create(parent, name);
         vfs_vnode_put(parent);
-        if (cres != 0) {
-            return cres;
+        if (cres != 0 && cres != -EEXIST) {
+            *err = cres;
+            return NULL;
         }
 
         node = vfs_resolve_path(path, p->cwd, &error);
         if (!node) {
-            return error;
+            *err = error;
+            return NULL;
         }
     }
 
@@ -609,18 +615,35 @@ int vfs_open_pid(const char *path, int flags, uint32_t pid)
         int tres = vfs_vnode_truncate(node, 0);
         if (tres != 0 && tres != -ENOTSUP) {
             vfs_vnode_put(node);
-            return tres;
+            *err = tres;
+            return NULL;
         }
     }
 
     struct vfs_file *new_file = vfs_file_alloc();
     if (!new_file) {
         vfs_vnode_put(node);
-        return -ENOMEM;
+        *err = -ENOMEM;
+        return NULL;
     }
 
     new_file->node = node;
     new_file->flags = flags;
+    return new_file;
+}
+
+int vfs_open_pid(const char *path, int flags, uint32_t pid)
+{
+    int error = 0;
+    struct vfs_file *new_file = vfs_open_file(path, flags, pid, &error);
+    if (!new_file) {
+        return error;
+    }
+    struct process *p = process_slot(pid);
+    if (!p) {
+        vfs_file_put(new_file);
+        return -ESRCH;
+    }
 
     int slot = -1;
     unsigned long fdflags = spin_lock_irqsave(&p->fd_lock);
@@ -677,14 +700,22 @@ int vfs_close(int fd)
     return 0;
 }
 
-vfs_off_t vfs_lseek(int fd, vfs_off_t offset, int whence)
+static void pos_lock(struct vfs_file *f)
 {
-    int err;
-    struct vfs_file *f = vfs_file_get(fd, &err);
-    if (!f) {
-        return err;
+    if (!f->node->ops->stream) {
+        kmutex_lock(&f->pos_lock);
     }
+}
 
+static void pos_unlock(struct vfs_file *f)
+{
+    if (!f->node->ops->stream) {
+        kmutex_unlock(&f->pos_lock);
+    }
+}
+
+static vfs_off_t lseek_file(struct vfs_file *f, vfs_off_t offset, int whence)
+{
     vfs_off_t new_offset;
     switch (whence) {
         case SEEK_SET:
@@ -698,26 +729,36 @@ vfs_off_t vfs_lseek(int fd, vfs_off_t offset, int whence)
             new_offset = f->node->file_size + offset;
             break;
         default:
-            vfs_file_put(f);
             return -EINVAL;
     }
 
     if (new_offset < 0) {
-        vfs_file_put(f);
         return -EINVAL;
     }
 
     if (f->node->type == VFS_VNODE_TYPE_DIR) {
         if (new_offset != 0) {
-            vfs_file_put(f);
             return -EINVAL;
         }
         f->dir_pos = (struct vfs_dir_pos){0};
     }
 
     f->offset = new_offset;
-    vfs_file_put(f);
     return new_offset;
+}
+
+vfs_off_t vfs_lseek(int fd, vfs_off_t offset, int whence)
+{
+    int err;
+    struct vfs_file *f = vfs_file_get(fd, &err);
+    if (!f) {
+        return err;
+    }
+    pos_lock(f);
+    vfs_off_t res = lseek_file(f, offset, whence);
+    pos_unlock(f);
+    vfs_file_put(f);
+    return res;
 }
 
 /*
@@ -753,9 +794,31 @@ int vfs_read(int fd, void *buffer, size_t count)
 
     vnode_revalidate(f->node);
 
+    pos_lock(f);
     int bytes = f->node->ops->read(f, buffer, count, &f->offset);
+    pos_unlock(f);
     vfs_file_put(f);
     return bytes;
+}
+
+int vfs_file_pread(struct vfs_file *f, void *buffer, size_t count, vfs_off_t offset)
+{
+    if (offset < 0) {
+        return -EINVAL;
+    }
+
+    int mode = f->flags & O_ACCMODE;
+    if (mode != O_RDONLY && mode != O_RDWR) {
+        return -EBADF;
+    }
+    if (!f->node->ops->read) {
+        return -EINVAL;
+    }
+
+    vnode_revalidate(f->node);
+
+    vfs_off_t pos = offset;
+    return f->node->ops->read(f, buffer, count, &pos);
 }
 
 int vfs_pread(int fd, void *buffer, size_t count, vfs_off_t offset)
@@ -765,47 +828,20 @@ int vfs_pread(int fd, void *buffer, size_t count, vfs_off_t offset)
     if (!f) {
         return err;
     }
-
-    if (offset < 0) {
-        vfs_file_put(f);
-        return -EINVAL;
-    }
-
-    int mode = f->flags & O_ACCMODE;
-    if (mode != O_RDONLY && mode != O_RDWR) {
-        vfs_file_put(f);
-        return -EBADF;
-    }
-    if (!f->node->ops->read) {
-        vfs_file_put(f);
-        return -EINVAL;
-    }
-
-    vnode_revalidate(f->node);
-
-    vfs_off_t pos = offset;
-    int bytes = f->node->ops->read(f, buffer, count, &pos);
+    int bytes = vfs_file_pread(f, buffer, count, offset);
     vfs_file_put(f);
     return bytes;
 }
 
-int vfs_readdir(int fd, void *buffer, size_t count)
+static int readdir_file(struct vfs_file *f, void *buffer, size_t count)
 {
-    int err;
-    struct vfs_file *f = vfs_file_get(fd, &err);
-    if (!f) {
-        return err;
-    }
-
     /* Entries are written whole; a partial buffer would also underflow the
      * remaining-space arithmetic below. */
     if (count < sizeof(struct dirent)) {
-        vfs_file_put(f);
         return -EINVAL;
     }
 
     if (f->node->type != VFS_VNODE_TYPE_DIR || !f->node->ops->readdir) {
-        vfs_file_put(f);
         return -ENOTDIR;
     }
 
@@ -853,7 +889,6 @@ int vfs_readdir(int fd, void *buffer, size_t count)
             // dir_pos is only written at readdir_done, so the listing position
             // is already intact; just undo what the filesystem moved.
             f->offset = entry_offset;
-            vfs_file_put(f);
             return fs_res;
         }
         res += fs_res;
@@ -896,6 +931,19 @@ readdir_done:
     f->dir_pos.dot_idx = dot_idx;
     f->dir_pos.mount_idx = mount_idx;
 
+    return res;
+}
+
+int vfs_readdir(int fd, void *buffer, size_t count)
+{
+    int err;
+    struct vfs_file *f = vfs_file_get(fd, &err);
+    if (!f) {
+        return err;
+    }
+    pos_lock(f);
+    int res = readdir_file(f, buffer, count);
+    pos_unlock(f);
     vfs_file_put(f);
     return res;
 }
@@ -920,11 +968,13 @@ int vfs_write(int fd, const void *buffer, size_t count)
 
     vnode_revalidate(f->node);
 
+    pos_lock(f);
     if (f->flags & O_APPEND) {
         f->offset = f->node->file_size;
     }
 
     int bytes = f->node->ops->write(f, buffer, count, &f->offset);
+    pos_unlock(f);
     vfs_file_put(f);
     return bytes;
 }
@@ -1320,6 +1370,13 @@ int vfs_rename(const char *oldpath, const char *newpath)
         vfs_vnode_put(new_parent_node);
         vfs_vnode_put(old_parent_node);
         return -ENOTDIR;
+    }
+
+    // A filesystem reads only its own directories' internal_info.
+    if (new_parent_node->ops != old_parent_node->ops) {
+        vfs_vnode_put(new_parent_node);
+        vfs_vnode_put(old_parent_node);
+        return -EXDEV;
     }
 
     // A trailing slash asserts a directory, and a directory cannot move beneath itself.

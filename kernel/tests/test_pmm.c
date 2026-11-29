@@ -1,8 +1,212 @@
-#include <stddef.h>
+/*
+ * test_pmm.c - The buddy allocator and the devicetree RAM ranges it is built from.
+ */
 
 #include "test.h"
-#include "mm/pmm.h"
+
+#include <stddef.h>
+
 #include "string.h"
+
+#include "uapi/errno.h"
+
+#include "devicetree/fdt.h"
+#include "mm/addr.h"
+#include "mm/pmm.h"
+
+// Devicetree cells are big-endian; the byte swap is its own inverse.
+#define BE(x) fdt32_to_cpu(x)
+
+#define GB (1UL << 30)
+
+// Single pages taken to drain the low-order free lists before a block is split.
+#define MERGE_RUN 1024
+
+static int parse(const uint32_t *reg, unsigned long bytes, uint32_t ac, uint32_t sc,
+                 struct pmm_range *r, int max, unsigned long *ignored)
+{
+    *ignored = 0;
+    return pmm_parse_ram_ranges(reg, bytes, ac, sc, 4 * GB, r, max, ignored);
+}
+
+static void test_pmm_ram_ranges(void)
+{
+    struct pmm_range r[PMM_MAX_RAM_RANGES];
+    unsigned long ignored;
+
+    // a 4 GB Pi 4: the GPU's memory splits RAM below 1 GB
+    {
+        const uint32_t reg[] = {BE(0), BE(0),          BE(0x3b400000),
+                                BE(0), BE(0x40000000), BE(0xbc000000)};
+        int n = parse(reg, sizeof(reg), 2, 1, r, PMM_MAX_RAM_RANGES, &ignored);
+        TEST_ASSERT_EQ("ram: 4 GB board has two ranges", n, 2);
+        TEST_ASSERT("ram: first range stops at the GPU's memory",
+                    r[0].start == 0 && r[0].end == 0x3b400000);
+        TEST_ASSERT("ram: second range runs up to the peripherals",
+                    r[1].start == 0x40000000 && r[1].end == 0xfc000000);
+        TEST_ASSERT_EQ("ram: 4 GB board ignores nothing", ignored, 0);
+    }
+
+    // an 8 GB Pi 4: what lies above the limit is counted, not kept
+    {
+        const uint32_t reg[] = {BE(0),          BE(0),          BE(0x3b400000), BE(0),
+                                BE(0x40000000), BE(0xbc000000), BE(1),          BE(0),
+                                BE(0x80000000), BE(1),          BE(0x80000000), BE(0x80000000)};
+        int n = parse(reg, sizeof(reg), 2, 1, r, PMM_MAX_RAM_RANGES, &ignored);
+        TEST_ASSERT_EQ("ram: 8 GB board keeps the two low ranges", n, 2);
+        TEST_ASSERT_EQ("ram: 8 GB board ignores 4 GB", ignored, 4 * GB);
+    }
+
+    // a range across the limit is cut there
+    {
+        const uint32_t reg[] = {BE(0), BE(0xf0000000), BE(0x20000000)};
+        int n = parse(reg, sizeof(reg), 2, 1, r, PMM_MAX_RAM_RANGES, &ignored);
+        TEST_ASSERT_EQ("ram: straddling range kept", n, 1);
+        TEST_ASSERT("ram: straddling range ends at the limit",
+                    r[0].start == 0xf0000000 && r[0].end == 4 * GB);
+        TEST_ASSERT_EQ("ram: straddling range ignores the part above", ignored, 0x10000000);
+    }
+
+    // entries come back sorted whatever order the devicetree lists them in
+    {
+        const uint32_t reg[] = {BE(0), BE(0x40000000), BE(0x1000000), BE(0), BE(0), BE(0x1000000)};
+        int n = parse(reg, sizeof(reg), 2, 1, r, PMM_MAX_RAM_RANGES, &ignored);
+        TEST_ASSERT_EQ("ram: unsorted entries both kept", n, 2);
+        TEST_ASSERT("ram: unsorted entries sorted by start",
+                    r[0].start == 0 && r[1].start == 0x40000000);
+    }
+
+    // partial pages at either end are not RAM the allocator can hand out
+    {
+        const uint32_t reg[] = {BE(0), BE(0x1001), BE(0x3000)};
+        int n = parse(reg, sizeof(reg), 2, 1, r, PMM_MAX_RAM_RANGES, &ignored);
+        TEST_ASSERT_EQ("ram: unaligned range kept", n, 1);
+        TEST_ASSERT("ram: unaligned range shrinks to whole pages",
+                    r[0].start == 0x2000 && r[0].end == 0x4000);
+    }
+
+    // an empty entry is skipped
+    {
+        const uint32_t reg[] = {BE(0), BE(0), BE(0), BE(0), BE(0x100000), BE(0x100000)};
+        int n = parse(reg, sizeof(reg), 2, 1, r, PMM_MAX_RAM_RANGES, &ignored);
+        TEST_ASSERT_EQ("ram: empty entry skipped", n, 1);
+    }
+
+    // a 64-bit size reads both cells
+    {
+        const uint32_t reg[] = {BE(0), BE(0), BE(1), BE(0)};
+        int n = parse(reg, sizeof(reg), 2, 2, r, PMM_MAX_RAM_RANGES, &ignored);
+        TEST_ASSERT_EQ("ram: 64-bit size kept", n, 1);
+        TEST_ASSERT("ram: 64-bit size of 4 GB", r[0].start == 0 && r[0].end == 4 * GB);
+    }
+
+    // properties that do not describe disjoint RAM
+    {
+        const uint32_t overlap[] = {BE(0), BE(0),         BE(0x2000000),
+                                    BE(0), BE(0x1000000), BE(0x2000000)};
+        TEST_ASSERT_EQ("ram: overlapping ranges refused",
+                       parse(overlap, sizeof(overlap), 2, 1, r, PMM_MAX_RAM_RANGES, &ignored),
+                       -EINVAL);
+
+        const uint32_t wraps[] = {BE(0xffffffff), BE(0xffff0000), BE(0), BE(0x20000)};
+        TEST_ASSERT_EQ("ram: range wrapping the address space refused",
+                       parse(wraps, sizeof(wraps), 2, 2, r, PMM_MAX_RAM_RANGES, &ignored), -EINVAL);
+
+        const uint32_t one[] = {BE(0), BE(0), BE(0x1000000)};
+        TEST_ASSERT_EQ("ram: reg cut mid-entry refused",
+                       parse(one, sizeof(one) - 4, 2, 1, r, PMM_MAX_RAM_RANGES, &ignored), -EINVAL);
+        TEST_ASSERT_EQ("ram: empty reg refused",
+                       parse(one, 0, 2, 1, r, PMM_MAX_RAM_RANGES, &ignored), -EINVAL);
+        TEST_ASSERT_EQ("ram: zero address cells refused",
+                       parse(one, sizeof(one), 0, 1, r, PMM_MAX_RAM_RANGES, &ignored), -EINVAL);
+        TEST_ASSERT_EQ("ram: three size cells refused",
+                       parse(one, sizeof(one), 2, 3, r, PMM_MAX_RAM_RANGES, &ignored), -EINVAL);
+    }
+
+    // more ranges than the caller has room for
+    {
+        const uint32_t reg[] = {BE(0), BE(0), BE(0x1000000), BE(0), BE(0x40000000), BE(0x1000000)};
+        TEST_ASSERT_EQ("ram: too many ranges refused",
+                       parse(reg, sizeof(reg), 2, 1, r, 1, &ignored), -ENOSPC);
+    }
+
+    // what pmm_init found: sorted, disjoint, page-aligned, below 4 GB
+    {
+        const struct pmm_range *live;
+        int n = pmm_get_ram_ranges(&live);
+        TEST_ASSERT("ram: boot found RAM", n >= 1);
+        for (int i = 0; i < n; i++) {
+            TEST_ASSERT("ram: boot range page-aligned",
+                        (live[i].start | live[i].end) % PAGE_SIZE == 0);
+            TEST_ASSERT("ram: boot range below 4 GB", live[i].end <= 4 * GB);
+            TEST_ASSERT("ram: boot ranges sorted and disjoint",
+                        i == 0 || live[i - 1].end <= live[i].start);
+            if (i > 0 && live[i - 1].end < live[i].start) {
+                TEST_ASSERT("ram: the gap before a range is not managed",
+                            !pmm_is_managed((void *)P2V(live[i - 1].end)));
+            }
+        }
+    }
+}
+
+static int in_ram(unsigned long phys)
+{
+    const struct pmm_range *ram;
+    int n = pmm_get_ram_ranges(&ram);
+    for (int i = 0; i < n; i++) {
+        if (phys >= ram[i].start && phys < ram[i].end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Stamps every free page with its address: an unmapped page faults, an aliased one loses its stamp.
+static void test_pmm_every_page(void)
+{
+    unsigned long free_before = pmm_get_free_pages();
+    void *blocks = NULL;
+    unsigned long pages = 0;
+    int outside = 0;
+
+    for (int order = PMM_MAX_ORDER; order >= 0; order--) {
+        unsigned long count = 1UL << order;
+        void *b;
+        while ((b = pmm_alloc_pages_nozero(count)) != NULL) {
+            for (unsigned long i = 0; i < count; i++) {
+                unsigned long *page = (unsigned long *)((char *)b + i * PAGE_SIZE);
+                page[1] = (unsigned long)page;
+                if (!in_ram(V2P(page))) {
+                    outside = 1;
+                }
+            }
+            ((void **)b)[0] = blocks;
+            ((unsigned long *)b)[2] = count;
+            blocks = b;
+            pages += count;
+        }
+    }
+
+    TEST_ASSERT_EQ("every page: the drain took every free page", pages, free_before);
+    TEST_ASSERT("every page: all inside a RAM range", !outside);
+
+    int stamps_ok = 1;
+    while (blocks) {
+        void *next = ((void **)blocks)[0];
+        unsigned long count = ((unsigned long *)blocks)[2];
+        for (unsigned long i = 0; i < count; i++) {
+            unsigned long *page = (unsigned long *)((char *)blocks + i * PAGE_SIZE);
+            if (page[1] != (unsigned long)page) {
+                stamps_ok = 0;
+            }
+        }
+        pmm_free_pages(blocks);
+        blocks = next;
+    }
+
+    TEST_ASSERT("every page: each kept its own stamp", stamps_ok);
+    TEST_ASSERT_EQ("every page: all returned", pmm_get_free_pages(), free_before);
+}
 
 void test_pmm(void)
 {
@@ -28,7 +232,6 @@ void test_pmm(void)
 
     // edge cases
 
-    // zero-count returns null
     TEST_ASSERT("alloc_pages(0) is null", pmm_alloc_pages(0) == NULL);
 
     // excessive order (beyond max order 10)
@@ -134,7 +337,6 @@ void test_pmm(void)
         for (int i = 7; i >= 0; i--) {
             pmm_free_page(pages[i]);
         }
-        // Should still work fine after reverse-order free
         void *p = pmm_alloc_page();
         TEST_ASSERT("post-reverse alloc ok", p != NULL);
         pmm_free_page(p);
@@ -149,7 +351,6 @@ void test_pmm(void)
             void *blk = pmm_alloc_pages(count);
             TEST_ASSERT("order alloc", blk != NULL);
             TEST_ASSERT("order aligned", ((unsigned long)blk & (PAGE_SIZE - 1)) == 0);
-            // Write first and last byte of each page
             for (unsigned long i = 0; i < count; i++) {
                 volatile unsigned char *pg = (unsigned char *)blk + i * PAGE_SIZE;
                 *pg = (unsigned char)(i & 0xFF);
@@ -164,7 +365,6 @@ void test_pmm(void)
         void *blk = pmm_alloc_pages(64);
         TEST_ASSERT("64-page alloc", blk != NULL);
         TEST_ASSERT("64-page aligned", ((unsigned long)blk & (PAGE_SIZE - 1)) == 0);
-        // Touch first, middle, last pages
         *(volatile unsigned char *)blk = 0xAA;
         *((volatile unsigned char *)blk + 32 * PAGE_SIZE) = 0xBB;
         *((volatile unsigned char *)blk + 63 * PAGE_SIZE) = 0xCC;
@@ -200,7 +400,6 @@ void test_pmm(void)
         void *blk = pmm_alloc_pages(3);
         TEST_ASSERT("3-page alloc", blk != NULL);
         TEST_ASSERT("3-page aligned", ((unsigned long)blk & (PAGE_SIZE - 1)) == 0);
-        // Should be safe to write all 3 requested pages
         for (int i = 0; i < 3; i++) {
             volatile unsigned char *pg = (unsigned char *)blk + i * PAGE_SIZE;
             *pg = (unsigned char)i;
@@ -231,46 +430,50 @@ void test_pmm(void)
         }
     }
 
-    // buddy merging
-
-    // two single pages free -> can alloc 2-page block
+    // buddies freed as single pages merge back into one block, an order at a time
     {
-        void *a = pmm_alloc_page();
-        void *b = pmm_alloc_page();
-        pmm_free_page(a);
-        pmm_free_page(b);
-        void *pair = pmm_alloc_pages(2);
-        TEST_ASSERT("buddy merge 2p", pair != NULL);
-        TEST_ASSERT("buddy merge aligned", ((unsigned long)pair & (PAGE_SIZE - 1)) == 0);
-        pmm_free_pages(pair);
-    }
+        static void *run[MERGE_RUN];
+        int got = 0;
+        while (got < MERGE_RUN && (run[got] = pmm_alloc_page()) != NULL) {
+            got++;
+        }
 
-    // four pages free -> should merge up to order 2
-    {
-        void *pages[4];
-        for (int i = 0; i < 4; i++) {
-            pages[i] = pmm_alloc_page();
+        // Once the low-order lists are spent, single pages come out of a split block in order.
+        int base = -1;
+        for (int i = 0; i + 8 <= got && base < 0; i++) {
+            int whole = (V2P((unsigned long)run[i]) / PAGE_SIZE) % 8 == 0;
+            for (int j = 1; j < 8 && whole; j++) {
+                whole = run[i + j] == (char *)run[i] + j * PAGE_SIZE;
+            }
+            if (whole) {
+                base = i;
+            }
         }
-        for (int i = 0; i < 4; i++) {
-            pmm_free_page(pages[i]);
-        }
-        void *quad = pmm_alloc_pages(4);
-        TEST_ASSERT("buddy merge 4p", quad != NULL);
-        pmm_free_pages(quad);
-    }
+        TEST_ASSERT("buddy merge: an aligned run of 8 single pages", base >= 0);
 
-    // eight pages free -> merge to order 3
-    {
-        void *pages[8];
-        for (int i = 0; i < 8; i++) {
-            pages[i] = pmm_alloc_page();
+        if (base >= 0) {
+            void *head = run[base];
+            pmm_free_page(run[base]);
+            TEST_ASSERT_EQ("buddy merge: a page with a held buddy stays order 0",
+                           pmm_test_free_order(head), 0);
+            pmm_free_page(run[base + 1]);
+            TEST_ASSERT_EQ("buddy merge 2p", pmm_test_free_order(head), 1);
+            TEST_ASSERT_EQ("buddy merge: the absorbed buddy heads no block",
+                           pmm_test_free_order(run[base + 1]), -1);
+            pmm_free_page(run[base + 2]);
+            pmm_free_page(run[base + 3]);
+            TEST_ASSERT_EQ("buddy merge 4p", pmm_test_free_order(head), 2);
+            for (int j = 4; j < 8; j++) {
+                pmm_free_page(run[base + j]);
+            }
+            TEST_ASSERT("buddy merge 8p", pmm_test_free_order(head) >= 3);
+            for (int j = 0; j < 8; j++) {
+                run[base + j] = NULL;
+            }
         }
-        for (int i = 0; i < 8; i++) {
-            pmm_free_page(pages[i]);
+        for (int i = 0; i < got; i++) {
+            pmm_free_page(run[i]);
         }
-        void *octet = pmm_alloc_pages(8);
-        TEST_ASSERT("buddy merge 8p", octet != NULL);
-        pmm_free_pages(octet);
     }
 
     // partial merge: free 2, keep 1 between -> no merge past held page
@@ -278,11 +481,8 @@ void test_pmm(void)
         void *a = pmm_alloc_page();
         void *b = pmm_alloc_page();
         void *c = pmm_alloc_page();
-        // Free a and c but keep b -> buddies of a and c may merge with
-        // other blocks but a and c cannot merge with each other (b blocks)
         pmm_free_page(a);
         pmm_free_page(c);
-        // Allocate 2 pages — should still succeed from elsewhere
         void *pair = pmm_alloc_pages(2);
         TEST_ASSERT("partial merge alloc 2p", pair != NULL);
         pmm_free_pages(pair);
@@ -293,7 +493,6 @@ void test_pmm(void)
     {
         void *blk = pmm_alloc_pages(2);
         pmm_free_pages(blk);
-        // The freed order-1 block should be splittable into two order-0's
         void *a = pmm_alloc_page();
         void *b = pmm_alloc_page();
         TEST_ASSERT("split after free a", a != NULL);
@@ -309,10 +508,8 @@ void test_pmm(void)
     {
         void *big = pmm_alloc_pages(8);
         pmm_free_pages(big);
-        // Allocating 1 page should split the order-3 block down
         void *small = pmm_alloc_page();
         TEST_ASSERT("split-down alloc", small != NULL);
-        // Can still alloc more pages from the remainders
         void *small2 = pmm_alloc_page();
         TEST_ASSERT("split-down second", small2 != NULL);
         TEST_ASSERT("split down distinct", small != small2);
@@ -324,7 +521,6 @@ void test_pmm(void)
     {
         void *big = pmm_alloc_pages(16);
         pmm_free_pages(big);
-        // order-4 block should split 4 times: 16->8->4->2->1
         void *tiny = pmm_alloc_page();
         TEST_ASSERT("deep split", tiny != NULL);
         pmm_free_page(tiny);
@@ -337,11 +533,9 @@ void test_pmm(void)
         unsigned long count = 8;
         unsigned char *blk = (unsigned char *)pmm_alloc_pages(count);
         TEST_ASSERT("contig alloc", blk != NULL);
-        // Write a different byte at the start of each page
         for (unsigned long i = 0; i < count; i++) {
             blk[i * PAGE_SIZE] = (unsigned char)(i + 1);
         }
-        // Verify all pages
         int ok = 1;
         for (unsigned long i = 0; i < count; i++) {
             if (blk[i * PAGE_SIZE] != (unsigned char)(i + 1)) {
@@ -357,7 +551,6 @@ void test_pmm(void)
         unsigned long count = 4;
         unsigned char *blk = (unsigned char *)pmm_alloc_pages(count);
         TEST_ASSERT("fill4p alloc", blk != NULL);
-        // Fill entire 16KB with pattern
         unsigned long total = count * PAGE_SIZE;
         for (unsigned long i = 0; i < total; i += PAGE_SIZE) {
             blk[i] = (unsigned char)((i / PAGE_SIZE) ^ 0xAA);
@@ -378,7 +571,6 @@ void test_pmm(void)
     {
         unsigned long *a = (unsigned long *)pmm_alloc_page();
         unsigned long *b = (unsigned long *)pmm_alloc_page();
-        // Fill a with 0x1111... and b with 0x2222...
         for (int i = 0; i < (int)(PAGE_SIZE / sizeof(unsigned long)); i++) {
             a[i] = 0x1111111111111111UL;
             b[i] = 0x2222222222222222UL;
@@ -404,7 +596,6 @@ void test_pmm(void)
         unsigned char *b = (unsigned char *)pmm_alloc_pages(4);
         memset(a, 0xAA, 4 * PAGE_SIZE);
         memset(b, 0xBB, 4 * PAGE_SIZE);
-        // Spot-check pages
         int ok = 1;
         for (int pg = 0; pg < 4; pg++) {
             if (a[pg * PAGE_SIZE] != 0xAA) {
@@ -443,7 +634,6 @@ void test_pmm(void)
         TEST_ASSERT("mixed s3", s3 != NULL);
         TEST_ASSERT("mixed m3", m3 != NULL);
 
-        // Free in scrambled order
         pmm_free_pages(m2);
         pmm_free_page(s1);
         pmm_free_pages(m3);
@@ -456,7 +646,6 @@ void test_pmm(void)
     {
         void *blk = pmm_alloc_pages(4);
         pmm_free_pages(blk);
-        // Should be able to alloc 4 individual pages now
         void *pages[4];
         for (int i = 0; i < 4; i++) {
             pages[i] = pmm_alloc_page();
@@ -475,11 +664,9 @@ void test_pmm(void)
         for (int i = 0; i < 16; i++) {
             pages[i] = pmm_alloc_page();
         }
-        // Free even indices
         for (int i = 0; i < 16; i += 2) {
             pmm_free_page(pages[i]);
         }
-        // Re-alloc into freed slots
         for (int i = 0; i < 16; i += 2) {
             pages[i] = pmm_alloc_page();
             TEST_ASSERT("frag re-alloc", pages[i] != NULL);
@@ -495,12 +682,10 @@ void test_pmm(void)
         for (int i = 0; i < 20; i++) {
             pages[i] = pmm_alloc_page();
         }
-        // Free a scattered pattern
         int free_idx[] = {1, 3, 7, 8, 12, 15, 18};
         for (int i = 0; i < 7; i++) {
             pmm_free_page(pages[free_idx[i]]);
         }
-        // Re-alloc the freed ones
         for (int i = 0; i < 7; i++) {
             pages[free_idx[i]] = pmm_alloc_page();
             TEST_ASSERT("swiss realloc", pages[free_idx[i]] != NULL);
@@ -508,24 +693,6 @@ void test_pmm(void)
         for (int i = 0; i < 20; i++) {
             pmm_free_page(pages[i]);
         }
-    }
-
-    // fragment then request larger block
-    //    Fragment the allocator, then request a multi-page block to
-    //    verify buddy merging still works in a fragmented state.
-    {
-        void *pages[8];
-        for (int i = 0; i < 8; i++) {
-            pages[i] = pmm_alloc_page();
-        }
-        // Free all -> buddies should merge back up
-        for (int i = 0; i < 8; i++) {
-            pmm_free_page(pages[i]);
-        }
-        // Now alloc 8-page block — requires full merge to order 3
-        void *big = pmm_alloc_pages(8);
-        TEST_ASSERT("post-frag 8p alloc", big != NULL);
-        pmm_free_pages(big);
     }
 
     // stress tests
@@ -540,7 +707,6 @@ void test_pmm(void)
         for (int i = 0; i < 128; i++) {
             pmm_free_page(pages[i]);
         }
-        // Allocator should recover
         void *p = pmm_alloc_page();
         TEST_ASSERT("post-128 alloc ok", p != NULL);
         pmm_free_page(p);
@@ -587,7 +753,6 @@ void test_pmm(void)
             blocks[i] = pmm_alloc_pages(4);
             TEST_ASSERT("4p stress alloc", blocks[i] != NULL);
         }
-        // Free in reverse order
         for (int i = 15; i >= 0; i--) {
             pmm_free_pages(blocks[i]);
         }
@@ -658,7 +823,6 @@ void test_pmm(void)
         TEST_ASSERT("16p word alloc", blk != NULL);
         unsigned long words_per_page = PAGE_SIZE / sizeof(unsigned long);
         for (unsigned long pg = 0; pg < count; pg++) {
-            // Write first and last word of each page
             blk[pg * words_per_page] = 0xAAAAAAAA00000000UL | pg;
             blk[pg * words_per_page + words_per_page - 1] = 0xBBBBBBBB00000000UL | pg;
         }
@@ -714,7 +878,6 @@ void test_pmm(void)
         pmm_free_pages(blk);
         unsigned char *blk2 = (unsigned char *)pmm_alloc_pages(4);
         TEST_ASSERT("lifecycle re-alloc", blk2 != NULL);
-        // Write new pattern
         for (int i = 0; i < 4; i++) {
             blk2[i * PAGE_SIZE] = (unsigned char)(0xA0 | i);
         }
@@ -730,33 +893,31 @@ void test_pmm(void)
 
     // complex multi-order lifecycle
     {
-        // Phase 1: mixed allocs
         void *p1 = pmm_alloc_page();
         void *p4 = pmm_alloc_pages(4);
         void *p2 = pmm_alloc_pages(2);
         void *p8 = pmm_alloc_pages(8);
 
-        // Phase 2: free middle ones
         pmm_free_pages(p4);
         pmm_free_pages(p2);
 
-        // Phase 3: alloc different sizes from freed space
         void *q2 = pmm_alloc_pages(2);
         void *q1 = pmm_alloc_page();
         TEST_ASSERT("lifecycle q2", q2 != NULL);
         TEST_ASSERT("lifecycle q1", q1 != NULL);
 
-        // Phase 4: cleanup
         pmm_free_page(p1);
         pmm_free_pages(p8);
         pmm_free_pages(q2);
         pmm_free_page(q1);
 
-        // Phase 5: large alloc should work (everything merged)
         void *big = pmm_alloc_pages(16);
         TEST_ASSERT("lifecycle big alloc", big != NULL);
         pmm_free_pages(big);
     }
+
+    test_pmm_ram_ranges();
+    test_pmm_every_page();
 
     TEST_SUITE_END("Physical Memory Manager");
 }

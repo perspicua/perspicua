@@ -1,16 +1,11 @@
 /*
- * test_signals.c - Post-init tests for signal delivery bookkeeping.
- *
- * Unlike the boot-phase suites these need a live process to target, so they
- * run after init has been created and address it by PID. Only the kernel-side
- * bookkeeping is checked here; running a handler requires returning to user
- * mode, which the test task never does.
+ * test_signals.c - Signal bookkeeping against live PIDs; running a handler needs EL0, so not here.
  */
+
+#include "test.h"
 
 #include <stddef.h>
 #include <stdint.h>
-
-#include "test.h"
 
 #include "string.h"
 
@@ -18,10 +13,14 @@
 #include "uapi/syscalls.h"
 
 #include "core/signals.h"
+#include "mm/mmu.h"
 #include "sched/process.h"
 
 // init is created first and is the process these tests target.
 #define INIT_PID 1
+
+// Where the masks handed to the syscalls below live.
+#define MASK_USER_VA 0x0000000052000000UL
 
 static int64_t call_kill(int64_t target_pid, int sig)
 {
@@ -53,12 +52,7 @@ void test_signals(void)
         TEST_ASSERT("empty slot rejected", sent < 0);
     }
 
-    /*
-     * A zombie's task is freed as soon as it stops running, but its slot lives
-     * on until a parent reaps it. Signalling one must be refused before
-     * main_task is read: SIGKILL and SIGCONT dereference it first thing. The
-     * poison pointer faults if that check is ever lost.
-     */
+    // A zombie's main_task is freed, so a signal to it is refused before the pointer is read.
     {
         int slot = process_test_claim_slot();
         int sent = 0;
@@ -78,11 +72,7 @@ void test_signals(void)
         TEST_ASSERT("zombie slot rejected", sent < 0);
     }
 
-    /*
-     * kill() takes a signed pid straight from the user. Everything outside
-     * 1..PROCESS_TABLE_SIZE-1 must be refused before it indexes the table:
-     * -1 clears an upper-bound check on its own and reads process_table[-1].
-     */
+    // kill() refuses a pid outside 1..PROCESS_TABLE_SIZE-1 before indexing; -1 passes a max alone.
     {
         TEST_ASSERT_EQ("kill(-1) refused", call_kill(-1, SIGTERM), -ESRCH);
         TEST_ASSERT_EQ("kill(-1000) refused", call_kill(-1000, SIGTERM), -ESRCH);
@@ -96,13 +86,7 @@ void test_signals(void)
         TEST_ASSERT_EQ("kill(0) refused", call_kill(0, SIGTERM), -EPERM);
     }
 
-    /*
-     * Pending-signal bookkeeping runs against a claimed slot, not init: init is
-     * scheduled while this suite runs and would drain its own pending bits
-     * between any two reads here. A claimed slot has no task, so nothing ever
-     * consumes what this queues. signal_send only reaches main_task behind a
-     * NULL check, so an empty slot is a valid target.
-     */
+    // A claimed slot, unlike init, has no task to drain its pending bits, so it keeps them.
     {
         int slot = process_test_claim_slot();
         TEST_ASSERT("pending-signal test slot claimed", slot > 0);
@@ -127,8 +111,7 @@ void test_signals(void)
             uint32_t after = process_table[target]->pending_signals;
             TEST_ASSERT("resend leaves mask unchanged", before == after);
 
-            // POSIX mutual discard: a stop signal clears pending SIGCONT, and
-            // SIGCONT clears pending stop signals
+            // a stop signal clears pending SIGCONT, and SIGCONT clears pending stop signals
             TEST_ASSERT_EQ("send SIGCONT", signal_send(target, SIGCONT), 0);
             pending = process_table[target]->pending_signals;
             TEST_ASSERT("SIGCONT pending", (pending & (1u << (SIGCONT - 1))) != 0);
@@ -187,6 +170,61 @@ void test_signals(void)
             TEST_ASSERT("NULL process is never pending", !signal_pending(NULL));
 
             process_test_release_slot(target);
+        }
+    }
+
+    // SIGKILL and SIGSTOP stay unblockable whichever call hands the kernel a mask
+    {
+        unsigned long *pgd = test_borrow_user_pgd();
+        void *user = pgd ? test_map_user_page(pgd, MASK_USER_VA, MMU_PAGE_USER_DATA) : NULL;
+        TEST_ASSERT("mask probe address space built", user != NULL);
+
+        if (user) {
+            struct process *kernel = process_table[0];
+            const sigset_t unblockable = (1u << (SIGKILL - 1)) | (1u << (SIGSTOP - 1));
+            const sigset_t usr1 = 1u << (SIGUSR1 - 1);
+            sigset_t saved_mask = kernel->blocked_signals;
+            struct sigaction saved_act = kernel->signal_handlers[SIGUSR1 - 1];
+            sigset_t *uset = user;
+
+            *uset = unblockable | usr1;
+            uint64_t block[6] = {SIG_BLOCK, MASK_USER_VA, 0, 0, 0, 0};
+            TEST_ASSERT_EQ("SIG_BLOCK accepted", test_syscall(SYS_SIGPROCMASK, block), 0);
+            TEST_ASSERT("SIG_BLOCK blocks SIGUSR1", (kernel->blocked_signals & usr1) != 0);
+            TEST_ASSERT("SIG_BLOCK leaves SIGKILL and SIGSTOP unblocked",
+                        (kernel->blocked_signals & unblockable) == 0);
+
+            *uset = ~(sigset_t)0;
+            uint64_t setmask[6] = {SIG_SETMASK, MASK_USER_VA, 0, 0, 0, 0};
+            TEST_ASSERT_EQ("SIG_SETMASK accepted", test_syscall(SYS_SIGPROCMASK, setmask), 0);
+            TEST_ASSERT("SIG_SETMASK leaves SIGKILL and SIGSTOP unblocked",
+                        (kernel->blocked_signals & unblockable) == 0);
+
+            struct sigaction *uact = user;
+            memset(uact, 0, sizeof(*uact));
+            uact->sa_handler = (sighandler_t)MASK_USER_VA;
+            uact->sa_mask = ~(sigset_t)0;
+            uint64_t act[6] = {SIGUSR1, MASK_USER_VA, 0, 0, 0, 0};
+            TEST_ASSERT_EQ("sigaction with a full mask accepted", test_syscall(SYS_SIGACTION, act),
+                           0);
+            TEST_ASSERT("a handler's mask leaves SIGKILL and SIGSTOP out",
+                        (kernel->signal_handlers[SIGUSR1 - 1].sa_mask & unblockable) == 0);
+
+            uint64_t act_kill[6] = {SIGKILL, MASK_USER_VA, 0, 0, 0, 0};
+            uint64_t act_stop[6] = {SIGSTOP, MASK_USER_VA, 0, 0, 0, 0};
+            TEST_ASSERT_EQ("SIGKILL cannot be caught", test_syscall(SYS_SIGACTION, act_kill),
+                           -EINVAL);
+            TEST_ASSERT_EQ("SIGSTOP cannot be caught", test_syscall(SYS_SIGACTION, act_stop),
+                           -EINVAL);
+
+            unsigned long flags = spin_lock_irqsave(&process_table_lock);
+            kernel->signal_handlers[SIGUSR1 - 1] = saved_act;
+            kernel->blocked_signals = saved_mask;
+            spin_unlock_irqrestore(&process_table_lock, flags);
+        }
+
+        if (pgd) {
+            test_release_user_pgd(pgd);
         }
     }
 

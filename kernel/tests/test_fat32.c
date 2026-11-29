@@ -11,12 +11,15 @@
 
 #include "uapi/errno.h"
 
+#include "driver/block.h"
 #include "fs/fat32.h"
+#include "fs/pagecache.h"
 #include "fs/vfs.h"
 #include "mm/pmm.h"
 #include "mm/slab.h"
 
 #define BIG_FILE  "/tfatbig.tmp"
+#define RUN_FILE  "/tfatrun.tmp"
 #define NEST_DIR  "/tfatd"
 #define NEST_SUB  "/tfatd/sub"
 #define NEST_FILE "/tfatd/sub/deep.txt"
@@ -122,12 +125,15 @@ void test_fat32(void)
         TEST_ASSERT("LFN sequence past the 20-entry maximum refused",
                     fat32_test_extract_lfn_part(&lfn, name, LFN_NAME_SIZE) != 0);
 
+        int below_ok = 1, above_ok = 1;
         for (size_t i = 0; i < LFN_FENCE_LOW; i++) {
-            TEST_ASSERT("no write below the name buffer", lfn_guarded[i] == LFN_GUARD_BYTE);
+            below_ok &= lfn_guarded[i] == LFN_GUARD_BYTE;
         }
         for (size_t i = LFN_FENCE_LOW + LFN_NAME_SIZE; i < sizeof(lfn_guarded); i++) {
-            TEST_ASSERT("no write past the name buffer", lfn_guarded[i] == LFN_GUARD_BYTE);
+            above_ok &= lfn_guarded[i] == LFN_GUARD_BYTE;
         }
+        TEST_ASSERT("no write below the name buffer", below_ok);
+        TEST_ASSERT("no write past the name buffer", above_ok);
     }
 
     // a well-formed fragment still lands where the chain expects it
@@ -160,9 +166,11 @@ void test_fat32(void)
                        fat32_test_extract_lfn_part(&lfn, name, LFN_NAME_SIZE), 0);
         TEST_ASSERT("clipped fragment stops at the terminator", name[LFN_NAME_SIZE - 1] == '\0');
 
+        int clipped_ok = 1;
         for (size_t i = LFN_FENCE_LOW + LFN_NAME_SIZE; i < sizeof(lfn_guarded); i++) {
-            TEST_ASSERT("clipped fragment stays in the buffer", lfn_guarded[i] == LFN_GUARD_BYTE);
+            clipped_ok &= lfn_guarded[i] == LFN_GUARD_BYTE;
         }
+        TEST_ASSERT("clipped fragment stays in the buffer", clipped_ok);
     }
 
     /*
@@ -252,6 +260,7 @@ void test_fat32(void)
         TEST_ASSERT("root node exists", root != NULL);
         TEST_ASSERT_EQ("root node is a directory", root->type, VFS_VNODE_TYPE_DIR);
         TEST_ASSERT("root node has ops", root->ops != NULL);
+        slab_free(root);
     }
 
     /*
@@ -280,6 +289,13 @@ void test_fat32(void)
         int fd = vfs_open(BIG_FILE, O_RDONLY);
         TEST_ASSERT("reopen multi-cluster file", fd >= 0);
 
+        struct vfs_file *f = vfs_test_file_at(fd);
+        TEST_ASSERT("multi-cluster file has an open-file object", f != NULL);
+        if (f) {
+            pagecache_invalidate(f->node);
+        }
+        block_cache_invalidate();
+
         memset(big_readback, 0, BIG_SIZE);
         int got = vfs_read(fd, big_readback, BIG_SIZE);
         TEST_ASSERT_EQ("read spans clusters", got, BIG_SIZE);
@@ -293,6 +309,13 @@ void test_fat32(void)
         int fd = vfs_open(BIG_FILE, O_RDONLY);
         TEST_ASSERT("open for seek", fd >= 0);
 
+        struct vfs_file *f = vfs_test_file_at(fd);
+        TEST_ASSERT("seek file has an open-file object", f != NULL);
+        if (f) {
+            pagecache_invalidate(f->node);
+        }
+        block_cache_invalidate();
+
         const int offset = 8192;
         vfs_off_t pos = vfs_lseek(fd, offset, SEEK_SET);
         TEST_ASSERT_EQ("seek into later cluster", (int)pos, offset);
@@ -303,6 +326,41 @@ void test_fat32(void)
         TEST_ASSERT("seeked data correct", memcmp(chunk, big_pattern + offset, sizeof(chunk)) == 0);
 
         vfs_close(fd);
+    }
+
+    /*
+     * Read back from the card itself, past both caches: whole sectors travel
+     * as runs, and a write ending inside a sector keeps the bytes the disk
+     * already had after it. 13000 bytes ends the last page in a partial sector,
+     * and every sector of the pattern differs so one out of place shows.
+     */
+    {
+        static uint8_t odd[13000], back[13000];
+        for (size_t i = 0; i < sizeof(odd); i++) {
+            odd[i] = (uint8_t)((i / 512) * 31 + i * 13 + 7);
+        }
+
+        int fd = vfs_open(RUN_FILE, O_RDWR | O_CREAT | O_TRUNC);
+        TEST_ASSERT("create run file", fd >= 0);
+        TEST_ASSERT_EQ("write run file", vfs_write(fd, odd, sizeof(odd)), (int)sizeof(odd));
+
+        memset(odd + 12500, 0xEE, 100);
+        TEST_ASSERT_EQ("seek into the last page", (int)vfs_lseek(fd, 12500, SEEK_SET), 12500);
+        TEST_ASSERT_EQ("patch short of the end", vfs_write(fd, odd + 12500, 100), 100);
+
+        struct vfs_file *f = vfs_test_file_at(fd);
+        TEST_ASSERT("run file has an open-file object", f != NULL);
+        pagecache_invalidate(f->node);
+        block_cache_invalidate();
+
+        memset(back, 0, sizeof(back));
+        TEST_ASSERT_EQ("rewind run file", (int)vfs_lseek(fd, 0, SEEK_SET), 0);
+        TEST_ASSERT_EQ("read run file off the card", vfs_read(fd, back, sizeof(back)),
+                       (int)sizeof(back));
+        TEST_ASSERT("run file on the card matches", memcmp(back, odd, sizeof(odd)) == 0);
+
+        vfs_close(fd);
+        TEST_ASSERT_EQ("unlink run file", vfs_unlink(RUN_FILE), 0);
     }
 
     // reopening with O_TRUNC must release the chain and report size 0
@@ -547,7 +605,7 @@ void test_fat32(void)
         const char *lname = "/a_name_of_exactly_forty_characters_here";
         const char *lname2 = "/renamed_to_a_different_long_name.txt";
 
-        TEST_ASSERT_EQ("long name is 40 chars", (int)strlen(lname) - 1, 39);
+        TEST_ASSERT_EQ("long name is 39 chars", (int)strlen(lname) - 1, 39);
 
         int fd = vfs_open(lname, O_RDWR | O_CREAT | O_TRUNC);
         TEST_ASSERT("create long name", fd >= 0);
@@ -822,6 +880,59 @@ void test_fat32(void)
         TEST_ASSERT_EQ("the name holds the source", first_byte(target), 's');
         vfs_unlink(target);
         vfs_unlink(filler);
+    }
+
+    // What a file never wrote reads as zeros off the card, however its clusters were used before.
+    {
+        static uint8_t junk[32768], back[32768];
+        memset(junk, 0xAA, sizeof(junk));
+        int dfd = vfs_open("/tm2junk.tmp", O_RDWR | O_CREAT | O_TRUNC);
+        TEST_ASSERT("gap: write junk to reuse",
+                    dfd >= 0 && vfs_write(dfd, junk, sizeof(junk)) == (int)sizeof(junk));
+        struct vfs_file *jf = dfd >= 0 ? vfs_test_file_at(dfd) : NULL;
+        uint32_t junk_start = jf ? (uint32_t)(uintptr_t)jf->node->internal_info : 0;
+        if (dfd >= 0) {
+            vfs_close(dfd);
+        }
+        vfs_unlink("/tm2junk.tmp");
+        fat32_test_set_alloc_hint(junk_start);
+
+        int fd = vfs_open("/tm2gap.tmp", O_RDWR | O_CREAT | O_TRUNC);
+        TEST_ASSERT("gap: a write past the end",
+                    fd >= 0 && vfs_lseek(fd, sizeof(back), SEEK_SET) == (vfs_off_t)sizeof(back)
+                        && vfs_write(fd, "x", 1) == 1);
+        int zeros = 0;
+        struct vfs_file *f = fd >= 0 ? vfs_test_file_at(fd) : NULL;
+        if (f) {
+            pagecache_invalidate(f->node);
+            block_cache_invalidate();
+            vfs_lseek(fd, 0, SEEK_SET);
+            zeros = vfs_read(fd, back, sizeof(back)) == (int)sizeof(back);
+            for (size_t i = 0; zeros && i < sizeof(back); i++) {
+                zeros = back[i] == 0;
+            }
+        }
+        TEST_ASSERT("gap: the bytes skipped read as zeros", zeros);
+
+        memset(junk, 0xCC, 1000);
+        int tails = fd >= 0 && vfs_lseek(fd, 0, SEEK_SET) == 0 && vfs_ftruncate(fd, 0) == 0
+                    && vfs_write(fd, junk, 1000) == 1000 && vfs_ftruncate(fd, 10) == 0
+                    && vfs_lseek(fd, 5000, SEEK_SET) == 5000 && vfs_write(fd, "y", 1) == 1;
+        TEST_ASSERT("tail: write, shrink and extend", tails);
+        if (f) {
+            pagecache_invalidate(f->node);
+            block_cache_invalidate();
+            vfs_lseek(fd, 0, SEEK_SET);
+            tails = vfs_read(fd, back, 5001) == 5001 && back[5000] == 'y';
+            for (size_t i = 10; tails && i < 5000; i++) {
+                tails = back[i] == 0;
+            }
+        }
+        TEST_ASSERT("tail: what truncate cut reads as zeros once the file grows past it", tails);
+        if (fd >= 0) {
+            vfs_close(fd);
+        }
+        vfs_unlink("/tm2gap.tmp");
     }
 
     TEST_SUITE_END("FAT32");

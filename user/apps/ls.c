@@ -1,3 +1,7 @@
+/*
+ * ls.c - Lists directories, in columns at a terminal and with -l in long form.
+ */
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -38,12 +42,7 @@ static void print_mode(uint32_t mode)
     printf("%c", (mode & S_IXOTH) ? 'x' : '-');
 }
 
-/*
- * format_time - "Mmm dd hh:mm", the column ls has always shown.
- *
- * Done here rather than with localtime/strftime because the libc has neither
- * yet. Everything is UTC: nothing records a zone, on disk or anywhere else.
- */
+// "Mmm dd hh:mm" in UTC, since nothing records a zone; libc has no strftime.
 static void format_time(uint32_t secs, char *out, size_t n)
 {
     static const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -74,7 +73,7 @@ static void print_header(void)
 {
     printf(" TYPE   PERMISSIONS  LNK  OWNER:GROUP      SIZE  MODIFIED      NAME\n");
     for (int i = 0; i < 76; i++) {
-        write(1, "─", 3);
+        fwrite("─", 1, 3, stdout);
     }
     printf("\n");
 }
@@ -97,8 +96,7 @@ static void print_entry(const char *name, struct stat *st, int long_format)
     }
 }
 
-#define LS_TERM_W      80
-#define LS_MAX_ENTRIES 512
+#define LS_TERM_W 80
 
 // tcgetpgrp succeeds only on a terminal, distinguishing it from a pipe or file.
 static int stdout_is_tty(void)
@@ -145,7 +143,7 @@ static int list_path_with_options(const char *path, int long_format, int show_al
 {
     struct stat st;
     if (stat(path, &st) < 0) {
-        printf("ls: cannot stat '%s'\n", path);
+        fprintf(stderr, "ls: cannot stat '%s'\n", path);
         return 1;
     }
 
@@ -159,7 +157,7 @@ static int list_path_with_options(const char *path, int long_format, int show_al
 
     DIR *dirp = opendir(path);
     if (!dirp) {
-        printf("ls: cannot open directory '%s'\n", path);
+        fprintf(stderr, "ls: cannot open directory '%s'\n", path);
         return 1;
     }
 
@@ -167,17 +165,14 @@ static int list_path_with_options(const char *path, int long_format, int show_al
         print_header();
     }
 
-    /* Plain listing collects names so it can lay them out in columns (at a
-     * terminal) or one per line (when piped, keeping `ls | wc -l` correct). */
+    // Columns at a terminal, one per line when piped, so `ls | wc -l` counts entries.
     char **names = NULL;
-    int count = 0;
-    if (!long_format) {
-        names = malloc(sizeof(char *) * LS_MAX_ENTRIES);
-    }
+    int count = 0, cap = 0;
 
     struct dirent *ent;
     char full_path[512];
     int path_len = strlen(path);
+    int rc = 0;
 
     while ((ent = readdir(dirp)) != NULL) {
         if (ent->d_name[0] == '.' && !show_all) {
@@ -186,14 +181,17 @@ static int list_path_with_options(const char *path, int long_format, int show_al
 
         if (long_format) {
             struct stat entry_st;
+            int len;
             if (strcmp(path, ".") == 0) {
-                strncpy(full_path, ent->d_name, sizeof(full_path));
+                len = snprintf(full_path, sizeof(full_path), "%s", ent->d_name);
             } else {
-                strncpy(full_path, path, sizeof(full_path));
-                if (path[path_len - 1] != '/') {
-                    strncat(full_path, "/", sizeof(full_path) - strlen(full_path) - 1);
-                }
-                strncat(full_path, ent->d_name, sizeof(full_path) - strlen(full_path) - 1);
+                const char *sep = (path[path_len - 1] == '/') ? "" : "/";
+                len = snprintf(full_path, sizeof(full_path), "%s%s%s", path, sep, ent->d_name);
+            }
+            if (len < 0 || len >= (int)sizeof(full_path)) {
+                fprintf(stderr, "ls: path too long: '%s'\n", ent->d_name);
+                rc = 1;
+                continue;
             }
 
             if (stat(full_path, &entry_st) < 0) {
@@ -201,14 +199,30 @@ static int list_path_with_options(const char *path, int long_format, int show_al
             } else {
                 print_entry(ent->d_name, &entry_st, long_format);
             }
-        } else if (names && count < LS_MAX_ENTRIES) {
-            names[count++] = strdup(ent->d_name);
+        } else {
+            if (count == cap) {
+                int bigger_cap = cap ? cap * 2 : 64;
+                char **bigger = realloc(names, sizeof(char *) * (size_t)bigger_cap);
+                if (!bigger) {
+                    fprintf(stderr, "ls: out of memory listing '%s'\n", path);
+                    rc = 1;
+                    break;
+                }
+                names = bigger;
+                cap = bigger_cap;
+            }
+            if (!(names[count] = strdup(ent->d_name))) {
+                fprintf(stderr, "ls: out of memory listing '%s'\n", path);
+                rc = 1;
+                break;
+            }
+            count++;
         }
     }
 
     closedir(dirp);
 
-    if (!long_format && names) {
+    if (!long_format) {
         if (stdout_is_tty()) {
             print_columnar(names, count);
         } else {
@@ -222,7 +236,7 @@ static int list_path_with_options(const char *path, int long_format, int show_al
         free(names);
     }
 
-    return 0;
+    return rc;
 }
 
 int main(int argc, char **argv)
@@ -248,18 +262,18 @@ int main(int argc, char **argv)
     }
 
     if (start_idx == argc) {
-        list_path_with_options(".", long_format, show_all);
-    } else {
-        for (int i = start_idx; i < argc; i++) {
-            if (argc > start_idx + 1) {
-                printf("%s:\n", argv[i]);
-            }
-            list_path_with_options(argv[i], long_format, show_all);
-            if (i < argc - 1) {
-                printf("\n");
-            }
-        }
+        return list_path_with_options(".", long_format, show_all);
     }
 
-    return 0;
+    int rc = 0;
+    for (int i = start_idx; i < argc; i++) {
+        if (argc > start_idx + 1) {
+            printf("%s:\n", argv[i]);
+        }
+        rc |= list_path_with_options(argv[i], long_format, show_all);
+        if (i < argc - 1) {
+            printf("\n");
+        }
+    }
+    return rc;
 }

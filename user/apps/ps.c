@@ -1,3 +1,7 @@
+/*
+ * ps.c - Lists processes from /proc: pid, parent, state, memory and command.
+ */
+
 #include <stddef.h>
 
 #include "syscall.h"
@@ -10,6 +14,9 @@ static void field(const char *blob, const char *key, char *out, int max)
 {
     out[0] = '\0';
     const char *p = strstr(blob, key);
+    while (p && p != blob && p[-1] != '\n') {
+        p = strstr(p + 1, key);
+    }
     if (!p) {
         return;
     }
@@ -28,7 +35,7 @@ int main(void)
 {
     DIR *d = opendir("/proc");
     if (!d) {
-        printf("ps: cannot open /proc\n");
+        fprintf(stderr, "ps: cannot open /proc\n");
         return 1;
     }
 

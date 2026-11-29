@@ -3,12 +3,14 @@
  */
 
 #include "dirent.h"
-#include "errno.h"
-#include "stdlib.h"
-#include "syscall.h"
-#include "uapi/stat.h"
 
 #include <stddef.h>
+
+#include "errno.h"
+#include "fcntl.h"
+#include "stdlib.h"
+#include "sys/stat.h"
+#include "unistd.h"
 
 DIR *opendir(const char *name)
 {
@@ -18,7 +20,13 @@ DIR *opendir(const char *name)
     }
 
     struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISDIR(st.st_mode)) {
+    if (fstat(fd, &st) < 0) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return NULL;
+    }
+    if (!S_ISDIR(st.st_mode)) {
         close(fd);
         errno = ENOTDIR;
         return NULL;

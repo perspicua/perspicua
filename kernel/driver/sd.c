@@ -8,6 +8,7 @@
 
 #include "stdio.h"
 #include "string.h"
+#include "io.h"
 #include "panic.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -85,24 +86,32 @@ typedef struct {
 #define CMD_IDX_CHECK_EN (1 << 20)
 #define CMD_HAS_DATA     (1 << 21)
 #define CMD_IDX(i)       ((i & 0x3F) << 24)
+#define CMD_TYPE_ABORT   (3 << 22)
 
 // Transfer Mode Register Bits (Lower 16 bits of xfer_mode_cmd)
 #define XFER_BLOCK_COUNT_EN (1 << 1)
+#define XFER_AUTO_CMD12     (1 << 2)
 #define XFER_READ           (1 << 4)
 #define XFER_MULTI_BLOCK    (1 << 5)
 
+// The controller counts the blocks down and sends the closing CMD12 itself.
+#define XFER_MULTI (XFER_MULTI_BLOCK | XFER_BLOCK_COUNT_EN | XFER_AUTO_CMD12)
+
 // SD Commands
-#define CMD0   (CMD_IDX(0) | CMD_RESP_NONE)
-#define CMD2   (CMD_IDX(2) | CMD_RESP_136 | CMD_CRC_CHECK_EN)
-#define CMD3   (CMD_IDX(3) | CMD_RESP_48 | CMD_CRC_CHECK_EN)
-#define CMD7   (CMD_IDX(7) | CMD_RESP_48_BUSY | CMD_CRC_CHECK_EN)
-#define CMD8   (CMD_IDX(8) | CMD_RESP_48 | CMD_CRC_CHECK_EN | CMD_IDX_CHECK_EN)
-#define CMD9   (CMD_IDX(9) | CMD_RESP_136 | CMD_CRC_CHECK_EN)
-#define CMD16  (CMD_IDX(16) | CMD_RESP_48 | CMD_CRC_CHECK_EN)
-#define CMD17  (CMD_IDX(17) | CMD_RESP_48 | CMD_CRC_CHECK_EN | CMD_HAS_DATA | XFER_READ)
-#define CMD24  (CMD_IDX(24) | CMD_RESP_48 | CMD_CRC_CHECK_EN | CMD_HAS_DATA)
-#define CMD55  (CMD_IDX(55) | CMD_RESP_48 | CMD_CRC_CHECK_EN)
-#define ACMD6  (CMD_IDX(6) | CMD_RESP_48 | CMD_CRC_CHECK_EN)
+#define CMD0  (CMD_IDX(0) | CMD_RESP_NONE)
+#define CMD2  (CMD_IDX(2) | CMD_RESP_136 | CMD_CRC_CHECK_EN)
+#define CMD3  (CMD_IDX(3) | CMD_RESP_48 | CMD_CRC_CHECK_EN)
+#define CMD7  (CMD_IDX(7) | CMD_RESP_48_BUSY | CMD_CRC_CHECK_EN)
+#define CMD8  (CMD_IDX(8) | CMD_RESP_48 | CMD_CRC_CHECK_EN | CMD_IDX_CHECK_EN)
+#define CMD9  (CMD_IDX(9) | CMD_RESP_136 | CMD_CRC_CHECK_EN)
+#define CMD12 (CMD_IDX(12) | CMD_RESP_48_BUSY | CMD_CRC_CHECK_EN | CMD_TYPE_ABORT)
+#define CMD16 (CMD_IDX(16) | CMD_RESP_48 | CMD_CRC_CHECK_EN)
+#define CMD17 (CMD_IDX(17) | CMD_RESP_48 | CMD_CRC_CHECK_EN | CMD_HAS_DATA | XFER_READ)
+#define CMD18 (CMD_IDX(18) | CMD_RESP_48 | CMD_CRC_CHECK_EN | CMD_HAS_DATA | XFER_READ | XFER_MULTI)
+#define CMD24 (CMD_IDX(24) | CMD_RESP_48 | CMD_CRC_CHECK_EN | CMD_HAS_DATA)
+#define CMD25 (CMD_IDX(25) | CMD_RESP_48 | CMD_CRC_CHECK_EN | CMD_HAS_DATA | XFER_MULTI)
+#define CMD55 (CMD_IDX(55) | CMD_RESP_48 | CMD_CRC_CHECK_EN)
+#define ACMD6 (CMD_IDX(6) | CMD_RESP_48 | CMD_CRC_CHECK_EN)
 #define ACMD41 (CMD_IDX(41) | CMD_RESP_48)
 
 #define HOST_DATA_4BIT      (1 << 1)
@@ -119,7 +128,20 @@ typedef struct {
 #define SD_IRQ_TIMEOUT_MS 1000
 #define INT_STALE_MASK    (INT_CMD_DONE | INT_DATA_DONE | INT_ERROR_MASK)
 
+// Blocks per command: under the 16-bit count register, and short enough to finish inside one timeout.
+#define SD_MAX_BLOCKS 128
+
 static sdhci_regs_t *regs = NULL;
+
+static void sd_reg_set(volatile uint32_t *reg, uint32_t bits)
+{
+    mmio_write(reg, mmio_read(reg) | bits);
+}
+
+static void sd_reg_clear(volatile uint32_t *reg, uint32_t bits)
+{
+    mmio_write(reg, mmio_read(reg) & ~bits);
+}
 static struct block_device sd_block_dev;
 static uint32_t sd_rca = 0;
 static int sd_is_sdhc = 0;
@@ -134,7 +156,7 @@ static int sd_wait_status(uint32_t mask, uint32_t expected, int timeout_ms)
 {
     // A card at full speed answers within microseconds; one sleep costs a whole scheduler tick.
     unsigned long spin_until = timer_get_system_time() + 2;
-    while ((regs->status & mask) != expected) {
+    while ((mmio_read_relaxed(&regs->status) & mask) != expected) {
         if ((long)(timer_get_system_time() - spin_until) < 0) {
             asm volatile("yield");
             continue;
@@ -173,11 +195,11 @@ static int sd_wait_interrupt(uint32_t mask)
     if (!cur || !sd_irq_num) {
         // No IRQ or no scheduler context: poll instead of sleeping forever.
         int t = 1000;
-        while (!(regs->interrupt & (mask | INT_ERROR_MASK)) && t--) {
+        while (!(mmio_read_relaxed(&regs->interrupt) & (mask | INT_ERROR_MASK)) && t--) {
             timer_sleep_ms(1);
         }
-        uint32_t status = regs->interrupt;
-        regs->interrupt = status & (mask | INT_ERROR_MASK);
+        uint32_t status = mmio_read(&regs->interrupt);
+        mmio_write(&regs->interrupt, status & (mask | INT_ERROR_MASK));
         if (t < 0) {
             return -ETIMEDOUT;
         }
@@ -202,8 +224,8 @@ int sd_handle_irq(void)
         return 0;
     }
 
-    uint32_t bits = regs->interrupt;
-    regs->interrupt = bits; // W1C: clear in hardware.
+    uint32_t bits = mmio_read(&regs->interrupt);
+    mmio_write(&regs->interrupt, bits); // W1C: clear in hardware.
 
     unsigned long flags = spin_lock_irqsave(&sd_irq_lock);
     sd_irq_pending |= bits;
@@ -233,12 +255,12 @@ static int sd_send_cmd(uint32_t cmd, uint32_t arg)
 
     // A late completion from an earlier, abandoned request must not satisfy this one.
     unsigned long flags = spin_lock_irqsave(&sd_irq_lock);
-    regs->interrupt = INT_STALE_MASK;
+    mmio_write(&regs->interrupt, INT_STALE_MASK);
     sd_irq_pending &= ~INT_STALE_MASK;
     spin_unlock_irqrestore(&sd_irq_lock, flags);
 
-    regs->arg1 = arg;
-    regs->xfer_mode_cmd = cmd;
+    mmio_write(&regs->arg1, arg);
+    mmio_write(&regs->xfer_mode_cmd, cmd);
 
     return sd_wait_interrupt(INT_CMD_DONE);
 }
@@ -246,24 +268,26 @@ static int sd_send_cmd(uint32_t cmd, uint32_t arg)
 // Clears a command or data error so the next request starts from a clean controller.
 static void sd_reset_lines(void)
 {
-    regs->clk_control |= CLK_RESET_CMD | CLK_RESET_DAT;
-    for (int i = 0; i < 100 && (regs->clk_control & (CLK_RESET_CMD | CLK_RESET_DAT)); i++) {
+    sd_reg_set(&regs->clk_control, CLK_RESET_CMD | CLK_RESET_DAT);
+    for (int i = 0; i < 100 && (mmio_read(&regs->clk_control) & (CLK_RESET_CMD | CLK_RESET_DAT));
+         i++) {
         timer_sleep_ms(1);
     }
 }
 
 static int sd_set_divider(uint32_t div)
 {
-    regs->clk_control &= ~CLK_SD_EN;
-    regs->clk_control = (regs->clk_control & ~CLK_DIV_MASK) | ((div & 0xFF) << 8)
-                        | (((div >> 8) & 0x3) << 6) | CLK_INTERNAL_EN;
-    for (int i = 0; !(regs->clk_control & CLK_INTERNAL_STABLE); i++) {
+    sd_reg_clear(&regs->clk_control, CLK_SD_EN);
+    mmio_write(&regs->clk_control, (mmio_read(&regs->clk_control) & ~CLK_DIV_MASK)
+                                       | ((div & 0xFF) << 8) | (((div >> 8) & 0x3) << 6)
+                                       | CLK_INTERNAL_EN);
+    for (int i = 0; !(mmio_read(&regs->clk_control) & CLK_INTERNAL_STABLE); i++) {
         if (i == 100) {
             return -ETIMEDOUT;
         }
         timer_sleep_ms(1);
     }
-    regs->clk_control |= CLK_SD_EN;
+    sd_reg_set(&regs->clk_control, CLK_SD_EN);
     timer_sleep_ms(2);
     return 0;
 }
@@ -271,59 +295,40 @@ static int sd_set_divider(uint32_t div)
 // The firmware's current rate for one of its clocks, or 0 if it does not answer.
 static uint32_t sd_get_clock(uint32_t id)
 {
-    unsigned int __attribute__((aligned(16))) mbox[8];
-    mbox[0] = 8 * 4;
-    mbox[1] = 0;
-    mbox[2] = 0x00030002; // Get clock rate tag
-    mbox[3] = 8;
-    mbox[4] = 0;
-    mbox[5] = id;
-    mbox[6] = 0;
-    mbox[7] = 0;
-
-    mbox_call(mbox);
-    return (mbox[1] == 0x80000000 && mbox[5] == id) ? mbox[6] : 0;
+    uint32_t value[2] = {id, 0};
+    if (mbox_query(MBOX_TAG_CLOCK_RATE, value) != 0 || value[0] != id) {
+        return 0;
+    }
+    return value[1];
 }
 
 static int sd_set_clock(uint32_t clock)
 {
-    unsigned int __attribute__((aligned(16))) mbox[10];
-    mbox[0] = 10 * 4;
-    mbox[1] = 0;
-    mbox[2] = 0x00038002; // Set clock rate tag
-    mbox[3] = 12;
-    mbox[4] = 8;
-    mbox[5] = 1; // EMMC clock ID
-    mbox[6] = clock;
-    mbox[7] = 0;
-    mbox[8] = 0;
-    mbox[9] = 0;
-
-    mbox_call(mbox);
-    return (mbox[1] == 0x80000000) ? 0 : -EIO;
+    uint32_t value[3] = {1, clock, 0}; // EMMC clock, rate, no turbo skip
+    return mbox_property(MBOX_TAG_SET_CLOCK_RATE, value, 3) == 0 ? 0 : -EIO;
 }
 
 static int sd_init_host(void)
 {
     // Reset the clock and wait for completion
-    regs->clk_control |= (7 << 24);
+    sd_reg_set(&regs->clk_control, 7 << 24);
     timer_sleep_ms(20);
-    while (regs->clk_control & (7 << 24))
+    while (mmio_read_relaxed(&regs->clk_control) & (7 << 24))
         ;
 
-    regs->int_en = 0xFFFFFFFF;
-    regs->int_mask = 0xFFFFFFFF;
+    mmio_write(&regs->int_en, 0xFFFFFFFF);
+    mmio_write(&regs->int_mask, 0xFFFFFFFF);
 
     // Request 3.3V power
-    regs->host_control = (regs->host_control & ~0xF00) | 0xE00;
+    mmio_write(&regs->host_control, (mmio_read(&regs->host_control) & ~0xF00) | 0xE00);
     timer_sleep_ms(100);
-    regs->host_control |= 0x100;
+    sd_reg_set(&regs->host_control, 0x100);
 
     // Enable internal clock
-    regs->clk_control = (regs->clk_control & ~0xFFFF) | (0xFA << 8) | 0x01;
-    while (!(regs->clk_control & 0x02))
+    mmio_write(&regs->clk_control, (mmio_read(&regs->clk_control) & ~0xFFFF) | (0xFA << 8) | 0x01);
+    while (!(mmio_read_relaxed(&regs->clk_control) & 0x02))
         ;
-    regs->clk_control |= 0x04;
+    sd_reg_set(&regs->clk_control, 0x04);
     timer_sleep_ms(20);
 
     return 0;
@@ -361,8 +366,9 @@ static int sd_init_card(void)
     while (timeout--) {
         sd_send_cmd(CMD55, 0);
         sd_send_cmd(ACMD41, 0x40FF8000);
-        if (regs->resp[0] & 0x80000000) {
-            sd_is_sdhc = (regs->resp[0] & 0x40000000) ? 1 : 0;
+        uint32_t ocr = mmio_read(&regs->resp[0]);
+        if (ocr & 0x80000000) {
+            sd_is_sdhc = (ocr & 0x40000000) ? 1 : 0;
             break;
         }
         timer_sleep_ms(1);
@@ -377,10 +383,11 @@ static int sd_init_card(void)
     if (sd_send_cmd(CMD3, 0) != 0) {
         return -EIO;
     }
-    sd_rca = regs->resp[0] & 0xFFFF0000;
+    sd_rca = mmio_read(&regs->resp[0]) & 0xFFFF0000;
 
     if (sd_send_cmd(CMD9, sd_rca) == 0) {
-        uint32_t csd[4] = {regs->resp[0], regs->resp[1], regs->resp[2], regs->resp[3]};
+        uint32_t csd[4] = {mmio_read(&regs->resp[0]), mmio_read(&regs->resp[1]),
+                           mmio_read(&regs->resp[2]), mmio_read(&regs->resp[3])};
 
         /*
          * The capacity fields differ between CSD versions, and a card small
@@ -413,58 +420,72 @@ static int sd_init_card(void)
     return 0;
 }
 
+/*
+ * sd_transfer - Moves count blocks starting at block through the data port.
+ *
+ * One block is CMD17 or CMD24; more are CMD18 or CMD25, which the controller
+ * closes with CMD12 once the count runs out. in receives a read, out supplies
+ * a write; exactly one of them is set.
+ */
+static int sd_transfer(size_t block, size_t count, uint32_t *in, const uint32_t *out)
+{
+    uint32_t addr = sd_is_sdhc ? (uint32_t)block : (uint32_t)block * 512;
+    uint32_t cmd = count == 1 ? (in ? CMD17 : CMD24) : (in ? CMD18 : CMD25);
+    uint32_t ready = in ? STATUS_READ_READY : STATUS_WRITE_READY;
+
+    mmio_write(&regs->blk_size_cnt, ((uint32_t)count << 16) | 512);
+    int res = sd_send_cmd(cmd, addr);
+    for (size_t i = 0; res == 0 && i < count; i++) {
+        res = sd_wait_status(ready, ready, 500);
+        if (res != 0) {
+            break;
+        }
+        for (int j = 0; j < 128; j++) {
+            if (in) {
+                in[i * 128 + j] = mmio_read_relaxed(&regs->data);
+            } else {
+                mmio_write_relaxed(&regs->data, out[i * 128 + j]);
+            }
+        }
+    }
+    if (res == 0) {
+        res = sd_wait_interrupt(INT_DATA_DONE);
+    }
+
+    if (res != 0) {
+        sd_reset_lines();
+        // The controller does not close a transfer it gave up on; the card would wait in it forever.
+        if (count > 1 && sd_send_cmd(CMD12, 0) != 0) {
+            sd_reset_lines();
+        }
+    }
+    return res;
+}
+
 static int sd_read_locked(uint32_t *buf, size_t start_block, size_t num_blocks)
 {
-    for (size_t i = 0; i < num_blocks; i++) {
-        uint32_t addr = (uint32_t)(start_block + i);
-        if (!sd_is_sdhc) {
-            addr *= 512;
-        }
-
-        regs->blk_size_cnt = (1 << 16) | 512;
-        int res = sd_send_cmd(CMD17, addr);
-        if (res == 0) {
-            res = sd_wait_status(STATUS_READ_READY, STATUS_READ_READY, 500);
-        }
-        if (res == 0) {
-            for (int j = 0; j < 128; j++) {
-                buf[i * 128 + j] = regs->data;
-            }
-            res = sd_wait_interrupt(INT_DATA_DONE);
-        }
+    for (size_t done = 0; done < num_blocks;) {
+        size_t n = num_blocks - done < SD_MAX_BLOCKS ? num_blocks - done : SD_MAX_BLOCKS;
+        int res = sd_transfer(start_block + done, n, buf + done * 128, NULL);
         if (res != 0) {
-            pr_err("sd: read failed at block %lu (%d)\n", start_block + i, res);
-            sd_reset_lines();
+            pr_err("sd: read of %lu blocks at %lu failed (%d)\n", n, start_block + done, res);
             return res;
         }
+        done += n;
     }
     return 0;
 }
 
 static int sd_write_locked(const uint32_t *buf, size_t start_block, size_t num_blocks)
 {
-    for (size_t i = 0; i < num_blocks; i++) {
-        uint32_t addr = (uint32_t)(start_block + i);
-        if (!sd_is_sdhc) {
-            addr *= 512;
-        }
-
-        regs->blk_size_cnt = (1 << 16) | 512;
-        int res = sd_send_cmd(CMD24, addr);
-        if (res == 0) {
-            res = sd_wait_status(STATUS_WRITE_READY, STATUS_WRITE_READY, 500);
-        }
-        if (res == 0) {
-            for (int j = 0; j < 128; j++) {
-                regs->data = buf[i * 128 + j];
-            }
-            res = sd_wait_interrupt(INT_DATA_DONE);
-        }
+    for (size_t done = 0; done < num_blocks;) {
+        size_t n = num_blocks - done < SD_MAX_BLOCKS ? num_blocks - done : SD_MAX_BLOCKS;
+        int res = sd_transfer(start_block + done, n, NULL, buf + done * 128);
         if (res != 0) {
-            pr_err("sd: write failed at block %lu (%d)\n", start_block + i, res);
-            sd_reset_lines();
+            pr_err("sd: write of %lu blocks at %lu failed (%d)\n", n, start_block + done, res);
             return res;
         }
+        done += n;
     }
     return 0;
 }
@@ -500,7 +521,7 @@ static void sd_enable_fast_mode(uint32_t base_hz)
         pr_warn("sd: card refused a 4-bit bus; staying at the identification clock\n");
         return;
     }
-    regs->host_control |= HOST_DATA_4BIT;
+    sd_reg_set(&regs->host_control, HOST_DATA_4BIT);
 
     if (sd_set_divider(div) == 0 && sd_read_test() == 0) {
         pr_info("sd: 4-bit bus at %u kHz\n", base_hz / (2 * div) / 1000);
@@ -509,7 +530,7 @@ static void sd_enable_fast_mode(uint32_t base_hz)
 
     sd_reset_lines();
     sd_set_divider(SD_ID_DIVIDER);
-    regs->host_control &= ~HOST_DATA_4BIT;
+    sd_reg_clear(&regs->host_control, HOST_DATA_4BIT);
     if (sd_send_cmd(CMD55, sd_rca) == 0) {
         sd_send_cmd(ACMD6, 0);
     }
@@ -648,7 +669,7 @@ static int sd_probe(struct device *dev)
     // Firmware clock 12 feeds EMMC2, clock 1 the legacy controller.
     uint32_t base_hz = sd_get_clock(strcmp(dev->name, "bcm2711-emmc2") == 0 ? 12 : 1);
     if (base_hz == 0) {
-        base_hz = ((regs->capabilities[0] >> 8) & 0xFF) * 1000000;
+        base_hz = ((mmio_read(&regs->capabilities[0]) >> 8) & 0xFF) * 1000000;
     }
     sd_enable_fast_mode(base_hz);
 

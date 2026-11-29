@@ -6,17 +6,16 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include "stdlib.h"
+
 #include "errno.h"
 #include "stdio.h"
+#include "stdlib.h"
 
 #ifdef __KERNEL__
     #include "core/lock.h"
 // Global synchronization for thread-unsafe string tokenization.
 static spinlock_t strtok_lock = SPINLOCK_INIT;
 #endif
-
-// Public API Implementations
 
 size_t strlen(const char *str)
 {
@@ -44,8 +43,9 @@ size_t strnlen(const char *str, size_t size)
 char *strcpy(char *dest, const char *src)
 {
     char *start = dest;
-    while ((*dest++ = *src++) != '\0') {
-        asm volatile("nop");
+    while ((*dest = *src) != '\0') {
+        dest++;
+        src++;
     }
     return start;
 }
@@ -72,8 +72,9 @@ char *strcat(char *dest, const char *src)
     while (*dest != '\0') {
         dest++;
     }
-    while ((*dest++ = *src++) != '\0') {
-        asm volatile("nop");
+    while ((*dest = *src) != '\0') {
+        dest++;
+        src++;
     }
     return start;
 }
@@ -240,6 +241,8 @@ int memcmp(const void *ptr1, const void *ptr2, size_t num)
     return 0;
 }
 
+typedef uint64_t __attribute__((may_alias, aligned(1))) word_t;
+
 void *memset(void *dest, int val, size_t num)
 {
     unsigned char *d8 = (unsigned char *)dest;
@@ -253,7 +256,7 @@ void *memset(void *dest, int val, size_t num)
     uint64_t v64 = (uint64_t)v8 | ((uint64_t)v8 << 8) | ((uint64_t)v8 << 16) | ((uint64_t)v8 << 24)
                    | ((uint64_t)v8 << 32) | ((uint64_t)v8 << 40) | ((uint64_t)v8 << 48)
                    | ((uint64_t)v8 << 56);
-    uint64_t *d64 = (uint64_t *)d8;
+    word_t *d64 = (word_t *)d8;
     while (num >= 8) {
         *d64++ = v64;
         num -= 8;
@@ -272,8 +275,8 @@ void *memcpy(void *dest, const void *src, size_t count)
     unsigned char *d8 = (unsigned char *)dest;
     const unsigned char *s8 = (const unsigned char *)src;
 
-    uint64_t *d64 = (uint64_t *)d8;
-    const uint64_t *s64 = (const uint64_t *)s8;
+    word_t *d64 = (word_t *)d8;
+    const word_t *s64 = (const word_t *)s8;
 
     while (count >= 8) {
         *d64++ = *s64++;
@@ -295,8 +298,8 @@ void *memmove(void *dest, const void *src, size_t count)
     const unsigned char *s8 = (const unsigned char *)src;
 
     if (d8 < s8) {
-        uint64_t *d64 = (uint64_t *)d8;
-        const uint64_t *s64 = (const uint64_t *)s8;
+        word_t *d64 = (word_t *)d8;
+        const word_t *s64 = (const word_t *)s8;
         while (count >= 8) {
             *d64++ = *s64++;
             count -= 8;
@@ -309,8 +312,8 @@ void *memmove(void *dest, const void *src, size_t count)
     } else if (d8 > s8) {
         d8 += count;
         s8 += count;
-        uint64_t *d64 = (uint64_t *)d8;
-        const uint64_t *s64 = (const uint64_t *)s8;
+        word_t *d64 = (word_t *)d8;
+        const word_t *s64 = (const word_t *)s8;
         while (count >= 8) {
             *--d64 = *--s64;
             count -= 8;
@@ -356,6 +359,7 @@ char *strndup(const char *str, size_t size)
     dup[len] = '\0';
     return memcpy(dup, str, len);
 }
+
 static const char *const error_table[] = {
     [0] = "Success",
     [EPERM] = "Operation not permitted",
@@ -402,8 +406,7 @@ static const char *const error_table[] = {
 
 char *strerror(int errnum)
 {
-    /* Shared buffer, so strerror is not reentrant. string.c is linked into
-     * libk too: a kernel caller would race here across cores. */
+    // Shared, so strerror is not reentrant; a kernel caller would race on it across cores.
     static char unknown_buf[32];
 
     if (errnum >= 0 && (size_t)errnum < ERROR_TABLE_SIZE && error_table[errnum] != NULL) {

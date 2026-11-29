@@ -1,8 +1,5 @@
 /*
- * test_restart.c - What a signal does to a blocking call.
- *
- * Lives in userspace because a handler only runs on the way back to EL0,
- * which a boot-phase kernel test task never reaches.
+ * test_restart.c - What a signal does to a blocking call; handlers run only on return to EL0.
  */
 
 #include <stdint.h>
@@ -15,6 +12,8 @@
 #include "sys/wait.h"
 #include "time.h"
 #include "unistd.h"
+
+#include "utest.h"
 
 // What the child observed, reported through its exit status.
 #define CHILD_RESTARTED  0 // read() resumed and delivered the byte
@@ -36,7 +35,22 @@ static void on_usr1(int sig)
     handler_runs++;
 }
 
-static __attribute__((noreturn)) void child_body(int rfd, int wfd, int flags)
+// The parent waits for this byte, so the signal is not sent before the child is about to block.
+static void announce(int ready_fd)
+{
+    write(ready_fd, "r", 1);
+    close(ready_fd);
+}
+
+static void await_child(int ready_fd)
+{
+    char c;
+    read(ready_fd, &c, 1);
+    close(ready_fd);
+    usleep(50000);
+}
+
+static __attribute__((noreturn)) void child_body(int rfd, int wfd, int ready_fd, int flags)
 {
     close(wfd);
 
@@ -48,6 +62,7 @@ static __attribute__((noreturn)) void child_body(int rfd, int wfd, int flags)
 
     char c = 0;
     errno = 0;
+    announce(ready_fd);
     int n = read(rfd, &c, 1);
 
     if (n == 1 && c == 'x') {
@@ -59,12 +74,11 @@ static __attribute__((noreturn)) void child_body(int rfd, int wfd, int flags)
     _exit(CHILD_OTHER);
 }
 
-// The sleeps are what guarantee the read is already blocked when the signal
-// lands, and still blocked when the byte arrives.
+// The read is blocked from before the signal lands until the byte arrives.
 static int run_case(int flags)
 {
-    int fds[2];
-    if (pipe(fds) < 0) {
+    int fds[2], ready[2];
+    if (pipe(fds) < 0 || pipe(ready) < 0) {
         printf("test_restart: pipe failed\n");
         return -1;
     }
@@ -75,11 +89,13 @@ static int run_case(int flags)
         return -1;
     }
     if (pid == 0) {
-        child_body(fds[0], fds[1], flags);
+        close(ready[0]);
+        child_body(fds[0], fds[1], ready[1], flags);
     }
 
     close(fds[0]);
-    usleep(200000);
+    close(ready[1]);
+    await_child(ready[0]);
     kill(pid, SIGUSR1);
     usleep(200000);
     write(fds[1], "x", 1);
@@ -95,6 +111,12 @@ static int run_case(int flags)
 
 static int run_sleep_case(void)
 {
+    int ready[2];
+    if (pipe(ready) < 0) {
+        printf("test_restart: pipe failed\n");
+        return -1;
+    }
+
     int pid = fork();
     if (pid < 0) {
         printf("test_restart: fork failed\n");
@@ -102,6 +124,7 @@ static int run_sleep_case(void)
     }
 
     if (pid == 0) {
+        close(ready[0]);
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = on_usr1;
@@ -111,6 +134,7 @@ static int run_sleep_case(void)
         struct timespec req = {.tv_sec = 10, .tv_nsec = 0};
         struct timespec rem = {0, 0};
         errno = 0;
+        announce(ready[1]);
         int n = nanosleep(&req, &rem);
 
         if (n == 0) {
@@ -122,7 +146,8 @@ static int run_sleep_case(void)
         _exit(rem.tv_sec >= 8 ? CHILD_EINTR : CHILD_OTHER);
     }
 
-    usleep(200000);
+    close(ready[1]);
+    await_child(ready[0]);
     kill(pid, SIGUSR1);
 
     int status = 0;
@@ -353,11 +378,7 @@ static int run_unhandled_segv_case(void)
     return status & 0xFF;
 }
 
-/*
- * A fault signal the process ignores or blocks must still kill it: the
- * faulting instruction re-runs on return, so honouring either would spin at
- * EL0 forever and this case would time out rather than fail.
- */
+// An ignored or blocked fault signal still kills, since the fault re-runs on return.
 static int run_forced_fault_case(int block_it)
 {
     int pid = fork();
@@ -411,11 +432,7 @@ static long elapsed_ms(const struct timespec *since)
     return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
 }
 
-/*
- * A sleep the child is stopped in, or sent a signal with no handler, runs to
- * its deadline: neither is an interruption POSIX lets it report.
- * 0 = slept the whole second, 1 = cut short with EINTR, 3 = anything else.
- */
+// A stop or a handlerless signal does not cut a sleep: 0 slept it all, 1 EINTR, 3 other.
 static int run_sleep_through_case(int stop_it)
 {
     int pid = fork();
@@ -485,11 +502,7 @@ static void on_chld(int sig)
     chld_runs++;
 }
 
-/*
- * signal() installs with SA_RESTART, so a waitpid the handler interrupts
- * resumes. A shell waiting on its foreground job relies on this whenever a
- * background job ends. 0 = resumed and reaped, 1 = failed with EINTR.
- */
+// signal() sets SA_RESTART, so an interrupted waitpid resumes: 0 reaped, 1 EINTR.
 static int run_signal_restarts_wait_case(void)
 {
     int pid = fork();
@@ -529,10 +542,7 @@ static int run_signal_restarts_wait_case(void)
     return status & 0xFF;
 }
 
-/*
- * sigsuspend returns only for a signal that runs a handler, so a stop and
- * continue on the way must not end it.
- */
+// sigsuspend returns only for a handled signal, so a stop and continue do not end it.
 static int run_suspend_through_stop_case(void)
 {
     int pid = fork();
@@ -572,10 +582,7 @@ static int run_suspend_through_stop_case(void)
     return status & 0xFF;
 }
 
-/*
- * Writing to a pipe with no reader raises SIGPIPE, whose default kills; with
- * it ignored the write fails with EPIPE instead. Returns what the child saw.
- */
+// A write with no reader raises SIGPIPE, which kills, or with it ignored fails with EPIPE.
 static int run_sigpipe_case(int ignore)
 {
     int pid = fork();
@@ -604,8 +611,7 @@ static int run_sigpipe_case(int ignore)
     return status & 0xFF;
 }
 
-// Ignoring a signal discards an instance already pending; sigpending lists
-// only what is blocked. Returns the count of properties that did not hold.
+// Ignoring discards a pending instance; sigpending lists only blocked ones. Returns failures.
 static int run_ignore_discards_case(void)
 {
     int bad = 0;
@@ -637,17 +643,15 @@ static int run_ignore_discards_case(void)
     return bad;
 }
 
-static int checks_run;
-
-static int check(const char *name, int got, int want)
+static void check(const char *name, int got, int want)
 {
-    checks_run++;
     if (got == want) {
+        utest_passed++;
         printf("  [ok]     %s\n", name);
-        return 0;
+        return;
     }
+    utest_failed++;
     printf("  [FAILED] %s: expected %d, got %d\n", name, want, got);
-    return 1;
 }
 
 int main(void)
@@ -657,37 +661,29 @@ int main(void)
     // run_case writes to a pipe whose reader may already have exited.
     signal(SIGPIPE, SIG_IGN);
 
-    int failures = 0;
-    failures += check("SA_RESTART resumes the read", run_case(SA_RESTART), CHILD_RESTARTED);
-    failures += check("without SA_RESTART it fails with EINTR", run_case(0), CHILD_EINTR);
-    failures += check("nanosleep returns EINTR with time owed", run_sleep_case(), CHILD_EINTR);
-    failures += check("SA_ONSTACK runs the handler on the alt stack", run_altstack_case(), 0);
-    failures += check("without SA_ONSTACK it uses the normal stack", run_no_onstack_case(), 1);
-    failures += check("sigaltstack rejects bad stacks", run_altstack_reject_case(), 0);
-    failures += check("SIGSEGV from a bad write is catchable", run_segv_case(0), 0);
-    failures +=
-        check("stack exhaustion is catchable on the alt stack", run_stack_exhaustion_case(), 0);
-    failures += check("an unhandled SIGSEGV still kills", run_unhandled_segv_case(), 128 + SIGSEGV);
-    failures += check("an illegal instruction kills the process, not the kernel",
-                      run_illegal_insn_case(), 128 + SIGILL);
-    failures += check("an ignored SIGSEGV still kills", run_forced_fault_case(0), 128 + SIGSEGV);
-    failures += check("a blocked SIGSEGV still kills", run_forced_fault_case(1), 128 + SIGSEGV);
-    failures += check("a stop and continue do not cut a sleep short", run_sleep_through_case(1), 0);
-    failures +=
-        check("a signal with no handler does not cut a sleep short", run_sleep_through_case(0), 0);
-    failures += check("WSTOPSIG names the stopping signal", run_stop_signal_case(), SIGSTOP);
-    failures += check("signal() handlers restart waitpid", run_signal_restarts_wait_case(), 0);
-    failures += check("sigsuspend waits through a stop and continue",
-                      run_suspend_through_stop_case(), CHILD_EINTR);
-    failures += check("a write with no reader raises SIGPIPE", run_sigpipe_case(0), 128 + SIGPIPE);
-    failures += check("with SIGPIPE ignored the write fails with EPIPE", run_sigpipe_case(1), 0);
-    failures += check("ignoring a signal discards it, and sigpending lists the blocked",
-                      run_ignore_discards_case(), 0);
+    check("SA_RESTART resumes the read", run_case(SA_RESTART), CHILD_RESTARTED);
+    check("without SA_RESTART it fails with EINTR", run_case(0), CHILD_EINTR);
+    check("nanosleep returns EINTR with time owed", run_sleep_case(), CHILD_EINTR);
+    check("SA_ONSTACK runs the handler on the alt stack", run_altstack_case(), 0);
+    check("without SA_ONSTACK it uses the normal stack", run_no_onstack_case(), 1);
+    check("sigaltstack rejects bad stacks", run_altstack_reject_case(), 0);
+    check("SIGSEGV from a bad write is catchable", run_segv_case(0), 0);
+    check("stack exhaustion is catchable on the alt stack", run_stack_exhaustion_case(), 0);
+    check("an unhandled SIGSEGV still kills", run_unhandled_segv_case(), 128 + SIGSEGV);
+    check("an illegal instruction kills the process, not the kernel", run_illegal_insn_case(),
+          128 + SIGILL);
+    check("an ignored SIGSEGV still kills", run_forced_fault_case(0), 128 + SIGSEGV);
+    check("a blocked SIGSEGV still kills", run_forced_fault_case(1), 128 + SIGSEGV);
+    check("a stop and continue do not cut a sleep short", run_sleep_through_case(1), 0);
+    check("a signal with no handler does not cut a sleep short", run_sleep_through_case(0), 0);
+    check("WSTOPSIG names the stopping signal", run_stop_signal_case(), SIGSTOP);
+    check("signal() handlers restart waitpid", run_signal_restarts_wait_case(), 0);
+    check("sigsuspend waits through a stop and continue", run_suspend_through_stop_case(),
+          CHILD_EINTR);
+    check("a write with no reader raises SIGPIPE", run_sigpipe_case(0), 128 + SIGPIPE);
+    check("with SIGPIPE ignored the write fails with EPIPE", run_sigpipe_case(1), 0);
+    check("ignoring a signal discards it, and sigpending lists the blocked",
+          run_ignore_discards_case(), 0);
 
-    if (failures == 0) {
-        printf("test_restart: all %d tests passed\n", checks_run);
-    } else {
-        printf("test_restart: %d of %d tests failed\n", failures, checks_run);
-    }
-    return failures != 0;
+    return utest_summary("test_restart");
 }

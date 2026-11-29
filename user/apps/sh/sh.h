@@ -1,31 +1,33 @@
 /*
- * sh.h - What the shell's three halves share.
- *
- * The shell is split by what a line goes through: edit.c turns keystrokes into
- * a line, parse.c turns that line into commands, exec.c runs them. Only the
- * handful of names below cross those boundaries.
+ * sh.h - What edit.c (keys to a line), parse.c (line to commands) and exec.c share.
  */
 
-#ifndef PERSPICUA_SH_H
-#define PERSPICUA_SH_H
+#ifndef PERSPICUA_SH_SH_H
+#define PERSPICUA_SH_SH_H
 
+#include <stdbool.h>
 #include <stddef.h>
 
 #define MAX_ARGS    32
+#define MAX_REDIRS  8
 #define CMD_MAX_LEN 512
 #define MAX_CMDS    16
+#define EXPAND_MAX  4096 // a line after $-expansion
 
-/*
- * One command in a pipeline: its arguments, its redirections, and whether the
- * pipeline it belongs to was backgrounded.
- */
+// One redirection: fd opened on path with flags, or, with no path, fd made a copy of dup_from.
+struct redir {
+    int fd;
+    int flags;
+    const char *path;
+    int dup_from;
+};
+
+// One command in a pipeline: its arguments and its redirections, applied in order.
 typedef struct {
     char *argv[MAX_ARGS];
     int argc;
-    char *infile;
-    char *outfile;
-    int append;
-    int background;
+    struct redir redirs[MAX_REDIRS];
+    int nredirs;
 } Command;
 
 // main.c
@@ -33,6 +35,7 @@ char *sh_strdup(const char *s);
 char *sh_strndup(const char *s, size_t len);
 
 // edit.c
+#define KEY_EOF (-1) // end of input, or a read error that will not go away
 int read_key(void);
 int sh_read_line(char *buf, size_t size);
 void redraw_line(const char *cmd);
@@ -41,15 +44,16 @@ void print_prompt(void);
 int do_completions(char *cmd_buffer, int *cmd_len, int cursor_pos);
 void clear_completion_matches(void);
 
-// parse.c
+// parse.c; each returns -1, having said why on stderr, when the line cannot run as written
 void strip_comment(char *line);
-void expand_variables(const char *src, char *dst, size_t dst_size);
-void expand_operators(const char *line, char *expanded, size_t size);
-void parse_command(char *str, Command *cmd);
+int expand_variables(const char *src, char *dst, size_t dst_size);
+int expand_operators(const char *line, char *expanded, size_t size);
+int parse_command(char *str, Command *cmd);
 
 // exec.c
 extern int g_last_status;
+extern bool g_job_control;
 void execute_line(char *line);
 void handle_sigchld(int sig);
 
-#endif // PERSPICUA_SH_H
+#endif // PERSPICUA_SH_SH_H

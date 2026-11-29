@@ -8,6 +8,8 @@
 #include <stddef.h>
 
 #include "dirent.h"
+#include "errno.h"
+#include "fcntl.h"
 #include "signal.h"
 #include "stdio.h"
 #include "stdlib.h"
@@ -21,16 +23,14 @@
 #define KEY_DOWN      1002
 #define KEY_TAB       '\t'
 #define KEY_BACKSPACE 127
+#define CSI_MAX       16 // longest escape sequence read whole
+#define ESC_WAIT_MS   50 // a lone Esc waits this long for the rest of a sequence
 
 static char *history[MAX_HISTORY];
 static int history_count = 0;
 static int history_index = -1;
 
-/*
- * What the last tab press put on screen, so a second press can erase it before
- * drawing something else. Grouped because the three move together: displaying
- * matches sets all of them and clearing them resets all of them.
- */
+// What the last tab press drew, so the next can erase it; set and cleared together.
 static struct {
     char buffer[CMD_MAX_LEN];
     int displayed;
@@ -70,36 +70,74 @@ void redraw_line(const char *cmd)
     printf("%s", cmd);
 }
 
+// The byte after an ESC, if one comes within ESC_WAIT_MS; -1 when the Esc key stood alone.
+static int read_after_esc(void)
+{
+    int flags = fcntl(0, F_GETFL, 0);
+    fcntl(0, F_SETFL, flags | O_NONBLOCK);
+    int got = -1;
+    for (int waited = 0; waited < ESC_WAIT_MS; waited += 5) {
+        unsigned char b;
+        int r = read(0, &b, 1);
+        if (r == 1) {
+            got = b;
+            break;
+        }
+        if (r == 0) {
+            break;
+        }
+        usleep(5000);
+    }
+    fcntl(0, F_SETFL, flags);
+    return got;
+}
+
 int read_key(void)
 {
+    // A byte read after ESC that began no sequence: it is the next key.
+    static int held = -1;
     char c;
-    if (read(0, &c, 1) <= 0) {
-        return -1;
+    if (held >= 0) {
+        c = (char)held;
+        held = -1;
+        return (unsigned char)c;
+    }
+    int r;
+    while ((r = read(0, &c, 1)) < 0 && errno == EINTR) {}
+    if (r <= 0) {
+        return KEY_EOF;
     }
 
     if (c == 27) {
-        char seq[2];
-        if (read(0, &seq[0], 1) <= 0) {
+        char final;
+        int intro = read_after_esc();
+        if (intro < 0) {
             return 27;
         }
-        if (read(0, &seq[1], 1) <= 0) {
+        if (intro != '[' && intro != 'O') {
+            held = intro;
             return 27;
         }
-
-        if (seq[0] == '[') {
-            switch (seq[1]) {
-                case 'A':
-                    return KEY_UP;
-                case 'B':
-                    return KEY_DOWN;
+        // Read whole, so an unused sequence (a late size report) leaves no bytes as typed text.
+        int n = 0;
+        do {
+            if (read(0, &final, 1) <= 0) {
+                return 27;
             }
+        } while (intro == '[' && final >= 0x20 && final <= 0x3f && ++n < CSI_MAX);
+
+        if (final == 'A') {
+            return KEY_UP;
+        }
+        if (final == 'B') {
+            return KEY_DOWN;
         }
         return 27;
     }
     return (unsigned char)c;
 }
 
-// returns start of last word
+// The start of the last word in buf
 static int find_token_start(const char *buf, int cursor_pos)
 {
     if (cursor_pos == 0) {
@@ -118,7 +156,6 @@ static int find_token_start(const char *buf, int cursor_pos)
     return 0;
 }
 
-// simple bubble sort for small arrays
 static void sort_matches(char **matches, int count)
 {
     for (int i = 0; i < count - 1; i++) {
@@ -149,7 +186,7 @@ static int find_common_prefix_len(char **matches, int count)
     return common_len;
 }
 
-// true if cmd; false if file/arg
+// True when the word being completed is a command, not a file argument
 static int is_cmd_position(const char *buf, int token_start)
 {
     if (token_start == 0) {
@@ -186,7 +223,6 @@ static char **find_cmd_matches(const char *prefix, int *count_out)
     path_cpy[sizeof(path_cpy) - 1] = 0;
     char *path_part = strtok(path_cpy, ":");
 
-    // 2^vibe
     int capacity = 32;
     int matches_count = 0;
     char **matches = malloc(capacity * sizeof(char *));
@@ -205,12 +241,10 @@ static char **find_cmd_matches(const char *prefix, int *count_out)
         while ((entry = readdir(dir)) != NULL) {
             char *entry_name = entry->d_name;
 
-            // skips "." and ".."
             if (entry_name[0] == '.') {
                 continue;
             }
 
-            // if potential match not cmd skip
             int name_len = strlen(entry_name);
             if (name_len < 4 || strcmp(entry_name + name_len - 4, ".elf") != 0) {
                 continue;
@@ -224,7 +258,6 @@ static char **find_cmd_matches(const char *prefix, int *count_out)
             strncpy(cmd_name, entry_name, cmd_len);
             cmd_name[cmd_len] = 0;
 
-            // if prefix of cmd matches prefix, add to match list (if not duplicate)
             if (prefix_len == 0 || !strncmp(cmd_name, prefix, prefix_len)) {
                 int dup = 0;
                 for (int i = 0; i < matches_count; i++) {
@@ -325,12 +358,10 @@ static char **find_file_matches(const char *dir, const char *prefix, int *count_
     while ((entry = readdir(d))) {
         char *entry_name = entry->d_name;
 
-        // skip special entries
         if (!strcmp(entry_name, ".") || !strcmp(entry_name, "..")) {
             continue;
         }
 
-        // handle hidden files
         if (entry_name[0] == '.' && !prefix_is_hidden) {
             continue;
         }
@@ -345,7 +376,6 @@ static char **find_file_matches(const char *dir, const char *prefix, int *count_
             continue;
         }
 
-        // Add path separator if search_dir doesn't end with one
         size_t dir_len_tmp = strlen(search_dir);
         if (dir_len_tmp > 0 && search_dir[dir_len_tmp - 1] == '/') {
             snprintf(full_path, full_path_len, "%s%s", search_dir, entry_name);
@@ -360,12 +390,10 @@ static char **find_file_matches(const char *dir, const char *prefix, int *count_
         }
         free(full_path);
 
-        // Build match string with directory prefix if needed
         char *match_str;
         size_t match_len;
         if (include_dir_prefix) {
-            // Include the directory prefix (e.g., "../foo" -> "../foobar/")
-            // Check if dir already ends with '/' to avoid double slashes
+            // "../foo" completes to "../foobar/", with one slash however dir ends
             size_t dir_len = strlen(dir);
             int dir_ends_slash = (dir_len > 0 && dir[dir_len - 1] == '/');
 
@@ -481,18 +509,16 @@ int do_completions(char *cmd_buffer, int *cmd_len, int cursor_pos)
     int new_cursor = cursor_pos;
 
     if (match_count == 1) {
-        // Single match - complete it fully
         char *completion = matches[0];
         int completion_len = strlen(completion);
 
         int is_directory = (completion_len > 0 && completion[completion_len - 1] == '/');
 
-        // Don't add space after directories (allows continuing to type)
+        // No space after a directory, so the path can go on
         int add_space = is_directory ? 0 : 1;
         int insert_len = completion_len - prefix_len + add_space;
         int tail_len = *cmd_len - cursor_pos;
 
-        // Ensure we have space for the insertion + null terminator
         if (*cmd_len + insert_len >= CMD_MAX_LEN - 1) {
             goto cleanup;
         }
@@ -510,11 +536,9 @@ int do_completions(char *cmd_buffer, int *cmd_len, int cursor_pos)
 
         new_cursor = token_start + completion_len + add_space;
 
-        // Reset since we modified the buffer
         last_completion.displayed = 0;
         last_completion.lines = 0;
     } else {
-        // Multiple matches - try to complete common prefix first
         int common_len = find_common_prefix_len(matches, match_count);
 
         if (common_len > prefix_len) {
@@ -530,12 +554,10 @@ int do_completions(char *cmd_buffer, int *cmd_len, int cursor_pos)
 
                 new_cursor = token_start + common_len;
 
-                // Reset completion display state since buffer changed
                 last_completion.displayed = 0;
                 last_completion.lines = 0;
             }
         } else {
-            // No additional common prefix - show all matches
             int already_displayed =
                 (last_completion.displayed && strcmp(cmd_buffer, last_completion.buffer) == 0);
 
@@ -546,13 +568,11 @@ int do_completions(char *cmd_buffer, int *cmd_len, int cursor_pos)
                 }
                 fflush(stdout);
 
-                // Remember we displayed matches for this buffer
                 strncpy(last_completion.buffer, cmd_buffer, CMD_MAX_LEN - 1);
                 last_completion.buffer[CMD_MAX_LEN - 1] = '\0';
                 last_completion.displayed = 1;
                 last_completion.lines = match_count;
 
-                // Print prompt and buffer after showing matches
                 print_prompt();
                 printf("%s", cmd_buffer);
                 fflush(stdout);
@@ -580,13 +600,7 @@ void print_prompt(void)
     }
 }
 
-/*
- * sh_read_line - Reads one edited line, returning its length.
- *
- * Owns everything between a keystroke and a finished line: history recall,
- * backspace, tab completion and echo. Returns when Enter is pressed, so the
- * caller only sees whole lines.
- */
+// One whole edited line, with history, backspace, completion and echo; returns its length.
 int sh_read_line(char *buf, size_t size)
 {
     int len = 0;
@@ -597,10 +611,24 @@ int sh_read_line(char *buf, size_t size)
     last_completion.lines = 0;
     last_completion.buffer[0] = '\0';
 
+    // A program that died with stdin non-blocking would leave read_key spinning.
+    int flags = fcntl(0, F_GETFL, 0);
+    if (flags >= 0 && (flags & O_NONBLOCK)) {
+        fcntl(0, F_SETFL, flags & ~O_NONBLOCK);
+    }
+    // A full-screen program killed outright leaves the cursor hidden and line wrap off.
+    printf("\033[?25h\033[?7h");
+
     while (1) {
         int key = read_key();
-        if (key < 0) {
-            continue;
+        // A partial line still runs; the next call reports the end of input.
+        if (key == KEY_EOF) {
+            if (len == 0) {
+                return -1;
+            }
+            buf[len] = '\0';
+            printf("\n");
+            return len;
         }
 
         if (key == '\n' || key == '\r') {
@@ -649,7 +677,6 @@ int sh_read_line(char *buf, size_t size)
         } else if (key == KEY_TAB) {
             buf[len] = '\0'; // Ensure null-terminated before completion
             do_completions(buf, &len, len);
-            // Redraw to show the updated buffer (important for single-match auto-complete)
             redraw_line(buf);
         } else if (key >= 32 && key <= 126) {
             if ((size_t)len < size - 1) {
