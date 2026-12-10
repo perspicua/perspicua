@@ -485,7 +485,7 @@ Phase 2, and Phases 4 and 5 are where it pays most.
 
 WORKING ORDER: 5 first, since four later items stand on the ramdisk. 10
 before any item that adds syscalls (1, 7, 8). The recorder is the spine of
-the phase: 6, 13, 14, 15, in that order. 11 and 12 once 5 exists. 9 any time
+the phase: 13, 14, 15, in that order. 11 and 12 once 5 exists. 9 any time
 before Phase 5 item 1. The rest (1, 2, 3, 4, 7, 8) is independent of these.
 ================================================================================
 
@@ -554,17 +554,25 @@ before Phase 5 item 1. The rest (1, 2, 3, 4, 7, 8) is independent of these.
         effort from S-M; confirm the initramfs behaviour against the firmware
         in pi4-boot/ before building on it.
 
-   6. Syscall tracing (strace-lite) + kernel log levels               (V1 seed)
+   6. Syscall tracing (strace-lite) + kernel log levels [DONE]        (V1 seed)
       Effort: S-M | Unlocks: debugging userspace without a debugger
       Scope: an opt-in trace of syscall entry/exit per process; runtime log levels.
       Done: you can see why a ported program fails without adding printfs.
       Depends: Phase 2 item 8 (the ring).
-      Note: log levels are compile-time today: pr_debug is in or out with
-        CONFIG_DEBUG_LOG (libc/include/stdio.h). Emit these as records into the
-        Phase 2 item 8 ring rather than
-        printing — syscall entry/exit are two of the flight recorder's core
-        event types (vision.txt, V1), and a separate trace path would be the
-        first private ring buffer the vision forbids.
+      Note: writing 1 to /proc/<pid>/trace makes every syscall of that process
+        two binary records in the Phase 2 item 8 ring, entry and exit
+        (core/syscall_trace.h); fork passes the setting on. Path arguments are
+        copied into the entry record, every other argument is its register's
+        value, and the text is made when the log is read. `strace cmd` is the
+        tool. The controls are procfs files so that no syscall number is added
+        ahead of item 10.
+        The trace shares one 64 KB ring with the kernel's messages, at about
+        100 bytes a call, so some 600 traced calls push the boot log out: the
+        split by event rate is item 13's. A /proc/kmsg reader that is overtaken
+        gets a "(records lost" line at the gap, and strace passes it on.
+        /proc/loglevel (err, warn, info, debug) replaces CONFIG_DEBUG_LOG. It
+        decides what the console shows; the ring keeps info and up regardless,
+        and debug only while the level asks for it.
 
    7. eventfd / timerfd / signalfd
       Effort: S-M | Unlocks: clean event loops

@@ -20,6 +20,7 @@
 #include "arch/uaccess.h"
 
 #include "core/signals.h"
+#include "core/syscall_trace.h"
 #include "core/timer.h"
 #include "core/tty.h"
 #include "driver/block.h"
@@ -210,8 +211,6 @@ static int copy_buf_to_user(void *ubuf, const void *kbuf, size_t len)
 
 // From a handler that built tf itself (exec, sigreturn); no syscall can return INT64_MAX.
 #define SYSCALL_RETAIN_FRAME ((int64_t)0x7FFFFFFFFFFFFFFFLL)
-
-typedef int64_t (*syscall_fn)(struct exception_trap_frame *tf);
 
 static int64_t getpid_handler(struct exception_trap_frame *tf)
 {
@@ -1562,55 +1561,70 @@ mmap_fail:
     return fail_err;
 }
 
-static const syscall_fn syscall_table[SYS_MAX + 1] = {
-    [SYS_OPEN] = open_handler,
-    [SYS_WRITE] = write_handler,
-    [SYS_EXIT] = exit_handler,
-    [SYS_GETPID] = getpid_handler,
-    [SYS_YIELD] = yield_handler,
-    [SYS_READ] = read_handler,
-    [SYS_CLOSE] = close_handler,
-    [SYS_EXEC] = exec_handler,
-    [SYS_FORK] = fork_handler,
-    [SYS_WAITPID] = waitpid_handler,
-    [SYS_PIPE] = pipe_handler,
-    [SYS_DUP2] = dup2_handler,
-    [SYS_SIGRETURN] = sigreturn_handler,
-    [SYS_KILL] = kill_handler,
-    [SYS_GETDENTS] = getdents_handler,
-    [SYS_CHDIR] = chdir_handler,
-    [SYS_GETCWD] = getcwd_handler,
-    [SYS_MMAP] = mmap_handler,
-    [SYS_SIGACTION] = sigaction_handler,
-    [SYS_SIGPROCMASK] = sigprocmask_handler,
-    [SYS_SIGPENDING] = sigpending_handler,
-    [SYS_SIGSUSPEND] = sigsuspend_handler,
-    [SYS_STAT] = stat_handler,
-    [SYS_LSEEK] = lseek_handler,
-    [SYS_SYNC] = sync_handler,
-    [SYS_MKDIR] = mkdir_handler,
-    [SYS_RMDIR] = rmdir_handler,
-    [SYS_UNLINK] = unlink_handler,
-    [SYS_RENAME] = rename_handler,
-    [SYS_FSYNC] = fsync_handler,
-    [SYS_FCNTL] = fcntl_handler,
-    [SYS_PREAD] = pread_handler,
-    [SYS_PWRITE] = pwrite_handler,
-    [SYS_GETPPID] = getppid_handler,
-    [SYS_SETPGID] = setpgid_handler,
-    [SYS_GETPGID] = getpgid_handler,
-    [SYS_TCSETPGRP] = tcsetpgrp_handler,
-    [SYS_TCGETPGRP] = tcgetpgrp_handler,
-    [SYS_SETSID] = setsid_handler,
-    [SYS_GETSID] = getsid_handler,
-    [SYS_GETTIMEOFDAY] = gettimeofday_handler,
-    [SYS_CLOCK_GETTIME] = clock_gettime_handler,
-    [SYS_NANOSLEEP] = nanosleep_handler,
-    [SYS_FSTAT] = fstat_handler,
-    [SYS_TRUNCATE] = truncate_handler,
-    [SYS_FTRUNCATE] = ftruncate_handler,
-    [SYS_SIGALTSTACK] = sigaltstack_handler,
+static const struct syscall_desc syscall_table[SYS_MAX + 1] = {
+    [SYS_OPEN] = {open_handler, "open", 2, 1},
+    [SYS_WRITE] = {write_handler, "write", 3, 0},
+    [SYS_EXIT] = {exit_handler, "exit", 1, 0},
+    [SYS_GETPID] = {getpid_handler, "getpid", 0, 0},
+    [SYS_YIELD] = {yield_handler, "yield", 0, 0},
+    [SYS_READ] = {read_handler, "read", 3, 0},
+    [SYS_CLOSE] = {close_handler, "close", 1, 0},
+    [SYS_EXEC] = {exec_handler, "exec", 3, 1},
+    [SYS_FORK] = {fork_handler, "fork", 0, 0},
+    [SYS_WAITPID] = {waitpid_handler, "waitpid", 3, 0},
+    [SYS_PIPE] = {pipe_handler, "pipe", 1, 0},
+    [SYS_DUP2] = {dup2_handler, "dup2", 2, 0},
+    [SYS_SIGRETURN] = {sigreturn_handler, "sigreturn", 0, 0},
+    [SYS_KILL] = {kill_handler, "kill", 2, 0},
+    [SYS_GETDENTS] = {getdents_handler, "getdents", 3, 0},
+    [SYS_CHDIR] = {chdir_handler, "chdir", 1, 1},
+    [SYS_GETCWD] = {getcwd_handler, "getcwd", 2, 0},
+    [SYS_MMAP] = {mmap_handler, "mmap", 6, 0},
+    [SYS_SIGACTION] = {sigaction_handler, "sigaction", 3, 0},
+    [SYS_SIGPROCMASK] = {sigprocmask_handler, "sigprocmask", 3, 0},
+    [SYS_SIGPENDING] = {sigpending_handler, "sigpending", 1, 0},
+    [SYS_SIGSUSPEND] = {sigsuspend_handler, "sigsuspend", 1, 0},
+    [SYS_STAT] = {stat_handler, "stat", 2, 1},
+    [SYS_LSEEK] = {lseek_handler, "lseek", 3, 0},
+    [SYS_SYNC] = {sync_handler, "sync", 0, 0},
+    [SYS_MKDIR] = {mkdir_handler, "mkdir", 2, 1},
+    [SYS_RMDIR] = {rmdir_handler, "rmdir", 1, 1},
+    [SYS_UNLINK] = {unlink_handler, "unlink", 1, 1},
+    [SYS_RENAME] = {rename_handler, "rename", 2, 2},
+    [SYS_FSYNC] = {fsync_handler, "fsync", 1, 0},
+    [SYS_FCNTL] = {fcntl_handler, "fcntl", 3, 0},
+    [SYS_PREAD] = {pread_handler, "pread", 4, 0},
+    [SYS_PWRITE] = {pwrite_handler, "pwrite", 4, 0},
+    [SYS_GETPPID] = {getppid_handler, "getppid", 0, 0},
+    [SYS_SETPGID] = {setpgid_handler, "setpgid", 2, 0},
+    [SYS_GETPGID] = {getpgid_handler, "getpgid", 1, 0},
+    [SYS_TCSETPGRP] = {tcsetpgrp_handler, "tcsetpgrp", 2, 0},
+    [SYS_TCGETPGRP] = {tcgetpgrp_handler, "tcgetpgrp", 1, 0},
+    [SYS_SETSID] = {setsid_handler, "setsid", 0, 0},
+    [SYS_GETSID] = {getsid_handler, "getsid", 1, 0},
+    [SYS_GETTIMEOFDAY] = {gettimeofday_handler, "gettimeofday", 2, 0},
+    [SYS_CLOCK_GETTIME] = {clock_gettime_handler, "clock_gettime", 2, 0},
+    [SYS_NANOSLEEP] = {nanosleep_handler, "nanosleep", 2, 0},
+    [SYS_FSTAT] = {fstat_handler, "fstat", 2, 0},
+    [SYS_TRUNCATE] = {truncate_handler, "truncate", 2, 1},
+    [SYS_FTRUNCATE] = {ftruncate_handler, "ftruncate", 2, 0},
+    [SYS_SIGALTSTACK] = {sigaltstack_handler, "sigaltstack", 2, 0},
 };
+
+// Logged once per boot: a program looping on a bad number would otherwise hold the console.
+static int64_t unknown_syscall(uint64_t nr)
+{
+    static int warned;
+    if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) {
+        pr_warn("syscall: unknown syscall: %lu (further ones are not logged)\n", nr);
+    }
+    return -ENOSYS;
+}
+
+const struct syscall_desc *syscall_lookup(uint64_t nr)
+{
+    return nr <= SYS_MAX && syscall_table[nr].handler ? &syscall_table[nr] : NULL;
+}
 
 void syscall_handle(struct exception_trap_frame *tf)
 {
@@ -1618,7 +1632,8 @@ void syscall_handle(struct exception_trap_frame *tf)
     struct task *curr = sched_current_task();
 
     // A syscall always runs with a live slot; refused rather than faulting at EL1 if not.
-    if (!process_slot(curr->pid)) {
+    struct process *p = process_slot(curr->pid);
+    if (!p) {
         tf->x[0] = (uint64_t)-ESRCH;
         return;
     }
@@ -1626,22 +1641,23 @@ void syscall_handle(struct exception_trap_frame *tf)
     curr->in_syscall = 1;
     curr->syscall_arg0 = tf->x[0];
 
-    if (syscall_nr < sizeof(syscall_table) / sizeof(syscall_table[0])
-        && syscall_table[syscall_nr] != NULL) {
-        int64_t ret = syscall_table[syscall_nr](tf);
-        if (ret != SYSCALL_RETAIN_FRAME) {
-            tf->x[0] = (uint64_t)ret;
-        } else {
-            // x0 is the installed frame's, not a result the restart check may read.
-            curr->in_syscall = 0;
-        }
-        return;
+    // Read once, so a call that changes the setting is recorded whole or not at all.
+    int traced = __atomic_load_n(&p->trace_syscalls, __ATOMIC_RELAXED);
+    if (traced) {
+        syscall_trace_enter(p->pid, syscall_nr, tf->x);
     }
 
-    // Once per boot: a program looping on a bad number would otherwise hold the console.
-    static int warned;
-    if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) {
-        pr_warn("syscall: unknown syscall: %lu (further ones are not logged)\n", syscall_nr);
+    const struct syscall_desc *desc = syscall_lookup(syscall_nr);
+    int64_t ret = desc ? desc->handler(tf) : unknown_syscall(syscall_nr);
+    if (ret != SYSCALL_RETAIN_FRAME) {
+        tf->x[0] = (uint64_t)ret;
+    } else {
+        // x0 is the installed frame's, not a result the restart check may read.
+        curr->in_syscall = 0;
+        ret = 0;
     }
-    tf->x[0] = (uint64_t)-ENOSYS;
+
+    if (traced) {
+        syscall_trace_exit(p->pid, syscall_nr, ret);
+    }
 }

@@ -574,16 +574,19 @@ int printf(const char *fmt, ...)
 }
 
 #ifdef __KERNEL__
-int printk(const char *fmt, ...)
+static int vprintk(int to_console, const char *fmt, va_list args)
 {
-    va_list args;
-
     // Logged before the wait for the console, which a stuck core may hold.
     char text[KLOG_PAYLOAD_MAX + 1];
-    va_start(args, fmt);
-    int len = vsnprintf(text, sizeof(text), fmt, args);
-    va_end(args);
+    va_list log_args;
+    va_copy(log_args, args);
+    int len = vsnprintf(text, sizeof(text), fmt, log_args);
+    va_end(log_args);
     uint64_t ticks = klog_write(KLOG_TEXT, text, (size_t)len);
+
+    if (!to_console) {
+        return 0;
+    }
 
     int taken = printf_lock_take();
 
@@ -609,14 +612,35 @@ int printk(const char *fmt, ...)
     }
     size_t ts_len = fb.total;
 
-    va_start(args, fmt);
     fmt_core(&fb, fmt, args);
-    va_end(args);
 
     fb_flush(&fb);
 
     printf_lock_drop(taken);
 
     return (int)(fb.total - ts_len);
+}
+
+int printk(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    int ret = vprintk(1, fmt, args);
+    va_end(args);
+    return ret;
+}
+
+int printk_level(enum klog_level level, const char *fmt, ...)
+{
+    enum klog_level shown = klog_get_level();
+    if (level > shown && level > KLOG_INFO) {
+        return 0;
+    }
+
+    va_list args;
+    va_start(args, fmt);
+    int ret = vprintk(level <= shown, fmt, args);
+    va_end(args);
+    return ret;
 }
 #endif

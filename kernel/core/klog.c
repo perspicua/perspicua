@@ -11,6 +11,7 @@
 #include "arch/irq.h"
 
 #include "core/lock.h"
+#include "core/syscall_trace.h"
 #include "core/timer.h"
 #include "panic.h"
 
@@ -22,6 +23,8 @@ _Static_assert((KLOG_RING_SIZE & (KLOG_RING_SIZE - 1)) == 0, "positions wrap at 
 // Static and zeroed, so the first printk is kept, long before there is a console or an allocator.
 static struct klog_ring klog_ring;
 static spinlock_t klog_lock = SPINLOCK_INIT;
+
+static int klog_level = KLOG_INFO;
 
 static uint64_t record_span(uint32_t length)
 {
@@ -168,6 +171,9 @@ size_t klog_format(const struct klog_record *rec, const void *payload, char *lin
     size_t len = (size_t)snprintf(line, KLOG_LINE_MAX, "[%5lu.%06lu cpu%u] ", ms / 1000,
                                   ms % 1000 * 1000, rec->cpu);
 
+    if (rec->type == KLOG_SYSCALL_ENTER || rec->type == KLOG_SYSCALL_EXIT) {
+        return len + syscall_trace_format(rec, payload, line + len, KLOG_LINE_MAX - len);
+    }
     if (rec->type != KLOG_TEXT) {
         return len
                + (size_t)snprintf(line + len, KLOG_LINE_MAX - len, "(type %u, %u bytes)\n",
@@ -180,4 +186,14 @@ size_t klog_format(const struct klog_record *rec, const void *payload, char *lin
         line[len++] = '\n';
     }
     return len;
+}
+
+void klog_set_level(enum klog_level level)
+{
+    __atomic_store_n(&klog_level, (int)level, __ATOMIC_RELAXED);
+}
+
+enum klog_level klog_get_level(void)
+{
+    return (enum klog_level)__atomic_load_n(&klog_level, __ATOMIC_RELAXED);
 }

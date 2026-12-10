@@ -60,23 +60,18 @@ int vfprintf(FILE *stream, const char *fmt, va_list args);
 int printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 #ifdef __KERNEL__
-// Kernel-specific logging that prepends a system timestamp.
+    #include "core/klog.h"
+
+// To the kernel log and the console, with a timestamp, whatever the log level.
 int printk(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
-    #define pr_info(fmt, ...) printk(fmt, ##__VA_ARGS__)
-    #define pr_err(fmt, ...)  printk("ERROR: " fmt, ##__VA_ARGS__)
-    #define pr_warn(fmt, ...) printk("WARNING: " fmt, ##__VA_ARGS__)
-    #ifdef CONFIG_DEBUG_LOG
-        #define pr_debug(fmt, ...) printk("DEBUG: " fmt, ##__VA_ARGS__)
-    #else
-        // Still type-checks the format and arguments when compiled out.
-        #define pr_debug(fmt, ...)              \
-            do {                                \
-                if (0) {                        \
-                    printk(fmt, ##__VA_ARGS__); \
-                }                               \
-            } while (0)
-    #endif
+// As printk, subject to klog_set_level. Returns the characters the console was sent.
+int printk_level(enum klog_level level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+    #define pr_err(fmt, ...)   printk_level(KLOG_ERR, "ERROR: " fmt, ##__VA_ARGS__)
+    #define pr_warn(fmt, ...)  printk_level(KLOG_WARN, "WARNING: " fmt, ##__VA_ARGS__)
+    #define pr_info(fmt, ...)  printk_level(KLOG_INFO, fmt, ##__VA_ARGS__)
+    #define pr_debug(fmt, ...) printk_level(KLOG_DEBUG, "DEBUG: " fmt, ##__VA_ARGS__)
 #endif
 
 int vprintf(const char *fmt, va_list args);
