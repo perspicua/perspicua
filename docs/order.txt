@@ -104,8 +104,8 @@ single highest-leverage phase in the file.
 
 WORKING ORDER for what remains: 5 is in progress. 9 is small, touches other
 files, and makes every item after it cheaper to debug, so it runs alongside
-it. Then 13 and 14, which the rest of the file leans on; 17, ahead
-of the lifetime work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
+it. Then 14, which the rest of the file leans on; 17, ahead of the lifetime
+work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
 ================================================================================
 
    1. Generic wait-queue / condition-variable primitive [DONE]  (IMP-007, part 1)
@@ -301,8 +301,8 @@ of the lifetime work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
         bits came through the reset intact.
       Note: the reboot-reason plumbing is the first brick of the black-box
         property (vision.txt, V1), and the supervisor core's hang detection
-        (Phase 3 item 15) later grows out of this checker. The sweep runs
-        from the tick until item 13 gives it a timer.
+        (Phase 3 item 15) later grows out of this checker. The sweep can run
+        from a kernel timer or a kernel thread (item 13).
         vision.txt CLAIM 1 assumes RAM outlives a watchdog reset and the
         firmware's second run. Nothing in the tree has measured that, and the
         answer decides where Phase 3 item 14 puts the rings, so it is
@@ -323,9 +323,10 @@ of the lifetime work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
         since TPIDR_EL1 already holds the current task, with each core's copy on
         its own cache lines and its name prefixed so that bare indexing does not
         compile. The run queues and the other per-core state in sched.c,
-        irq_depth, the interrupt counts, cpu_asid_gen and lockdep's held locks
-        use it. per_cpu() asserts as this_cpu() does, so a reader of another
-        core's copy, such as /proc/schedstat, masks IRQs to take its snapshot.
+        irq_depth, the interrupt counts, cpu_asid_gen, lockdep's held locks and
+        item 13's timer queues use it. per_cpu() asserts as this_cpu() does, so
+        a reader of another core's copy, such as /proc/schedstat, masks IRQs to
+        take its snapshot.
         Still bare arrays: exception_stacks, which vector.S indexes, and
         sched_boot_tasks, which is storage for the boot tasks.
 
@@ -344,9 +345,10 @@ of the lifetime work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
         process it named.
       Note: three of the six critical audit findings were the same bug — an object
         freed while another subsystem still held a pointer. struct task is
-        reachable from run queues, the sleep queue, sched_prev_task[],
-        sched_cleanup[], process_table[]->main_task, and through wait_entry->task
-        while it waits, and is freed based on a single core's view of its state.
+        reachable from run queues, a core's timer queue (its sleep_timer),
+        sched_prev_task[], sched_cleanup[], process_table[]->main_task, and
+        through wait_entry->task while it waits, and is freed based on a single
+        core's view of its state.
         Patching each site individually will not hold as more wait queues
         appear. Refcounting struct process is also what makes waitpid's teardown
         of a live PCB impossible rather than merely unlikely. Item 1's wait queue
@@ -376,7 +378,7 @@ of the lifetime work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
         panic and kdb backtraces walk only frames inside known stacks.
         `just crash-test` boots a deliberate recursion and checks the report.
 
-  13. Kernel threads and kernel timers
+  13. Kernel threads and kernel timers [DONE]
       Effort: M | Unlocks: writeback, periodic sweeps, protocol timeouts; the
         tickless half of Phase 7 item 10
       Scope: kthread_create(fn, arg) returning a handle, with stop and join and
@@ -388,16 +390,29 @@ of the lifetime work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
       Done: a test starts a kernel thread with an argument, stops it and joins
         it; a callback armed for 1 ms runs within a millisecond of its
         deadline instead of at the next tick.
-      Note: sched_create_task takes a void (*)(void), passes no argument and
-        returns no handle, and only the tests and the crash-test trigger call
-        it: the kernel has no long-lived thread of its own. The one timed
-        facility is the task sleep queue, a single list sorted by wake_time
-        under sched_sleep_lock that every core drains on every pass through
-        sched_schedule; nothing can ask for a callback. timer_interrupt_reset
-        re-arms with a relative cntp_tval write, so each tick is late by the
-        time its handler took to start. Deferred writeback (item 5), item 9's
-        sweeps, the supervisor (Phase 3 item 15) and a network stack's
-        retransmit timers each need one or both halves.
+      Note: kernel timers (core/ktimer.h) sit on a sorted queue per core, armed
+        on the core that calls ktimer_arm, and run in that core's timer
+        interrupt with IRQs masked, so a callback must not sleep. ktimer_cancel
+        returns only once the callback is not running on another core, so the
+        timer may then be freed. The tick is stepped on absolute compare values
+        (cntp_cval), so a late handler no longer delays every tick after it.
+        Every task carries a sleep_timer, which replaced the global sleep queue
+        and its drain in sched_schedule: sleeps and wait-queue timeouts end
+        within about a millisecond after their deadline, never before it,
+        instead of at the next tick. Their deadlines are still in ms, rounded
+        up by sched_deadline and converted at the timer by timer_ms_to_ticks.
+        Kernel threads (sched/kthread.h) are joined exactly once, and the
+        handle is reference counted so it outlives the task. kthread_stop
+        wakes only kthread_sleep_ms; a thread blocked anywhere else sees the
+        stop when that wait ends. kthread_create refuses a core that is not
+        online. A pinned thread is queued on its own core whoever wakes it,
+        but an idle core notices a wakeup from another core only at its next
+        interrupt until item 14's reschedule IPI. A sleep's timer switches to
+        the sleeper at once only if its core is idle; a busy core keeps its
+        slice until the tick. Kernel tasks (pid 0) are
+        never stolen by another core's balancing, but a wakeup queues an
+        unpinned one on the waker's core. The tests are the Kernel Timers and
+        Kernel Threads suites.
 
   14. IPI layer and the reschedule IPI
       Effort: S | Unlocks: prompt cross-core wakeups; tickless idle; supervisor

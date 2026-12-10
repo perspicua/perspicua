@@ -75,6 +75,8 @@ void run_scheduler_tests(void)
     test_spinlock_scheduler();
     test_percpu_scheduler();
     test_tty_scheduler();
+    test_ktimer();
+    test_kthread();
     test_lockdep_scheduler();
     test_lockdep_spin();
 

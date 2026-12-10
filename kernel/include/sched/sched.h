@@ -9,6 +9,7 @@
 
 #include "arch/cpu.h"
 
+#include "core/ktimer.h"
 #include "mm/pmm.h"
 
 // Peak use measured ~11 KB, an IRQ inside a filesystem syscall; the total is a power of two.
@@ -68,18 +69,26 @@ struct cpu_context {
     #define LOCKDEP_TASK_HELD 8
 #endif
 
+#define SCHED_ANY_CPU (-1)
+
+struct kthread;
+
 struct task {
     struct cpu_context context;
     unsigned long ttbr0;
     enum sched_task_state state;
-    unsigned long wake_time;
     unsigned long id;
     uint32_t pid;
     unsigned char *stack;
     struct task *rq_next;
-    struct task *sleep_next;
+    // Readies a BLOCKED task at its sleep or wait deadline.
+    struct ktimer sleep_timer;
     int skip_signals;
     volatile int on_core;
+    // The only core whose run queue takes the task, or SCHED_ANY_CPU.
+    int pinned_cpu;
+    // The kernel-thread handle the task runs for, or NULL.
+    struct kthread *kthread;
 
     int in_syscall;
     uint64_t syscall_arg0;
@@ -112,12 +121,16 @@ void sched_enqueue(struct task *t);
 void sched_init(void);
 void sched_secondary_init(void);
 int sched_create_task(void (*entry)(void));
+// A kernel task that will run entry(arg), kept on cpu unless that is SCHED_ANY_CPU. Not yet
+// queued, so the caller can finish setting it up before sched_enqueue; NULL if cpu is not an
+// online core or memory is short.
+struct task *sched_create_kernel_task(void (*entry)(void *), void *arg, int cpu);
 struct task *sched_create_user_task(unsigned long forged_sp, unsigned long forged_lr,
                                     uintptr_t kstack_base, uint32_t pid);
-// Longer sleeps are cut to this, so every live deadline stays within the queue's signed compare.
+// Longer sleeps are cut to this, so ms deadlines stay within their signed compares.
 #define SCHED_SLEEP_MAX_MS (0x7FFFFFFFFFFFFFFFUL / 4)
 
-// The tick at which ms from now ends, ms capped at SCHED_SLEEP_MAX_MS.
+// The system time (ms) by which at least ms will have passed, ms capped at SCHED_SLEEP_MAX_MS.
 unsigned long sched_deadline(unsigned long ms);
 
 void sched_sleep_ms(unsigned long ms);
@@ -129,7 +142,7 @@ int sched_task_set_blocked(struct task *t);
 int sched_task_set_stopped(struct task *t);
 int sched_task_is_idle(const struct task *t);
 
-// Wakes a BLOCKED task at deadline (ms) unless something wakes it first.
+// Wakes a BLOCKED task at deadline (ms) unless something wakes it first. Armed on this core.
 void sched_timeout_arm(struct task *t, unsigned long deadline);
 void sched_timeout_cancel(struct task *t);
 void sched_exit_current(void) __attribute__((noreturn));
@@ -147,7 +160,7 @@ void sched_task_start(void);
 extern void switch_context(struct cpu_context *prev, struct cpu_context *next);
 
 #ifdef CONFIG_TESTS
-// True while a task is linked in the timed sleep queue.
+// True while a task's timed wakeup is armed.
 int sched_test_in_sleep_queue(const struct task *t);
 
 // True while a task is linked in any CPU run queue.
