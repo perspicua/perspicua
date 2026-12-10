@@ -158,6 +158,7 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
 
     // Stage 2: Memory management initialization
     fdt_parse_memory_reservations();
+    crash_test_reserve_memory();
 
     pmm_init();
     mmu_init();

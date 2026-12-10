@@ -24,6 +24,10 @@ void watchdog_stop(void);
 // Resets the board at once. Halts instead when there is no watchdog to reset through.
 void watchdog_reset_now(void) __attribute__((noreturn));
 
+// Arms the watchdog and hangs this core, ignoring every pet, as a wedged kernel would: the
+// board resets after timeout_s without the kernel recording why. For tests.
+void watchdog_hang(unsigned int timeout_s) __attribute__((noreturn));
+
 // The reset status register as this boot found it, before anything wrote to it.
 uint32_t watchdog_boot_reset_status(void);
 

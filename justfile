@@ -78,12 +78,13 @@ cmake_args := ""
 # Build and run a crash test kernel headless in QEMU
 @crash-test kind="stack" type="RelWithDebInfo": (_cmake crash_build_dir type "OFF" ("-DCONFIG_KDB_ON_PANIC=OFF -DCONFIG_CRASH_TEST=" + kind + if kind == "ubsan" { " -DCONFIG_UBSAN=ON" } else { "" }))
     cmake --build {{crash_build_dir}} --target sdcard
+    {{ if kind == "watchdog" { "CRASH_START_MARKER='reset-probe: report from boot 2' CRASH_END_MARKERS='reset-probe: end of report from boot 2'" } else { "" } }} \
     ./scripts/run_crash_test.sh \
         {{crash_build_dir}}/kernel/kernel8.img \
         pi4-boot/bcm2711-rpi-4-b.dtb \
         {{crash_build_dir}}/sdcard.img \
         {{crash_timeout}} \
-        "KERNEL PANIC" {{ if kind == "stack" { "'Kernel stack overflow' '(faulting PC) <recurse_stack+' '<task_wrapper_asm+'" } else if kind == "ubsan" { "'UBSan: shift out of range' 'core/crash_test.c:' '<crash_test_ubsan_task+'" } else { "" } }}
+        {{ if kind == "stack" { "'KERNEL PANIC' 'Kernel stack overflow' '(faulting PC) <recurse_stack+' '<task_wrapper_asm+'" } else if kind == "ubsan" { "'KERNEL PANIC' 'UBSan: shift out of range' 'core/crash_test.c:' '<crash_test_ubsan_task+'" } else if kind == "watchdog" { "'after: the watchdog fired' 'reset-probe: 0x0007f800 the reboot record page, below the kernel: kept'" } else { "'KERNEL PANIC'" } }}
 
 # Build the kernel that ships, with no test code, in its own tree and boot it headless to the shell
 @boot-test type="RelWithDebInfo": (_cmake boot_build_dir type "OFF")

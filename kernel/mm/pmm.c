@@ -93,6 +93,18 @@ static int reserved_range_overlaps(unsigned long a_start, unsigned long a_end,
     return a_start < b_end && b_start < a_end;
 }
 
+int pmm_range_is_reserved(unsigned long phys_start, unsigned long size)
+{
+    for (unsigned int i = 0; i < pmm_reserved_range_count; i++) {
+        if (reserved_range_overlaps(phys_start, phys_start + size,
+                                    pmm_reserved_ranges[i].start_phys,
+                                    pmm_reserved_ranges[i].end_phys)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int range_overlaps_reserved_pfns(unsigned long start_pfn, unsigned long end_pfn)
 {
     for (unsigned int i = 0; i < pmm_reserved_range_count; i++) {

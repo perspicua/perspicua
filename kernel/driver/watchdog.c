@@ -96,6 +96,21 @@ void watchdog_reset_now(void)
     }
 }
 
+void watchdog_hang(unsigned int timeout_s)
+{
+    disable_interrupts();
+    if (watchdog_available()) {
+        armed_ticks = 0;
+        if (timeout_s > WATCHDOG_MAX_TIMEOUT_S) {
+            timeout_s = WATCHDOG_MAX_TIMEOUT_S;
+        }
+        arm_countdown(timeout_s * WATCHDOG_TICKS_PER_S);
+    }
+    for (;;) {
+        asm volatile("wfe");
+    }
+}
+
 uint32_t watchdog_boot_reset_status(void)
 {
     return boot_reset_status;

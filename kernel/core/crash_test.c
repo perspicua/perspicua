@@ -7,6 +7,7 @@
 #include "stdio.h"
 #include "string.h"
 
+#include "debug/reset_probe.h"
 #include "sched/sched.h"
 
 static volatile int crash_test_limit = 1000000;
@@ -33,21 +34,36 @@ static void crash_test_ubsan_task(void)
     crash_test_shift = 1 << crash_test_shift;
 }
 
+static int crash_test_is(const char *kind)
+{
+    return strcmp(CONFIG_CRASH_TEST, kind) == 0;
+}
+
+void crash_test_reserve_memory(void)
+{
+    if (crash_test_is("watchdog")) {
+        reset_probe_reserve();
+    }
+}
+
 void crash_test_start(void)
 {
     if (CONFIG_CRASH_TEST[0] == '\0') {
         return;
     }
 
-    if (strcmp(CONFIG_CRASH_TEST, "stack") == 0) {
+    if (crash_test_is("stack")) {
         printk("crash-test: starting 'stack'\n");
         if (sched_create_task(crash_test_stack_task) != 0) {
             printk("crash-test: cannot start 'stack'\n");
         }
-    } else if (strcmp(CONFIG_CRASH_TEST, "ubsan") == 0) {
+    } else if (crash_test_is("ubsan")) {
         printk("crash-test: starting 'ubsan'\n");
         if (sched_create_task(crash_test_ubsan_task) != 0) {
             printk("crash-test: cannot start 'ubsan'\n");
         }
+    } else if (crash_test_is("watchdog")) {
+        printk("crash-test: starting 'watchdog'\n");
+        reset_probe_run();
     }
 }
