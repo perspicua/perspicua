@@ -105,7 +105,7 @@ single highest-leverage phase in the file.
 WORKING ORDER for what remains: 5 is in progress. 8 and 9 are small, touch
 other files, and make every item after them cheaper to debug, so they run
 alongside it. Then 13 and 14, which the rest of the file leans on; 17, ahead
-of the lifetime work it helps debug; 10; 11; 6; 16 (on top of 5); 15; 7.
+of the lifetime work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
 ================================================================================
 
    1. Generic wait-queue / condition-variable primitive [DONE]  (IMP-007, part 1)
@@ -311,19 +311,19 @@ of the lifetime work it helps debug; 10; 11; 6; 16 (on top of 5); 15; 7.
         boot's report is this item's regression test, in QEMU if its raspi4b
         models the PM block and on hardware either way.
 
-  10. Per-CPU data API
+  10. Per-CPU data API [DONE]
       Effort: S-M | Unlocks: cleaner SMP code; prerequisite for scalable counters
       Scope: a small this_cpu()/per_cpu() abstraction whose accessors assert,
         under lockdep, that preemption is off.
-      Note: the kernel indexes bare arrays by cpu_id(): sched_rq_lock[] and the
-        other run-queue arrays in sched.c, irq_depth[], irq_table[].count[],
-        cpu_asid_gen[], lockdep's held_locks[]. Fine at 4 cores, but it hides the
-        intent and invites off-by-one bugs. TPIDR_EL1 already holds the current
-        task, so a per-CPU base needs another register or a table.
-        cpu_id() read by a preemptible task names the core it WAS on by the
-        time the value is used. The arrays above are safe only where the
-        caller holds a spinlock or has IRQs masked, which today is a
-        convention and not a check.
+      Note: core/percpu.h. DEFINE_PER_CPU makes a table indexed by cpu_id(),
+        since TPIDR_EL1 already holds the current task, with each core's copy on
+        its own cache lines and its name prefixed so that bare indexing does not
+        compile. The run queues and the other per-core state in sched.c,
+        irq_depth, the interrupt counts, cpu_asid_gen and lockdep's held locks
+        use it. per_cpu() asserts as this_cpu() does, so a reader of another
+        core's copy, such as /proc/schedstat, masks IRQs to take its snapshot.
+        Still bare arrays: exception_stacks, which vector.S indexes, and
+        sched_boot_tasks, which is storage for the boot tasks.
 
   11. Reference-counted task and process objects                       (IMP-004)
       Effort: M-L | Unlocks: closes a whole bug class instead of one site at a time

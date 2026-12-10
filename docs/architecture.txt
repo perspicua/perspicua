@@ -140,6 +140,8 @@ Scheduling and processes
   it holds a spinlock; a reschedule refused then is remembered in need_resched
   and served at the last unlock, the next interrupt exit, or the return to user
   mode. lockdep panics if sched_schedule is ever entered with a spinlock held.
+  Per-core state is declared with DEFINE_PER_CPU (core/percpu.h) and reached
+  through this_cpu() and per_cpu(), which lockdep refuses with preemption on.
   Wait queues (sched/wait.h) link an entry on the waiting task's stack instead,
   so a task is never linked into one directly. A task never overwrites its own
   READY: going BLOCKED, STOPPED or DEAD is a CAS from RUNNING, so a wake that

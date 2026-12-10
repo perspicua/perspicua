@@ -79,7 +79,7 @@ class TasksCommand(gdb.Command):
         super().__init__("tasks", gdb.COMMAND_USER)
 
     def invoke(self, arg, from_tty):
-        cores = array_len("core_sched_stats")
+        cores = array_len("percpu_core_sched_stats")
 
         # Each core is a gdb thread; TPIDR_EL1 holds its current task.
         gdb.write("=== Per-Core Current Tasks ===\n")
@@ -108,7 +108,7 @@ class TasksCommand(gdb.Command):
         gdb.write("\n=== Ready Queues ===\n")
         for core in range(cores):
             try:
-                t = gdb.parse_and_eval(f"sched_rq_head[{core}]")
+                t = gdb.parse_and_eval(f"percpu_sched_rq[{core}].value.head")
                 if int(t) == 0:
                     continue
                 gdb.write(f"  CPU{core}: ")
@@ -142,7 +142,7 @@ class TasksCommand(gdb.Command):
         gdb.write("-" * 30 + "\n")
         for core in range(cores):
             try:
-                stats = gdb.parse_and_eval(f"core_sched_stats[{core}]")
+                stats = gdb.parse_and_eval(f"percpu_core_sched_stats[{core}].value")
                 switches = int(stats["context_switches"])
                 idle = int(stats["idle_count"])
                 gdb.write(f"{core:<6} {switches:<12} {idle:<12}\n")

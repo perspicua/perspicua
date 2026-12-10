@@ -159,7 +159,7 @@ static int procfs_gen_interrupts(char *buf, int size)
 
         procfs_append(buf, &pos, size, "%-4u%-7s", irq, desc->name);
         for (int i = 0; i < CPU_MAX_CORES; i++) {
-            procfs_append(buf, &pos, size, "%-13lu", desc->count[i]);
+            procfs_append(buf, &pos, size, "%-13lu", irq_get_count(irq, i));
         }
         procfs_append(buf, &pos, size, "\n");
     }
@@ -171,8 +171,9 @@ static int procfs_gen_schedstat(char *buf, int size)
     int pos = 0;
     procfs_append(buf, &pos, size, "cpu  context_switches  idle_entries\n");
     for (int i = 0; i < CPU_MAX_CORES; i++) {
-        procfs_append(buf, &pos, size, "%-5d%-18lu%-13lu\n", i,
-                      core_sched_stats[i].context_switches, core_sched_stats[i].idle_count);
+        struct sched_stats stats = sched_core_stats(i);
+        procfs_append(buf, &pos, size, "%-5d%-18lu%-13lu\n", i, stats.context_switches,
+                      stats.idle_count);
     }
     return pos;
 }
@@ -275,7 +276,7 @@ static int procfs_gen_stat(char *buf, int size)
 {
     uint64_t total_ctx = 0;
     for (int i = 0; i < CPU_MAX_CORES; i++) {
-        total_ctx += core_sched_stats[i].context_switches;
+        total_ctx += sched_core_stats(i).context_switches;
     }
 
     unsigned long forks = __atomic_load_n(&process_forks, __ATOMIC_RELAXED);

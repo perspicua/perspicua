@@ -8,8 +8,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "arch/cpu.h"
-
 // Handler-table size: the BCM2711's highest line in use, the SD controller's, is 158.
 #define IRQ_MAX 256
 
@@ -21,12 +19,10 @@ typedef enum {
 
 typedef irq_result_t (*irq_handler_t)(void *ctx);
 
-// count is per core, so the hottest path in the kernel needs no atomic.
 struct irq_desc {
     irq_handler_t handler;
     void *ctx;
     const char *name;
-    uint64_t count[CPU_MAX_CORES];
 };
 
 void enable_interrupts(void);
@@ -56,6 +52,9 @@ irq_result_t irq_dispatch(unsigned int irq);
 
 // NULL if irq is out of range.
 const struct irq_desc *irq_get_desc(unsigned int irq);
+
+// Times a core has dispatched irq; 0 if irq is out of range.
+uint64_t irq_get_count(unsigned int irq, int cpu);
 
 // Non-zero while this core is in an IRQ handler.
 int irq_in_handler(void);

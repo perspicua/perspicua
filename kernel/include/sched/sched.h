@@ -102,7 +102,13 @@ struct task {
 #endif
 };
 
-void sched_enqueue(int cpu, struct task *t);
+struct sched_stats {
+    uint64_t context_switches;
+    uint64_t idle_count;
+};
+
+// Puts t on the calling core's run queue; the caller may be preemptible.
+void sched_enqueue(struct task *t);
 void sched_init(void);
 void sched_secondary_init(void);
 int sched_create_task(void (*entry)(void));
@@ -133,6 +139,7 @@ struct task *sched_current_task(void);
 uint64_t sched_task_cpu_ticks(struct task *t);
 // Busy and idle ticks of a core since it came online; -1 if it never did.
 int sched_core_cpu_ticks(int cpu, uint64_t *busy, uint64_t *idle);
+struct sched_stats sched_core_stats(int cpu);
 void sched_return_to_user(void);
 // task_wrapper_asm runs this first, as a task's first run never returns into sched_schedule.
 void sched_task_start(void);
@@ -152,12 +159,5 @@ unsigned long sched_test_task_ttbr0_for(uint32_t pid);
 // True while this core still holds the task it last switched away from off the run queues.
 int sched_test_prev_pending(void);
 #endif
-
-struct sched_stats {
-    uint64_t context_switches;
-    uint64_t idle_count;
-};
-
-extern struct sched_stats core_sched_stats[CPU_MAX_CORES];
 
 #endif // PERSPICUA_SCHED_SCHED_H
