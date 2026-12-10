@@ -227,7 +227,11 @@ static int irq_depth[CPU_MAX_CORES] = {0};
 
 int irq_in_handler(void)
 {
-    return irq_depth[cpu_id()] != 0;
+    // Masked, or a task moved between the two reads would see another core's depth.
+    unsigned long flags = irq_save();
+    int depth = irq_depth[cpu_id()];
+    irq_restore(flags);
+    return depth != 0;
 }
 
 /*
