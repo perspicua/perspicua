@@ -321,9 +321,10 @@ static void cmd_tasks(void)
 
     kdb_puts("\n  --- Scheduler Statistics ---\n");
     for (int c = 0; c < CPU_MAX_CORES; c++) {
+        struct sched_stats stats = sched_core_stats(c);
         kdb_printf("  core%d: ctx_switches=%llu  idle_ticks=%llu\n", c,
-                   (unsigned long long)core_sched_stats[c].context_switches,
-                   (unsigned long long)core_sched_stats[c].idle_count);
+                   (unsigned long long)stats.context_switches,
+                   (unsigned long long)stats.idle_count);
     }
 }
 

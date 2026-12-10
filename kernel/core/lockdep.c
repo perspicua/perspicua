@@ -11,6 +11,7 @@
 #include "arch/irq.h"
 
 #include "core/lock.h"
+#include "core/percpu.h"
 #include "panic.h"
 #include "sched/sched.h"
 
@@ -22,10 +23,15 @@
     #define MAX_LOCK_NODES 1024
 
 static spinlock_t lockdep_lock = SPINLOCK_INIT;
-static int lockdep_disabled[CPU_MAX_CORES] = {0}; // Indexed by core ID
 
-static uintptr_t held_locks[CPU_MAX_CORES][MAX_HELD_LOCKS];
-static int held_count[CPU_MAX_CORES] = {0};
+// The spinlocks a core holds; disabled while it is inside lockdep, which must not check itself.
+struct lockdep_core {
+    int disabled;
+    int held_count;
+    uintptr_t held_locks[MAX_HELD_LOCKS];
+};
+
+static DEFINE_PER_CPU(struct lockdep_core, lockdep_core);
 
 static uintptr_t lock_nodes[MAX_LOCK_NODES];
 static int num_lock_nodes = 0;
@@ -179,20 +185,20 @@ void lockdep_might_sleep(void)
 
 void lockdep_acquire(spinlock_t *lock)
 {
-    int core = cpu_id();
+    struct lockdep_core *core = &this_cpu(lockdep_core);
 
     // After a panic a halted core may hold lockdep_lock, and nothing is left to validate.
-    if (lockdep_disabled[core] || kernel_panicked) {
+    if (core->disabled || kernel_panicked) {
         return;
     }
 
-    lockdep_disabled[core] = 1;
+    core->disabled = 1;
     raw_spin_lock(&lockdep_lock);
 
-    int count = held_count[core];
+    int count = core->held_count;
     if (count >= MAX_HELD_LOCKS) {
         raw_spin_unlock(&lockdep_lock);
-        lockdep_disabled[core] = 0;
+        core->disabled = 0;
         PANIC("lockdep: max held locks exceeded");
     }
 
@@ -201,9 +207,9 @@ void lockdep_acquire(spinlock_t *lock)
     const char *violation = NULL;
 
     for (int i = 0; i < count; i++) {
-        if (held_locks[core][i] == new_addr) {
+        if (core->held_locks[i] == new_addr) {
             snprintf(msg, sizeof(msg), "lockdep: recursive acquisition of spinlock %p on core %d",
-                     (void *)new_addr, core);
+                     (void *)new_addr, cpu_id());
             violation = msg;
             break;
         }
@@ -211,21 +217,21 @@ void lockdep_acquire(spinlock_t *lock)
 
     int new_node = violation ? -1 : get_or_create_node(new_addr);
     for (int i = 0; new_node >= 0 && i < count && !violation; i++) {
-        int held_node = get_or_create_node(held_locks[core][i]);
+        int held_node = get_or_create_node(core->held_locks[i]);
         if (held_node >= 0 && lockdep_order(held_node, new_node)) {
             snprintf(msg, sizeof(msg),
-                     "lockdep: spinlock order cycle on core %d: %p held, acquiring %p", core,
-                     (void *)held_locks[core][i], (void *)new_addr);
+                     "lockdep: spinlock order cycle on core %d: %p held, acquiring %p", cpu_id(),
+                     (void *)core->held_locks[i], (void *)new_addr);
             violation = msg;
         }
     }
 
     // Recorded even on a violation, so a quiet-mode test's release still balances.
-    held_locks[core][count] = new_addr;
-    held_count[core] = count + 1;
+    core->held_locks[count] = new_addr;
+    core->held_count = count + 1;
 
     raw_spin_unlock(&lockdep_lock);
-    lockdep_disabled[core] = 0;
+    core->disabled = 0;
 
     lockdep_report_full();
     if (violation) {
@@ -235,22 +241,22 @@ void lockdep_acquire(spinlock_t *lock)
 
 void lockdep_release(spinlock_t *lock)
 {
-    int core = cpu_id();
+    struct lockdep_core *core = &this_cpu(lockdep_core);
 
     // After a panic a halted core may hold lockdep_lock, and nothing is left to validate.
-    if (lockdep_disabled[core] || kernel_panicked) {
+    if (core->disabled || kernel_panicked) {
         return;
     }
 
-    lockdep_disabled[core] = 1;
+    core->disabled = 1;
     raw_spin_lock(&lockdep_lock);
 
-    int count = held_count[core];
+    int count = core->held_count;
     uintptr_t addr = (uintptr_t)lock;
 
     int found = -1;
     for (int i = count - 1; i >= 0; i--) {
-        if (held_locks[core][i] == addr) {
+        if (core->held_locks[i] == addr) {
             found = i;
             break;
         }
@@ -258,19 +264,19 @@ void lockdep_release(spinlock_t *lock)
 
     if (found >= 0) {
         for (int i = found; i < count - 1; i++) {
-            held_locks[core][i] = held_locks[core][i + 1];
+            core->held_locks[i] = core->held_locks[i + 1];
         }
-        held_count[core] = count - 1;
+        core->held_count = count - 1;
     } else {
         // Logged, not fatal: an unbalanced release is a bug, not a reason to halt.
         raw_spin_unlock(&lockdep_lock);
-        lockdep_disabled[core] = 0;
+        core->disabled = 0;
         pr_err("lockdep: attempting to release unheld lock at %p\n", (void *)addr);
         return;
     }
 
     raw_spin_unlock(&lockdep_lock);
-    lockdep_disabled[core] = 0;
+    core->disabled = 0;
 }
 
 void lockdep_acquire_sleep(const void *lock)
@@ -283,9 +289,9 @@ void lockdep_acquire_sleep(const void *lock)
     }
 
     unsigned long flags = irq_save();
-    int core = cpu_id();
+    struct lockdep_core *core = &this_cpu(lockdep_core);
 
-    lockdep_disabled[core] = 1;
+    core->disabled = 1;
     raw_spin_lock(&lockdep_lock);
 
     char cycle_msg[80];
@@ -300,7 +306,7 @@ void lockdep_acquire_sleep(const void *lock)
 
     if (t->lockdep_depth == LOCKDEP_TASK_HELD) {
         raw_spin_unlock(&lockdep_lock);
-        lockdep_disabled[core] = 0;
+        core->disabled = 0;
         irq_restore(flags);
         PANIC("lockdep: max held sleeping locks exceeded");
     }
@@ -328,7 +334,7 @@ void lockdep_acquire_sleep(const void *lock)
     t->lockdep_held[t->lockdep_depth++] = lock;
 
     raw_spin_unlock(&lockdep_lock);
-    lockdep_disabled[core] = 0;
+    core->disabled = 0;
     irq_restore(flags);
 
     lockdep_report_full();
@@ -386,6 +392,18 @@ void lockdep_assert_preemptible(void)
                  t ? t->preempt_count : 0);
         lockdep_violation(msg);
     }
+}
+
+void lockdep_assert_preempt_off(const char *name)
+{
+    // Before the scheduler is up there is no task to move.
+    if (!sched_current_task() || preempt_active() || !irqs_enabled() || kernel_panicked) {
+        return;
+    }
+
+    char msg[80];
+    snprintf(msg, sizeof(msg), "per-CPU %s reached with preemption on", name);
+    lockdep_violation(msg);
 }
 
 #endif // CONFIG_LOCKDEP

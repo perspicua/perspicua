@@ -8,7 +8,12 @@
 
 #include "uapi/errno.h"
 
+#include "core/percpu.h"
+
 static struct irq_desc irq_table[IRQ_MAX];
+
+// Per core, so the hottest path in the kernel needs no atomic.
+static DEFINE_PER_CPU(uint64_t[IRQ_MAX], irq_counts);
 
 void enable_interrupts(void)
 {
@@ -69,7 +74,7 @@ irq_result_t irq_dispatch(unsigned int irq)
         return IRQ_HANDLED;
     }
 
-    irq_table[irq].count[cpu_id()]++;
+    this_cpu(irq_counts)[irq]++;
     return irq_table[irq].handler(irq_table[irq].ctx);
 }
 
@@ -79,4 +84,16 @@ const struct irq_desc *irq_get_desc(unsigned int irq)
         return NULL;
     }
     return &irq_table[irq];
+}
+
+uint64_t irq_get_count(unsigned int irq, int cpu)
+{
+    if (irq >= IRQ_MAX) {
+        return 0;
+    }
+
+    unsigned long flags = irq_save();
+    uint64_t count = per_cpu(irq_counts, cpu)[irq];
+    irq_restore(flags);
+    return count;
 }

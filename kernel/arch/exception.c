@@ -17,6 +17,7 @@
 #include "arch/irq.h"
 #include "core/lock.h"
 #include "core/lockdep.h"
+#include "core/percpu.h"
 #include "core/timer.h"
 #include "core/signals.h"
 #include "core/syscall.h"
@@ -223,11 +224,15 @@ void exception_unhandled_vector(void)
     PANIC("Unhandled exception vector");
 }
 
-static int irq_depth[CPU_MAX_CORES] = {0};
+static DEFINE_PER_CPU(int, irq_depth);
 
 int irq_in_handler(void)
 {
-    return irq_depth[cpu_id()] != 0;
+    // Masked, or a task moved between the two reads would see another core's depth.
+    unsigned long flags = irq_save();
+    int depth = this_cpu(irq_depth);
+    irq_restore(flags);
+    return depth != 0;
 }
 
 /*
@@ -265,10 +270,9 @@ void exception_irq_handler(void)
         }
     }
 
-    int cpu = cpu_id();
-    irq_depth[cpu]++;
+    this_cpu(irq_depth)++;
     irq_result_t res = irq_dispatch(irq_id);
-    irq_depth[cpu]--;
+    this_cpu(irq_depth)--;
 
     mmio_write(gic_c_eoir, iar);
 

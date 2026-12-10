@@ -16,6 +16,7 @@
 
 #include "core/lock.h"
 #include "core/lockdep.h"
+#include "core/percpu.h"
 #include "core/signals.h"
 #include "core/timer.h"
 #include "mm/addr.h"
@@ -35,37 +36,41 @@ _Static_assert((SCHED_STACK_PAGES & (SCHED_STACK_PAGES - 1)) == 0, "pmm hands ou
 // Sentinels to detect BSS corruption.
 static uint64_t s_canary_lo = 0xAAAAAAAAAAAAAAAAULL;
 static struct task sched_boot_tasks[CPU_MAX_CORES];
-static uint64_t core_online_ticks[CPU_MAX_CORES];
 static uint64_t s_canary_hi = 0xBBBBBBBBBBBBBBBBULL;
 
-// Per-core idle tasks and ready queues.
-static struct task *sched_idle[CPU_MAX_CORES];
-static struct task *sched_rq_head[CPU_MAX_CORES];
-static struct task *sched_rq_tail[CPU_MAX_CORES];
-static spinlock_t sched_rq_lock[CPU_MAX_CORES] = {[0 ... CPU_MAX_CORES - 1] = SPINLOCK_INIT};
+// A core's ready queue, which other cores steal from.
+struct sched_rq {
+    spinlock_t lock;
+    struct task *head;
+    struct task *tail;
+};
+
+static DEFINE_PER_CPU(struct sched_rq, sched_rq);
+static DEFINE_PER_CPU(struct task *, sched_idle);
+static DEFINE_PER_CPU(uint64_t, core_online_ticks);
 
 // Global sleep queue (ordered by wake_time).
 static struct task *sched_sleep_head;
 static spinlock_t sched_sleep_lock = SPINLOCK_INIT;
 
 // Per-core state tracking.
-static struct task *sched_cleanup[CPU_MAX_CORES];
-static struct task *sched_prev_task[CPU_MAX_CORES];
-
-struct sched_stats core_sched_stats[CPU_MAX_CORES];
+static DEFINE_PER_CPU(struct task *, sched_cleanup);
+static DEFINE_PER_CPU(struct task *, sched_prev_task);
+static DEFINE_PER_CPU(struct sched_stats, core_sched_stats);
 
 // The task a core switched away from stays off every run queue until this runs; IRQs off.
-static void release_prev_task(int cpu)
+static void release_prev_task(void)
 {
-    if (sched_prev_task[cpu]) {
-        sched_prev_task[cpu]->on_core = -1;
-        sched_prev_task[cpu] = NULL;
+    struct task **prev = &this_cpu(sched_prev_task);
+    if (*prev) {
+        (*prev)->on_core = -1;
+        *prev = NULL;
     }
 }
 
 void sched_task_start(void)
 {
-    release_prev_task(cpu_id());
+    release_prev_task();
 }
 
 // Task ID allocation.
@@ -149,57 +154,66 @@ static void init_task_stack_context(struct task *t, unsigned char *stack, void (
     t->context.x19 = (unsigned long)entry;
 }
 
-// The caller must not hold the rq lock.
+// The caller has preemption off and must not hold the rq lock.
 static void rq_enqueue(int cpu, struct task *t)
 {
-    unsigned long flags = spin_lock_irqsave(&sched_rq_lock[cpu]);
+    struct sched_rq *rq = &per_cpu(sched_rq, cpu);
+    unsigned long flags = spin_lock_irqsave(&rq->lock);
 
     t->state = SCHED_TASK_READY;
     t->rq_next = NULL;
 
-    if (!sched_rq_head[cpu]) {
-        sched_rq_head[cpu] = t;
-        sched_rq_tail[cpu] = t;
+    if (!rq->head) {
+        rq->head = t;
+        rq->tail = t;
     } else {
-        sched_rq_tail[cpu]->rq_next = t;
-        sched_rq_tail[cpu] = t;
+        rq->tail->rq_next = t;
+        rq->tail = t;
     }
 
-    spin_unlock_irqrestore(&sched_rq_lock[cpu], flags);
+    spin_unlock_irqrestore(&rq->lock, flags);
 }
 
-// The first task not still on another core, or NULL.
+static void rq_enqueue_this_cpu(struct task *t)
+{
+    unsigned long flags = irq_save();
+    rq_enqueue(cpu_id(), t);
+    irq_restore(flags);
+}
+
+// The first task not still on another core, or NULL. The caller has preemption off.
 static struct task *rq_dequeue(int cpu, int allow_pid0)
 {
-    unsigned long flags = spin_lock_irqsave(&sched_rq_lock[cpu]);
+    struct sched_rq *rq = &per_cpu(sched_rq, cpu);
+    unsigned long flags = spin_lock_irqsave(&rq->lock);
     struct task *prev = NULL;
-    struct task *curr = sched_rq_head[cpu];
+    struct task *curr = rq->head;
 
     while (curr) {
         if ((allow_pid0 || curr->pid != 0) && curr->on_core == -1) {
             if (prev) {
                 prev->rq_next = curr->rq_next;
             } else {
-                sched_rq_head[cpu] = curr->rq_next;
+                rq->head = curr->rq_next;
             }
 
-            if (curr == sched_rq_tail[cpu]) {
-                sched_rq_tail[cpu] = prev;
+            if (curr == rq->tail) {
+                rq->tail = prev;
             }
 
-            if (!sched_rq_head[cpu]) {
-                sched_rq_tail[cpu] = NULL;
+            if (!rq->head) {
+                rq->tail = NULL;
             }
 
             curr->rq_next = NULL;
-            spin_unlock_irqrestore(&sched_rq_lock[cpu], flags);
+            spin_unlock_irqrestore(&rq->lock, flags);
             return curr;
         }
         prev = curr;
         curr = curr->rq_next;
     }
 
-    spin_unlock_irqrestore(&sched_rq_lock[cpu], flags);
+    spin_unlock_irqrestore(&rq->lock, flags);
     return NULL;
 }
 
@@ -315,9 +329,9 @@ static struct task *create_idle_task(int core_id)
     return t;
 }
 
-static void cleanup_dead_task(int cpu)
+static void cleanup_dead_task(void)
 {
-    struct task *dead = sched_cleanup[cpu];
+    struct task *dead = this_cpu(sched_cleanup);
     if (!dead) {
         return;
     }
@@ -326,7 +340,7 @@ static void cleanup_dead_task(int cpu)
         PANIC("sched: attempt to free the active task");
     }
 
-    sched_cleanup[cpu] = NULL;
+    this_cpu(sched_cleanup) = NULL;
 
     if ((unsigned long)dead < KERNEL_VMA) {
         PANIC("sched: invalid task pointer in cleanup_dead_task");
@@ -354,12 +368,12 @@ static void cleanup_dead_task(int cpu)
     }
 }
 
-void sched_enqueue(int cpu, struct task *t)
+void sched_enqueue(struct task *t)
 {
     if (t && t->stack && (unsigned long)t->stack < KERNEL_VMA) {
         PANIC("sched: corrupted t->stack at enqueue");
     }
-    rq_enqueue(cpu, t);
+    rq_enqueue_this_cpu(t);
 }
 
 void sched_init(void)
@@ -373,12 +387,12 @@ void sched_init(void)
     boot->stack = NULL; // Uses boot stack
     boot->ttbr0 = mmu_kernel_ttbr0();
     boot->on_core = 0;
-    core_online_ticks[0] = timer_ticks();
-    boot->ran_since = core_online_ticks[0];
+    boot->ran_since = timer_ticks();
+    this_cpu(core_online_ticks) = boot->ran_since;
 
     asm volatile("msr tpidr_el1, %0" ::"r"(boot));
 
-    sched_idle[0] = create_idle_task(0);
+    this_cpu(sched_idle) = create_idle_task(0);
 
     pr_info("sched: Initialized with %d cores\n", CPU_MAX_CORES);
 }
@@ -394,12 +408,12 @@ void sched_secondary_init(void)
     boot->pid = 0;
     boot->ttbr0 = mmu_kernel_ttbr0();
     boot->on_core = core_id;
-    core_online_ticks[core_id] = timer_ticks();
-    boot->ran_since = core_online_ticks[core_id];
+    boot->ran_since = timer_ticks();
+    this_cpu(core_online_ticks) = boot->ran_since;
 
     asm volatile("msr tpidr_el1, %0" ::"r"(boot));
 
-    sched_idle[core_id] = create_idle_task(core_id);
+    this_cpu(sched_idle) = create_idle_task(core_id);
 
     enable_interrupts();
     sched_schedule();
@@ -428,7 +442,7 @@ int sched_create_task(void (*entry)(void))
     t->id = alloc_task_id();
     t->on_core = -1;
 
-    rq_enqueue(cpu_id(), t);
+    rq_enqueue_this_cpu(t);
     return 0;
 }
 
@@ -475,12 +489,13 @@ int sched_task_set_stopped(struct task *t)
 
 int sched_task_is_idle(const struct task *t)
 {
-    for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
-        if (t == sched_idle[cpu]) {
-            return 1;
-        }
+    int idle = 0;
+    unsigned long flags = irq_save();
+    for (int cpu = 0; cpu < CPU_MAX_CORES && !idle; cpu++) {
+        idle = t == per_cpu(sched_idle, cpu);
     }
-    return 0;
+    irq_restore(flags);
+    return idle;
 }
 
 void sched_timeout_arm(struct task *t, unsigned long deadline)
@@ -533,10 +548,9 @@ void sched_sleep_ms(unsigned long ms)
     // Any unblock, a signal's included, wakes the task early: only the deadline ends the sleep.
     do {
         unsigned long flags = irq_save();
-        int cpu = cpu_id();
         struct task *curr = sched_current_task();
 
-        if (!curr || curr == sched_idle[cpu]) {
+        if (!curr || curr == this_cpu(sched_idle)) {
             irq_restore(flags);
             return;
         }
@@ -558,10 +572,9 @@ void sched_sleep_ms(unsigned long ms)
 unsigned long sched_sleep_ms_interruptible(unsigned long ms)
 {
     unsigned long flags = irq_save();
-    int cpu = cpu_id();
     struct task *curr = sched_current_task();
 
-    if (!curr || curr == sched_idle[cpu]) {
+    if (!curr || curr == this_cpu(sched_idle)) {
         irq_restore(flags);
         return 0;
     }
@@ -607,7 +620,7 @@ void sched_unblock(struct task *t)
                                     __ATOMIC_SEQ_CST)) {
         // A timed sleep leaves the task queued, where sleep_drain could re-ready or walk it later.
         sleep_dequeue(t);
-        rq_enqueue(cpu_id(), t);
+        rq_enqueue_this_cpu(t);
     }
 }
 
@@ -625,7 +638,7 @@ void sched_continue(struct task *t)
     if (__atomic_compare_exchange_n(&t->state, &expected, SCHED_TASK_READY, 0, __ATOMIC_SEQ_CST,
                                     __ATOMIC_SEQ_CST)) {
         sleep_dequeue(t);
-        rq_enqueue(cpu_id(), t);
+        rq_enqueue_this_cpu(t);
     }
 }
 
@@ -658,17 +671,19 @@ int sched_test_in_run_queue(const struct task *t)
     if (!t) {
         return 0;
     }
-    for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
-        unsigned long flags = spin_lock_irqsave(&sched_rq_lock[cpu]);
-        for (struct task *scan = sched_rq_head[cpu]; scan; scan = scan->rq_next) {
-            if (scan == t) {
-                spin_unlock_irqrestore(&sched_rq_lock[cpu], flags);
-                return 1;
-            }
+
+    int found = 0;
+    unsigned long flags = irq_save();
+    for (int cpu = 0; cpu < CPU_MAX_CORES && !found; cpu++) {
+        struct sched_rq *rq = &per_cpu(sched_rq, cpu);
+        spin_lock(&rq->lock);
+        for (struct task *scan = rq->head; scan && !found; scan = scan->rq_next) {
+            found = scan == t;
         }
-        spin_unlock_irqrestore(&sched_rq_lock[cpu], flags);
+        spin_unlock(&rq->lock);
     }
-    return 0;
+    irq_restore(flags);
+    return found;
 }
 #endif
 
@@ -699,7 +714,7 @@ unsigned long sched_test_task_ttbr0_for(uint32_t pid)
 int sched_test_prev_pending(void)
 {
     unsigned long flags = irq_save();
-    int pending = sched_prev_task[cpu_id()] != NULL;
+    int pending = this_cpu(sched_prev_task) != NULL;
     irq_restore(flags);
     return pending;
 }
@@ -739,13 +754,30 @@ uint64_t sched_task_cpu_ticks(struct task *t)
 
 int sched_core_cpu_ticks(int cpu, uint64_t *busy, uint64_t *idle)
 {
-    if (cpu < 0 || cpu >= CPU_MAX_CORES || !sched_idle[cpu]) {
+    if (cpu < 0 || cpu >= CPU_MAX_CORES) {
         return -1;
     }
-    uint64_t elapsed = timer_ticks() - core_online_ticks[cpu];
-    *idle = sched_task_cpu_ticks(sched_idle[cpu]);
+
+    unsigned long flags = irq_save();
+    struct task *idle_task = per_cpu(sched_idle, cpu);
+    uint64_t online = per_cpu(core_online_ticks, cpu);
+    irq_restore(flags);
+    if (!idle_task) {
+        return -1;
+    }
+
+    uint64_t elapsed = timer_ticks() - online;
+    *idle = sched_task_cpu_ticks(idle_task);
     *busy = elapsed > *idle ? elapsed - *idle : 0;
     return 0;
+}
+
+struct sched_stats sched_core_stats(int cpu)
+{
+    unsigned long flags = irq_save();
+    struct sched_stats stats = per_cpu(core_sched_stats, cpu);
+    irq_restore(flags);
+    return stats;
 }
 
 void sched_schedule(void)
@@ -755,9 +787,9 @@ void sched_schedule(void)
     unsigned long flags = irq_save();
     int cpu = cpu_id();
 
-    release_prev_task(cpu);
+    release_prev_task();
 
-    cleanup_dead_task(cpu);
+    cleanup_dead_task();
     sleep_drain(cpu);
     sched_check_bss_canaries();
 
@@ -771,20 +803,21 @@ void sched_schedule(void)
 
     prev->need_resched = 0;
 
+    struct task *idle = this_cpu(sched_idle);
     int still_runnable = 0;
     switch (prev->state) {
         case SCHED_TASK_RUNNING:
-            still_runnable = prev != sched_idle[cpu];
+            still_runnable = prev != idle;
             break;
         case SCHED_TASK_BLOCKED:
         case SCHED_TASK_STOPPED:
         case SCHED_TASK_READY:
             break;
         case SCHED_TASK_DEAD:
-            if (sched_cleanup[cpu]) {
+            if (this_cpu(sched_cleanup)) {
                 PANIC("sched: double-dead task on same core");
             }
-            sched_cleanup[cpu] = prev;
+            this_cpu(sched_cleanup) = prev;
             break;
     }
 
@@ -809,7 +842,7 @@ void sched_schedule(void)
     }
 
     if (!next) {
-        next = sched_idle[cpu];
+        next = idle;
     }
 
     next->on_core = cpu;
@@ -830,20 +863,21 @@ void sched_schedule(void)
         account_switch(prev, now, 0);
         account_switch(next, now, 1);
 
-        core_sched_stats[cpu].context_switches++;
-        if (next == sched_idle[cpu]) {
-            core_sched_stats[cpu].idle_count++;
+        struct sched_stats *stats = &this_cpu(core_sched_stats);
+        stats->context_switches++;
+        if (next == idle) {
+            stats->idle_count++;
         }
 
         if (next->context.lr == 0 || next->context.sp == 0) {
             PANIC("sched: corrupt task context");
         }
 
-        sched_prev_task[cpu] = prev;
+        this_cpu(sched_prev_task) = prev;
         switch_context(&prev->context, &next->context);
 
-        // Resumed, possibly on another core, so the core ID is read again.
-        release_prev_task(cpu_id());
+        // Resumed, possibly on another core: cpu, idle and stats are stale.
+        release_prev_task();
     }
 
     irq_restore(flags);
@@ -852,7 +886,7 @@ void sched_schedule(void)
 void sched_return_to_user(void)
 {
     // A forked or exec'd task's first run comes here, not back through sched_schedule.
-    release_prev_task(cpu_id());
+    release_prev_task();
 
     struct task *t = sched_current_task();
 

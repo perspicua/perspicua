@@ -467,12 +467,12 @@ void test_scheduler(void)
 
             spin_lock(&lock);
             int cpu = cpu_id();
-            uint64_t before = core_sched_stats[cpu].context_switches;
+            uint64_t before = sched_core_stats(cpu).context_switches;
             gic_send_sgi_self(TEST_SGI);
             for (int i = 0; i < 10000000 && !resched_sgi_hits; i++) {
                 asm volatile("" ::: "memory");
             }
-            uint64_t after = core_sched_stats[cpu].context_switches;
+            uint64_t after = sched_core_stats(cpu).context_switches;
 
             TEST_ASSERT_EQ("refused sgi: handler ran", resched_sgi_hits, 1);
             TEST_ASSERT_EQ("refused sgi: no context switch while locked", (long)(after - before),
@@ -523,12 +523,12 @@ void test_scheduler(void)
 
             spin_lock(&lock);
             int cpu = cpu_id();
-            uint64_t before = core_sched_stats[cpu].context_switches;
+            uint64_t before = sched_core_stats(cpu).context_switches;
             gic_send_sgi_self(TEST_SGI);
             for (int i = 0; i < 10000000 && !resched_sgi_hits; i++) {
                 asm volatile("" ::: "memory");
             }
-            uint64_t after = core_sched_stats[cpu].context_switches;
+            uint64_t after = sched_core_stats(cpu).context_switches;
 
             TEST_ASSERT_EQ("refused sgi: handler ran", resched_sgi_hits, 1);
             TEST_ASSERT_EQ("refused sgi: no context switch while locked", (long)(after - before),
@@ -558,7 +558,7 @@ void test_scheduler(void)
             t->need_resched = 0;
             spin_lock(&lock);
             int cpu = cpu_id();
-            uint64_t before = core_sched_stats[cpu].context_switches;
+            uint64_t before = sched_core_stats(cpu).context_switches;
 
             // Until a tick lands, not for a fixed span: under host load the span can end before it.
             unsigned long start_ms = timer_get_system_time();
@@ -566,7 +566,7 @@ void test_scheduler(void)
                    && timer_get_system_time() - start_ms < 200) {
                 asm volatile("" ::: "memory");
             }
-            uint64_t after = core_sched_stats[cpu].context_switches;
+            uint64_t after = sched_core_stats(cpu).context_switches;
 
             TEST_ASSERT_EQ("timer path: no context switch while locked", (long)(after - before), 0);
             TEST_ASSERT_EQ("timer path: need_resched set to 1", t->need_resched, 1);
@@ -586,12 +586,12 @@ void test_scheduler(void)
 
             spin_lock(&lock);
             int cpu = cpu_id();
-            uint64_t before = core_sched_stats[cpu].context_switches;
+            uint64_t before = sched_core_stats(cpu).context_switches;
             gic_send_sgi_self(TEST_SGI);
             for (int i = 0; i < 10000000 && !resched_sgi_hits; i++) {
                 asm volatile("" ::: "memory");
             }
-            uint64_t after = core_sched_stats[cpu].context_switches;
+            uint64_t after = sched_core_stats(cpu).context_switches;
             spin_unlock(&lock);
 
             TEST_ASSERT_EQ("resched sgi: handler ran on this core", resched_sgi_hits, 1);

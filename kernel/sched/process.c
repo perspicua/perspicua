@@ -90,7 +90,7 @@ static void process_clone_fds(struct process *child, struct process *parent)
 static void process_start_task(struct process *p, struct task *t)
 {
     p->main_task = t;
-    sched_enqueue(cpu_id(), t);
+    sched_enqueue(t);
 }
 
 // Each file is put outside fd_lock: the last reference may sleep in release.

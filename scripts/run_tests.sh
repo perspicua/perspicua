@@ -81,6 +81,7 @@ KERNEL_SUITES=(
     "Completion-MultiTask:36"
     "RWSEM-MultiTask:48"
     "Spinlock-MultiTask:3"
+    "Per-CPU:6"
     "TTY:16"
     "Signals:54"
 )
@@ -90,6 +91,7 @@ LOCKDEP_SUITES=(
     "Lockdep-Sleeping:55"
     "Lockdep-Spinlock:5"
     "RWSEM:22"
+    "Per-CPU:12"
 )
 LOCKDEP_MARKER="lockdep: initialized kernel lock dependency validator"
 
