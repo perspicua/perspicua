@@ -65,4 +65,27 @@ void pagecache_drop_page(struct vfs_vnode *node, size_t page_index);
  */
 void pagecache_forget_vnode(struct vfs_vnode *node);
 
+/*
+ * Device pages: a block device's blocks, cached a page at a time beside file pages, for a
+ * filesystem's own structures and for raw device access. Writes reach the device before
+ * they return and update any cached copy, so the device always has the newest bytes and
+ * reading it directly is never stale. Both calls fail with -EIO for a range that leaves
+ * the device.
+ */
+struct block_device;
+
+int pagecache_read_blocks(struct block_device *dev, void *buffer, size_t start_block,
+                          size_t num_blocks);
+
+int pagecache_write_blocks(struct block_device *dev, const void *buffer, size_t start_block,
+                           size_t num_blocks);
+
+// Drops every cached page of dev, so the next read of each block reaches the device.
+void pagecache_drop_device(struct block_device *dev);
+
+#ifdef CONFIG_TESTS
+// Called by a device read between its device access and its cache fill; NULL when unset.
+extern void (*pagecache_test_before_fill)(struct block_device *dev, size_t first_block);
+#endif
+
 #endif // PERSPICUA_FS_PAGECACHE_H

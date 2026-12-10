@@ -202,11 +202,7 @@ static void cache_fill(struct block_device *dev, size_t block_nr, const void *sr
 void (*block_test_before_fill)(struct block_device *dev, size_t start, size_t count);
 #endif
 
-/*
- * Block numbers are often worked out from what is on the disk, which is untrusted, so every
- * request is checked against the device size here rather than trusting the caller.
- */
-static int request_in_range(const struct block_device *dev, size_t start_block, size_t num_blocks)
+int block_request_in_range(const struct block_device *dev, size_t start_block, size_t num_blocks)
 {
     return start_block <= dev->block_count && num_blocks <= dev->block_count - start_block;
 }
@@ -214,7 +210,7 @@ static int request_in_range(const struct block_device *dev, size_t start_block, 
 static int cached_read_blocks(struct block_device *dev, void *buffer, size_t start_block,
                               size_t num_blocks)
 {
-    if (!request_in_range(dev, start_block, num_blocks)) {
+    if (!block_request_in_range(dev, start_block, num_blocks)) {
         return -EIO;
     }
 
@@ -260,7 +256,7 @@ static int cached_read_blocks(struct block_device *dev, void *buffer, size_t sta
 static int cached_write_blocks(struct block_device *dev, const void *buffer, size_t start_block,
                                size_t num_blocks)
 {
-    if (!request_in_range(dev, start_block, num_blocks)) {
+    if (!block_request_in_range(dev, start_block, num_blocks)) {
         return -EIO;
     }
 

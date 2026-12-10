@@ -27,6 +27,10 @@ struct block_device {
     void *private_data;
 };
 
+// Whether [start_block, start_block + num_blocks) lies wholly inside the device. Block numbers
+// are often worked out from what is on the disk, which is untrusted.
+int block_request_in_range(const struct block_device *dev, size_t start_block, size_t num_blocks);
+
 // Wraps the device's read_blocks and write_blocks: from then on a request that does not lie
 // wholly inside the device fails with -EIO before it reaches the driver.
 void block_device_register(struct block_device *dev);
