@@ -27,6 +27,7 @@ jobs:
           - { name: smp-off, type: RelWithDebInfo, args: "-DCONFIG_SMP=OFF" }
           - { name: lockdep-off, type: RelWithDebInfo, args: "-DCONFIG_LOCKDEP=OFF" }
           - { name: debug, type: Debug, args: "" }
+          - { name: ubsan, type: RelWithDebInfo, args: "-DCONFIG_UBSAN=ON" }
 
     steps:
       # git before checkout, or checkout fetches a tarball and the kernel's version reads "unknown".
@@ -61,6 +62,11 @@ jobs:
       - name: Crash Test
         if: matrix.name == 'default'
         run: just crash_timeout=120 crash-test
+
+      # The suites pass just as well if the handlers are never reached.
+      - name: UBSan Crash Test
+        if: matrix.name == 'ubsan'
+        run: just crash_timeout=120 crash-test ubsan
 
       # The library's own sources, built for the host and compared with the host's libc.
       - name: Host libc comparison
