@@ -104,8 +104,8 @@ single highest-leverage phase in the file.
 
 WORKING ORDER for what remains: 5 is in progress. 9 is small, touches other
 files, and makes every item after it cheaper to debug, so it runs alongside
-it. Then 14, which the rest of the file leans on; 17, ahead of the lifetime
-work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
+it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
+5); 15; 7.
 ================================================================================
 
    1. Generic wait-queue / condition-variable primitive [DONE]  (IMP-007, part 1)
@@ -168,9 +168,8 @@ work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
         read ESR and FAR, so syscalls are preemptible outside spinlocks; SD I/O
         holds a sleeping mutex, not a spinlock. fb_console_lock, the one plain
         spin_lock held with IRQs on at runtime, cannot be switched out while
-        held, because preempt_count holds. There is no cross-core reschedule
-        IPI: a task woken onto another core waits for that core's next tick
-        (item 14).
+        held, because preempt_count holds. A wakeup reaches an idle core by
+        IPI (item 14), and a busy one at its next tick.
 
    4. Graceful out-of-memory handling [DONE]
       Effort: M | Unlocks: a kernel that degrades instead of dying
@@ -405,16 +404,14 @@ work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
         handle is reference counted so it outlives the task. kthread_stop
         wakes only kthread_sleep_ms; a thread blocked anywhere else sees the
         stop when that wait ends. kthread_create refuses a core that is not
-        online. A pinned thread is queued on its own core whoever wakes it,
-        but an idle core notices a wakeup from another core only at its next
-        interrupt until item 14's reschedule IPI. A sleep's timer switches to
-        the sleeper at once only if its core is idle; a busy core keeps its
-        slice until the tick. Kernel tasks (pid 0) are
-        never stolen by another core's balancing, but a wakeup queues an
-        unpinned one on the waker's core. The tests are the Kernel Timers and
-        Kernel Threads suites.
+        online. A pinned thread is queued on its own core whoever wakes it.
+        A sleep that ends on a busy core leaves it its slice until the tick,
+        unless an idle core can take the sleeper (item 14). Kernel tasks
+        (pid 0) are never stolen by another core's balancing, but a wakeup
+        queues an unpinned one on the waker's core. The tests are the Kernel
+        Timers and Kernel Threads suites.
 
-  14. IPI layer and the reschedule IPI
+  14. IPI layer and the reschedule IPI [DONE]
       Effort: S | Unlocks: prompt cross-core wakeups; tickless idle; supervisor
         pings; stopping the other cores for kdb
       Scope: name the SGIs (panic, reschedule, call-function, ping) and
@@ -424,10 +421,22 @@ work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
       Done: a task woken while another core idles starts running there without
         waiting for that core's tick; a test measures wake-to-run latency
         across cores and the tick no longer bounds it.
-      Note: SGI 0, the panic IPI, is the only one, special-cased by number in
-        exception_irq_handler. sched_unblock queues a woken task on the
-        waker's core, and an idle core sits in WFE until its own tick. Item 3
-        and Phase 5 item 3 both note the missing IPI; neither builds it.
+      Note: core/ipi.h. The four SGIs are rows of the IRQ table like any other
+        interrupt, so /proc/interrupts counts them. Whatever makes a task
+        runnable (a wakeup, fork, a sleep's end) kicks one idle core: the
+        queue's own, or else any other if the task has a pid, since only those
+        may be stolen. An unpinned kernel task woken on a busy core still
+        waits there for the tick.
+        A core flags that it wants work before it searches the queues, so a
+        waker either has its task found or finds the flag. A task can be woken
+        before its old core has finished leaving it, when nobody may take it
+        yet; that core then repeats the kick as it lets go. The IPI suite
+        forces that case, and measures wake to run: about 50 us in QEMU, where
+        waiting for the tick took 7 ms.
+        smp_call refuses a caller with IRQs masked or a spinlock held, as two
+        such cores could wait on each other for good. smp_call_start is the
+        half that does not wait, and is allowed anywhere. ipi_ping is for the
+        supervisor (Phase 3 item 15).
         An IPI is an ordinary IRQ and cannot reach a core that has interrupts
         masked: the panic IPI does not stop a core spinning on an irqsave
         lock. Phase 6 item 9 is where that limit is lifted.
@@ -950,9 +959,9 @@ Goal: Use the hardware fully and safely.
         core's queue in turn, taking each one's rq_lock — pure contention as core
         count grows. Per-task CPU time is banked at every switch and feeds
         /proc/<pid>/status, /proc/stat and ptop; vruntime can build on it.
-        sched_unblock queues a woken task on the waker's core; Phase 2 item 14
-        adds the IPI that kicks an idle core, and choosing WHICH core a wakeup
-        lands on is this item's. Tickless idle is the remaining piece of this
+        sched_unblock queues a woken task on the waker's core and kicks the
+        first idle core that can run it (Phase 2 item 14); choosing WHICH core
+        a wakeup lands on is this item's. Tickless idle is the remaining piece of this
         and lives in Phase 7 item 10.
 
    4. Lock-contention counters, then seqlocks where they show contention

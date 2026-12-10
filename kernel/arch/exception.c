@@ -238,8 +238,8 @@ int irq_in_handler(void)
 /*
  * exception_irq_handler - Top-level IRQ dispatcher.
  *
- * Owns the GIC acknowledge/end-of-interrupt pair and the panic IPI; everything
- * else is a handler claimed through request_irq. A handler returning
+ * Owns the GIC acknowledge/end-of-interrupt pair; everything else, IPIs
+ * included, is a handler claimed through request_irq. A handler returning
  * IRQ_HANDLED_RESCHED is rescheduled here, after the line is closed, because
  * sched_schedule() does not return.
  */
@@ -259,15 +259,6 @@ void exception_irq_handler(void)
     // Spurious interrupt — EOIR write is forbidden
     if (irq_id >= 1020) {
         return;
-    }
-
-    if (irq_id == 0) {
-        // SGI 0: panic IPI broadcast
-        mmio_write(gic_c_eoir, iar);
-        disable_interrupts();
-        for (;;) {
-            asm volatile("wfe");
-        }
     }
 
     this_cpu(irq_depth)++;

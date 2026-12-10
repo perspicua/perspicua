@@ -17,6 +17,7 @@
 #include "core/timer.h"
 #include "core/tty.h"
 #include "debug/crash_test.h"
+#include "core/ipi.h"
 #include "devicetree/fdt.h"
 #include "driver/block.h"
 #include "driver/device.h"
@@ -176,6 +177,7 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
     sched_init();
 
     // Stage 4: Multi-processing and Filesystems
+    ipi_init();
     smp_init();
 
     vfs_init();

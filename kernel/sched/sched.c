@@ -14,6 +14,7 @@
 
 #include "arch/irq.h"
 
+#include "core/ipi.h"
 #include "core/ktimer.h"
 #include "core/lock.h"
 #include "core/lockdep.h"
@@ -55,6 +56,48 @@ static DEFINE_PER_CPU(struct task *, sched_cleanup);
 static DEFINE_PER_CPU(struct task *, sched_prev_task);
 static DEFINE_PER_CPU(struct sched_stats, core_sched_stats);
 
+// Set before a core looks for work that it may not find, and cleared by whoever sends it some. The
+// run queue locks order the two: a waker the search missed finds the flag set.
+static DEFINE_PER_CPU(int, sched_wants_work);
+
+// A kick to repeat once this core lets go of the task it switched away from, as kick_code; or 0.
+static DEFINE_PER_CPU(int, sched_kick_on_release);
+
+static int kick_code(int queue_cpu, int stealable)
+{
+    return (queue_cpu << 1 | stealable) + 1;
+}
+
+// IRQs masked. Returns 1 if cpu was idle and will now look for work.
+static int kick_if_idle(int cpu)
+{
+    int *wants_work = &per_cpu(sched_wants_work, cpu);
+    if (!__atomic_load_n(wants_work, __ATOMIC_RELAXED)
+        || !__atomic_exchange_n(wants_work, 0, __ATOMIC_RELAXED)) {
+        return 0;
+    }
+
+    if (cpu == cpu_id() && irq_in_handler()) {
+        sched_current_task()->need_resched = 1;
+    } else {
+        ipi_send(cpu, IPI_RESCHEDULE);
+    }
+    return 1;
+}
+
+// IRQs masked. The queue's own core is preferred: the others must steal, and only user tasks.
+static void kick_for(int queue_cpu, int stealable)
+{
+    if (kick_if_idle(queue_cpu) || !stealable) {
+        return;
+    }
+    for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
+        if (cpu != queue_cpu && kick_if_idle(cpu)) {
+            return;
+        }
+    }
+}
+
 // The task a core switched away from stays off every run queue until this runs; IRQs off.
 static void release_prev_task(void)
 {
@@ -62,6 +105,15 @@ static void release_prev_task(void)
     if (*prev) {
         (*prev)->on_core = -1;
         *prev = NULL;
+
+        // Pairs with enqueue_and_kick: a core it kicked too early to take the task is kicked again.
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        int *again = &this_cpu(sched_kick_on_release);
+        int code = __atomic_load_n(again, __ATOMIC_RELAXED);
+        if (code) {
+            __atomic_store_n(again, 0, __ATOMIC_RELAXED);
+            kick_for((code - 1) >> 1, (code - 1) & 1);
+        }
     }
 }
 
@@ -163,12 +215,6 @@ static void sleep_timer_fire(void *arg)
     if (__atomic_compare_exchange_n(&t->state, &expected, SCHED_TASK_READY, 0, __ATOMIC_SEQ_CST,
                                     __ATOMIC_SEQ_CST)) {
         sched_enqueue(t);
-
-        // An idle core switches to the sleeper now; a busy one keeps its slice until the tick.
-        struct task *running = sched_current_task();
-        if (running == this_cpu(sched_idle)) {
-            running->need_resched = 1;
-        }
     }
 }
 
@@ -204,10 +250,25 @@ static void rq_enqueue(int cpu, struct task *t)
     spin_unlock_irqrestore(&rq->lock, flags);
 }
 
-static void rq_enqueue_this_cpu(struct task *t)
+// For a task that just became runnable. A busy core is left alone: it gets to the task at its tick.
+static void enqueue_and_kick(struct task *t)
 {
     unsigned long flags = irq_save();
-    rq_enqueue(cpu_id(), t);
+
+    // Once queued, t may run elsewhere and be freed, so nothing reads it after that.
+    int cpu = t->pinned_cpu != SCHED_ANY_CPU ? t->pinned_cpu : cpu_id();
+    int stealable = t->pid != 0;
+    int still_on = t->on_core;
+
+    rq_enqueue(cpu, t);
+
+    // No core may take t until the one it is leaving has let go.
+    if (still_on != -1) {
+        __atomic_store_n(&per_cpu(sched_kick_on_release, still_on), kick_code(cpu, stealable),
+                         __ATOMIC_SEQ_CST);
+    }
+    kick_for(cpu, stealable);
+
     irq_restore(flags);
 }
 
@@ -334,7 +395,7 @@ void sched_enqueue(struct task *t)
     if (t && t->stack && (unsigned long)t->stack < KERNEL_VMA) {
         PANIC("sched: corrupted t->stack at enqueue");
     }
-    rq_enqueue_this_cpu(t);
+    enqueue_and_kick(t);
 }
 
 void sched_init(void)
@@ -384,8 +445,7 @@ void sched_secondary_init(void)
     PANIC("sched_secondary_init: sched_schedule() returned unexpectedly");
 }
 
-// A core is online once it has its idle task.
-static int cpu_online(int cpu)
+int sched_core_online(int cpu)
 {
     if (cpu < 0 || cpu >= CPU_MAX_CORES) {
         return 0;
@@ -400,7 +460,7 @@ static int cpu_online(int cpu)
 static struct task *create_kernel_task(unsigned long entry, void *arg, int cpu)
 {
     // A task pinned to a core that never runs would wait in its queue forever.
-    if (cpu != SCHED_ANY_CPU && !cpu_online(cpu)) {
+    if (cpu != SCHED_ANY_CPU && !sched_core_online(cpu)) {
         return NULL;
     }
 
@@ -435,7 +495,7 @@ int sched_create_task(void (*entry)(void))
         return -ENOMEM;
     }
 
-    rq_enqueue_this_cpu(t);
+    enqueue_and_kick(t);
     return 0;
 }
 
@@ -626,7 +686,7 @@ void sched_unblock(struct task *t)
                                     __ATOMIC_SEQ_CST)) {
         // Left armed, the deadline would ready the task again in some later, unrelated block.
         sleep_dequeue(t);
-        rq_enqueue_this_cpu(t);
+        enqueue_and_kick(t);
     }
 }
 
@@ -644,7 +704,7 @@ void sched_continue(struct task *t)
     if (__atomic_compare_exchange_n(&t->state, &expected, SCHED_TASK_READY, 0, __ATOMIC_SEQ_CST,
                                     __ATOMIC_SEQ_CST)) {
         sleep_dequeue(t);
-        rq_enqueue_this_cpu(t);
+        enqueue_and_kick(t);
     }
 }
 
@@ -815,6 +875,10 @@ void sched_schedule(void)
             break;
     }
 
+    if (!still_runnable) {
+        __atomic_store_n(&this_cpu(sched_wants_work), 1, __ATOMIC_RELAXED);
+    }
+
     struct task *next = rq_dequeue(cpu, 1);
     if (!next) {
         for (int i = 1; i < CPU_MAX_CORES; i++) {
@@ -837,6 +901,8 @@ void sched_schedule(void)
 
     if (!next) {
         next = idle;
+    } else {
+        __atomic_store_n(&this_cpu(sched_wants_work), 0, __ATOMIC_RELAXED);
     }
 
     next->on_core = cpu;
