@@ -180,7 +180,8 @@ void test_hung_task(void)
             check_until_reported(before, 3 * TEST_THRESHOLD_MS);
             TEST_ASSERT("hung: a core without ticks is reported", hung_task_reports() > before);
         }
-        // Restored first, or this task's own wait in the join would be reported.
+        // Restored before the join and before the suite ends: the detector thread starts
+        // after the boot-time suites and must not inherit the lowered threshold.
         hung_task_set_threshold_ms(saved_threshold);
         if (k) {
             kthread_join(k);

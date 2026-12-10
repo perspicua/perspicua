@@ -161,7 +161,9 @@ Scheduling and processes
   a second. It reports a task that has spent 10 s in an uninterruptible wait
   with no timeout, with its backtrace, and a core whose tick count stopped
   moving. Every check pets the hardware watchdog, so if the detector itself
-  stops for 10 s the board resets.
+  stops for 10 s the board resets. It starts after the boot-time test suites:
+  its task stays on the heap, and the heap suite's placement checks depend on
+  the layout boot leaves.
   A process owns an address space, a file-descriptor table, and signal state;
   exec loads an ELF, exit tears the process down. Signals are POSIX-style,
   including job-control stops (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) and SIGCONT;
