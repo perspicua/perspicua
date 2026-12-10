@@ -84,7 +84,7 @@ KERNEL_SUITES=(
     "Spinlock-MultiTask:3"
     "Per-CPU:6"
     "TTY:16"
-    "Kernel Timers:21"
+    "Kernel Timers:23"
     "Kernel Threads:17"
     "Signals:54"
 )

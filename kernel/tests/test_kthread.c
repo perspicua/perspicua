@@ -102,6 +102,33 @@ static int arm_slow_timer(void *arg)
     return 0;
 }
 
+/*
+ * An emulator's host can hold a core up for milliseconds, so one late wakeup proves nothing, while
+ * an early one is always a bug. A timer that fired only at the 10 ms tick would still be found: each
+ * try starts as the last one ends, just after a tick, so it could be prompt in the first at most.
+ */
+#define PROMPT_TRIES 20
+#define PROMPT_NEED  5
+
+struct promptness {
+    int tries;
+    int prompt;
+    int early;
+};
+
+static int promptness_wants_more(const struct promptness *p)
+{
+    return p->tries < PROMPT_TRIES && p->prompt < PROMPT_NEED;
+}
+
+// A wait that should take at least least ticks, and fewer than limit when nothing holds it up.
+static void promptness_add(struct promptness *p, uint64_t took, uint64_t least, uint64_t limit)
+{
+    p->tries++;
+    p->early += took < least;
+    p->prompt += took >= least && took < limit;
+}
+
 void test_ktimer(void)
 {
     TEST_SUITE_BEGIN("Kernel Timers");
@@ -110,29 +137,23 @@ void test_ktimer(void)
     // A callback armed for 1 ms runs within a millisecond of its deadline, not at the next tick.
     {
         int missed = 0;
-        int early = 0;
-        uint64_t worst = 0;
-        for (int i = 0; i < 5; i++) {
+        struct promptness p = {0};
+        while (!missed && promptness_wants_more(&p)) {
             struct ktimer t;
             ktimer_init(&t, record_fire, NULL);
             __atomic_store_n(&fired_count, 0, __ATOMIC_SEQ_CST);
-            uint64_t deadline = timer_ticks() + one_ms;
-            ktimer_arm(&t, deadline);
-            SPIN_UNTIL(__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST), 50);
+            uint64_t start = timer_ticks();
+            ktimer_arm(&t, start + one_ms);
+            SPIN_UNTIL(__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST), 500);
             ktimer_cancel(&t);
-            if (!__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST)) {
-                missed = 1;
-                continue;
-            }
-            if (fired_at < deadline) {
-                early = 1;
-            } else if (fired_at - deadline > worst) {
-                worst = fired_at - deadline;
+            missed = !__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST);
+            if (!missed) {
+                promptness_add(&p, fired_at - start, one_ms, 2 * one_ms);
             }
         }
         TEST_ASSERT("ktimer: 1 ms timer fires", !missed);
-        TEST_ASSERT("ktimer: never before its deadline", !early);
-        TEST_ASSERT("ktimer: within 1 ms of its deadline", worst < one_ms);
+        TEST_ASSERT_EQ("ktimer: never before its deadline", p.early, 0);
+        TEST_ASSERT("ktimer: within 1 ms of its deadline", p.prompt >= PROMPT_NEED);
     }
 
     // Timers fire in deadline order, whatever order they were armed in.
@@ -217,15 +238,20 @@ void test_ktimer(void)
 
     // A deadline already past fires at once.
     {
-        struct ktimer t;
-        ktimer_init(&t, record_fire, NULL);
-        __atomic_store_n(&fired_count, 0, __ATOMIC_SEQ_CST);
-        uint64_t deadline_armed_at = timer_ticks();
-        ktimer_arm(&t, deadline_armed_at - 1);
-        SPIN_UNTIL(__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST), 50);
-        TEST_ASSERT("ktimer: past deadline fires at once",
-                    fired_count == 1 && fired_at - deadline_armed_at < one_ms);
-        ktimer_cancel(&t);
+        int once = 1;
+        struct promptness p = {0};
+        while (once && promptness_wants_more(&p)) {
+            struct ktimer t;
+            ktimer_init(&t, record_fire, NULL);
+            __atomic_store_n(&fired_count, 0, __ATOMIC_SEQ_CST);
+            uint64_t start = timer_ticks();
+            ktimer_arm(&t, start - 1);
+            SPIN_UNTIL(__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST), 500);
+            ktimer_cancel(&t);
+            once = fired_count == 1;
+            promptness_add(&p, fired_at - start, 0, one_ms);
+        }
+        TEST_ASSERT("ktimer: past deadline fires at once", once && p.prompt >= PROMPT_NEED);
     }
 
     // Cancel waits out a callback that is running on another core. This task spins rather than
@@ -255,24 +281,26 @@ void test_ktimer(void)
     // Task sleeps and wait-queue timeouts ride the timers: never shorter than asked, and over
     // within about a millisecond of it rather than at the next tick.
     {
-        uint64_t shortest = KTIMER_NEVER;
-        uint64_t longest = 0;
-        for (int i = 0; i < 5; i++) {
+        struct promptness sleep = {0};
+        while (promptness_wants_more(&sleep)) {
             uint64_t start = timer_ticks();
             sched_sleep_ms(1);
-            uint64_t took = timer_ticks() - start;
-            shortest = took < shortest ? took : shortest;
-            longest = took > longest ? took : longest;
+            promptness_add(&sleep, timer_ticks() - start, one_ms, 3 * one_ms);
         }
-        TEST_ASSERT("ktimer: 1 ms task sleep lasts 1 to 3 ms",
-                    shortest >= one_ms && longest < 3 * one_ms);
+        TEST_ASSERT_EQ("ktimer: a 1 ms task sleep is never shorter", sleep.early, 0);
+        TEST_ASSERT("ktimer: a 1 ms task sleep ends within 3 ms", sleep.prompt >= PROMPT_NEED);
 
         struct wait_queue wq = WAIT_QUEUE_INIT;
-        uint64_t start = timer_ticks();
-        int ret = wq_wait_event_timeout(&wq, 0, 2);
-        uint64_t took = timer_ticks() - start;
-        TEST_ASSERT("ktimer: 2 ms wait timeout lasts 2 to 4 ms",
-                    ret == -ETIMEDOUT && took >= 2 * one_ms && took < 4 * one_ms);
+        int timed_out = 1;
+        struct promptness wait = {0};
+        while (timed_out && promptness_wants_more(&wait)) {
+            uint64_t start = timer_ticks();
+            timed_out = wq_wait_event_timeout(&wq, 0, 2) == -ETIMEDOUT;
+            promptness_add(&wait, timer_ticks() - start, 2 * one_ms, 4 * one_ms);
+        }
+        TEST_ASSERT("ktimer: a 2 ms wait times out, and never sooner",
+                    timed_out && wait.early == 0);
+        TEST_ASSERT("ktimer: a 2 ms wait timeout ends within 4 ms", wait.prompt >= PROMPT_NEED);
     }
 
     TEST_SUITE_END("Kernel Timers");
