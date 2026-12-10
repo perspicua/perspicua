@@ -34,7 +34,8 @@ switch_context:
 task_wrapper_asm:
     bl  sched_task_start
     bl  enable_interrupts
-    blr x19             // the entry point, kept across the calls as x19 is callee-saved
+    mov x0, x20         // the argument; x19 and x20 are callee-saved, so both survive the calls
+    blr x19
     bl  disable_interrupts
     bl  sched_exit_current
 1:  wfe

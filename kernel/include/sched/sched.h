@@ -68,6 +68,10 @@ struct cpu_context {
     #define LOCKDEP_TASK_HELD 8
 #endif
 
+#define SCHED_ANY_CPU (-1)
+
+struct kthread;
+
 struct task {
     struct cpu_context context;
     unsigned long ttbr0;
@@ -80,6 +84,10 @@ struct task {
     struct task *sleep_next;
     int skip_signals;
     volatile int on_core;
+    // The only core whose run queue takes the task, or SCHED_ANY_CPU.
+    int pinned_cpu;
+    // The kernel-thread handle the task runs for, or NULL.
+    struct kthread *kthread;
 
     int in_syscall;
     uint64_t syscall_arg0;
@@ -106,6 +114,10 @@ void sched_enqueue(int cpu, struct task *t);
 void sched_init(void);
 void sched_secondary_init(void);
 int sched_create_task(void (*entry)(void));
+// A kernel task that will run entry(arg), kept on cpu unless that is SCHED_ANY_CPU. Not yet
+// queued, so the caller can finish setting it up before sched_enqueue; NULL if cpu is out of
+// range or memory is short.
+struct task *sched_create_kernel_task(void (*entry)(void *), void *arg, int cpu);
 struct task *sched_create_user_task(unsigned long forged_sp, unsigned long forged_lr,
                                     uintptr_t kstack_base, uint32_t pid);
 // Longer sleeps are cut to this, so every live deadline stays within the queue's signed compare.

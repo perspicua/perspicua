@@ -140,18 +140,31 @@ void kstack_free(void *stack_base)
     pmm_free_pages(stack_base);
 }
 
-static void init_task_stack_context(struct task *t, unsigned char *stack, void (*entry)(void))
+// task_wrapper_asm calls x19 with x20 as its argument.
+static void init_task_stack_context(struct task *t, unsigned char *stack, unsigned long entry,
+                                    void *arg)
 {
     unsigned long sp = kstack_top(stack) & ~15UL;
     t->stack = stack;
     t->context.sp = sp;
     t->context.lr = (unsigned long)task_wrapper_asm;
-    t->context.x19 = (unsigned long)entry;
+    t->context.x19 = entry;
+    t->context.x20 = (unsigned long)arg;
 }
 
-// The caller must not hold the rq lock.
+// Every task, after it is zeroed.
+static void task_init_common(struct task *t)
+{
+    t->pinned_cpu = SCHED_ANY_CPU;
+}
+
+// The caller must not hold the rq lock. A pinned task goes to its own core whatever cpu says.
 static void rq_enqueue(int cpu, struct task *t)
 {
+    if (t->pinned_cpu != SCHED_ANY_CPU) {
+        cpu = t->pinned_cpu;
+    }
+
     unsigned long flags = spin_lock_irqsave(&sched_rq_lock[cpu]);
 
     t->state = SCHED_TASK_READY;
@@ -299,13 +312,14 @@ static struct task *create_idle_task(int core_id)
         PANIC("sched: OOM allocating idle task");
     }
     memset(t, 0, sizeof(*t));
+    task_init_common(t);
 
     unsigned char *stack = kstack_alloc();
     if (!stack) {
         PANIC("sched: OOM allocating idle task stack");
     }
 
-    init_task_stack_context(t, stack, idle_entry);
+    init_task_stack_context(t, stack, (unsigned long)idle_entry, NULL);
     t->state = SCHED_TASK_READY;
     t->id = 900 + (unsigned long)core_id;
     t->pid = 0;
@@ -366,6 +380,7 @@ void sched_init(void)
 {
     struct task *boot = &sched_boot_tasks[0];
     memset(boot, 0, sizeof(*boot));
+    task_init_common(boot);
 
     boot->state = SCHED_TASK_RUNNING;
     boot->id = alloc_task_id();
@@ -388,6 +403,7 @@ void sched_secondary_init(void)
     int core_id = cpu_id();
     struct task *boot = &sched_boot_tasks[core_id];
     memset(boot, 0, sizeof(*boot));
+    task_init_common(boot);
 
     boot->state = SCHED_TASK_DEAD;
     boot->id = 800 + (unsigned long)core_id;
@@ -407,29 +423,50 @@ void sched_secondary_init(void)
     PANIC("sched_secondary_init: sched_schedule() returned unexpectedly");
 }
 
-int sched_create_task(void (*entry)(void))
+static struct task *create_kernel_task(unsigned long entry, void *arg, int cpu)
 {
+    if (cpu != SCHED_ANY_CPU && (cpu < 0 || cpu >= CPU_MAX_CORES)) {
+        return NULL;
+    }
+
     struct task *t = (struct task *)heap_malloc(sizeof(struct task));
     if (!t) {
-        return -ENOMEM;
+        return NULL;
     }
     memset(t, 0, sizeof(*t));
+    task_init_common(t);
 
     unsigned char *stack = kstack_alloc();
     if (!stack) {
         heap_free(t);
-        return -ENOMEM;
+        return NULL;
     }
 
-    init_task_stack_context(t, stack, entry);
+    init_task_stack_context(t, stack, entry, arg);
     t->state = SCHED_TASK_READY;
     t->ttbr0 = mmu_kernel_ttbr0();
     t->pid = 0;
     t->id = alloc_task_id();
     t->on_core = -1;
+    t->pinned_cpu = cpu;
+
+    return t;
+}
+
+int sched_create_task(void (*entry)(void))
+{
+    struct task *t = create_kernel_task((unsigned long)entry, NULL, SCHED_ANY_CPU);
+    if (!t) {
+        return -ENOMEM;
+    }
 
     rq_enqueue(cpu_id(), t);
     return 0;
+}
+
+struct task *sched_create_kernel_task(void (*entry)(void *), void *arg, int cpu)
+{
+    return create_kernel_task((unsigned long)entry, arg, cpu);
 }
 
 struct task *sched_create_user_task(unsigned long forged_sp, unsigned long forged_lr,
@@ -440,6 +477,7 @@ struct task *sched_create_user_task(unsigned long forged_sp, unsigned long forge
         return NULL;
     }
     memset(t, 0, sizeof(*t));
+    task_init_common(t);
 
     t->state = SCHED_TASK_READY;
     t->context.sp = forged_sp;

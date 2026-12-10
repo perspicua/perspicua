@@ -73,6 +73,7 @@ void run_scheduler_tests(void)
     test_rwsem_scheduler();
     test_spinlock_scheduler();
     test_tty_scheduler();
+    test_kthread();
     test_lockdep_scheduler();
     test_lockdep_spin();
 
