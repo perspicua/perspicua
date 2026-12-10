@@ -57,6 +57,7 @@ KERNEL_SUITES=(
     "Heap Properties:16"
     "Timer:21"
     "Kernel Log:38"
+    "Reboot:8"
     "SD Driver:42"
     "Mailbox:4"
     "MMU Dynamic Mapping:46"

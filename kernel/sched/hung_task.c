@@ -15,14 +15,20 @@
 
 #include "stdio.h"
 
+#include "core/cmdline.h"
 #include "core/lock.h"
 #include "core/timer.h"
 #include "debug/backtrace.h"
+#include "driver/watchdog.h"
 #include "sched/kthread.h"
 #include "sched/process.h"
 #include "sched/sched.h"
 
 #define HUNG_TASK_BACKTRACE_FRAMES 12
+
+// The detector pets the watchdog on every check, so only a detector that stopped running
+// for this long, with its core, resets the board.
+#define HUNG_TASK_WATCHDOG_TIMEOUT_S 10
 
 static unsigned long hung_threshold_ms = HUNG_TASK_THRESHOLD_MS;
 static unsigned long hung_report_count;
@@ -144,6 +150,7 @@ static int hung_task_thread(void *arg)
     (void)arg;
     while (!kthread_should_stop()) {
         hung_task_check(timer_get_system_time());
+        watchdog_pet();
         kthread_sleep_ms(HUNG_TASK_CHECK_MS);
     }
     return 0;
@@ -156,4 +163,11 @@ void hung_task_init(void)
         return;
     }
     pr_info("hung_task: reporting waits and tick silences over %lu ms\n", hung_threshold_ms);
+
+    // Opt-in: QEMU resets the moment the watchdog is armed instead of counting down.
+    if (cmdline_has("watchdog=on") && watchdog_available()) {
+        watchdog_start(HUNG_TASK_WATCHDOG_TIMEOUT_S);
+        pr_info("hung_task: watchdog armed, %d s without a check resets the board\n",
+                HUNG_TASK_WATCHDOG_TIMEOUT_S);
+    }
 }

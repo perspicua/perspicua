@@ -37,6 +37,7 @@
 #include "mm/mmu.h"
 #include "mm/pmm.h"
 #include "mm/slab.h"
+#include "core/reboot.h"
 #include "panic.h"
 #include "sched/hung_task.h"
 #include "sched/process.h"
@@ -168,6 +169,8 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
 
     fb_remap_pages();
     heap_init();
+
+    reboot_record_init();
 
     // Stage 3: Interrupts and scheduling
     driver_probe_irqs();

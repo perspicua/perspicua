@@ -56,7 +56,8 @@ qemu-system-aarch64 \
 qemu_pid=$!
 
 PANIC_MARKER="KERNEL PANIC"
-HALT_MARKER="All CPU cores halted"
+# The last line of a finished panic report: the cores halt, or the board resets.
+REPORT_END_MARKERS="All CPU cores halted|Resetting through the watchdog"
 started=$(date +%s)
 timed_out=0
 panicked=0
@@ -79,7 +80,7 @@ done
 
 if [ "$panicked" -eq 1 ]; then
     while true; do
-        if grep -qF "$HALT_MARKER" "$LOG" 2>/dev/null; then
+        if grep -qE "$REPORT_END_MARKERS" "$LOG" 2>/dev/null; then
             halted=1
             break
         fi

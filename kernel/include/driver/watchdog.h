@@ -1,0 +1,30 @@
+/*
+ * watchdog.h - The BCM2711 power-management watchdog: resets the board unless it is petted.
+ */
+
+#ifndef PERSPICUA_DRIVER_WATCHDOG_H
+#define PERSPICUA_DRIVER_WATCHDOG_H
+
+#include <stdint.h>
+
+// The hardware counts in 1/65536 s in a 20-bit field, so it cannot wait longer than this.
+#define WATCHDOG_MAX_TIMEOUT_S 15
+
+// False until the driver has probed; every call below is then a no-op.
+int watchdog_available(void);
+
+// Arms the watchdog: the board resets unless it is petted within timeout_s.
+void watchdog_start(unsigned int timeout_s);
+
+// Restarts the countdown armed by watchdog_start.
+void watchdog_pet(void);
+
+void watchdog_stop(void);
+
+// Resets the board at once. Halts instead when there is no watchdog to reset through.
+void watchdog_reset_now(void) __attribute__((noreturn));
+
+// The reset status register as this boot found it, before anything wrote to it.
+uint32_t watchdog_boot_reset_status(void);
+
+#endif // PERSPICUA_DRIVER_WATCHDOG_H

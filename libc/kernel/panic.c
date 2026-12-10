@@ -15,10 +15,12 @@
 #include "arch/exception.h"
 
 #include "arch/irq.h"
+#include "core/reboot.h"
 #include "core/timer.h"
 #include "debug/backtrace.h"
 #include "debug/kdb.h"
 #include "driver/gic.h"
+#include "driver/watchdog.h"
 #include "sched/sched.h"
 
 // Global state for core synchronization during panic.
@@ -190,6 +192,8 @@ void panic_full(const char *msg, const char *file, int line, unsigned long fp,
     }
 
 #ifdef CONFIG_KDB_ON_PANIC
+    // Someone is at the console to debug: the watchdog must not cut the session short.
+    watchdog_stop();
     panic_printf("\n--- Entering KDB (type 'continue' to halt) ---\n\n");
 
     if (tf) {
@@ -198,10 +202,12 @@ void panic_full(const char *msg, const char *file, int line, unsigned long fp,
         kdb_enter("kernel panic");
     }
 #else
-    // No watchdog driver exists yet to reboot from (order.txt Phase 2 item
-    // 9), so an unattended board halts here instead of hanging forever
-    // waiting for a keystroke that will never come.
-    panic_printf("\n--- CONFIG_KDB_ON_PANIC is off; halting ---\n\n");
+    // Unattended: reboot, so the board comes back on its own and the next boot says why.
+    if (watchdog_available()) {
+        panic_printf("\n--- Resetting through the watchdog ---\n\n");
+        reboot_with_reason(REBOOT_REASON_PANIC);
+    }
+    panic_printf("\n--- CONFIG_KDB_ON_PANIC is off and there is no watchdog; halting ---\n\n");
 #endif
 
     panic_printf("\n--- All CPU cores halted ---\n\n");
