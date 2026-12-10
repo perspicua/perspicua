@@ -199,14 +199,16 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
     vfs_mount("/dev", devfs_get_root());
     procfs_init();
 
-    hung_task_init();
-
     enable_interrupts();
     crash_test_start();
 #ifdef CONFIG_TESTS
     run_all_tests();
     run_scheduler_tests();
 #endif
+
+    // After the boot-time suites: the detector's task stays on the heap, and the heap suite's
+    // placement checks depend on the layout boot leaves.
+    hung_task_init();
 
     if (process_create_from_file("/bin/init.elf", 1) != 0) {
         pr_err("init: Failed to load init\n");
