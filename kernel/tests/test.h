@@ -145,6 +145,7 @@ void test_heap(void);
 void test_heap_props(void);
 void test_timer(void);
 void test_klog(void);
+void test_reboot(void);
 void test_sd(void);
 void test_mailbox(void);
 void test_mmu(void);
@@ -174,6 +175,7 @@ void test_percpu_scheduler(void);
 void test_tty_scheduler(void);
 void test_ktimer(void);
 void test_kthread(void);
+void test_hung_task(void);
 #ifdef CONFIG_LOCKDEP
 void test_lockdep_scheduler(void);
 void test_lockdep_spin(void);

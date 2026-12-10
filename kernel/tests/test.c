@@ -27,6 +27,7 @@ void run_all_tests(void)
     test_heap_props();
     test_timer();
     test_klog();
+    test_reboot();
     test_sd();
     test_mailbox();
     test_mmu();
@@ -77,6 +78,7 @@ void run_scheduler_tests(void)
     test_tty_scheduler();
     test_ktimer();
     test_kthread();
+    test_hung_task();
     test_lockdep_scheduler();
     test_lockdep_spin();
 

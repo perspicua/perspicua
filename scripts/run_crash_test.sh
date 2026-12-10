@@ -2,6 +2,9 @@
 #
 # run_crash_test.sh - Boots a crash-test kernel headless and asserts expected panic output.
 #
+# CRASH_START_MARKER and CRASH_END_MARKERS (an extended regex) override where the report
+# starts and ends, for a crash test whose report is not a panic.
+#
 
 set -uo pipefail
 
@@ -55,8 +58,9 @@ qemu-system-aarch64 \
     -drive file="$CARD",format=raw,if=sd </dev/null >"$LOG" 2>&1 &
 qemu_pid=$!
 
-PANIC_MARKER="KERNEL PANIC"
-HALT_MARKER="All CPU cores halted"
+PANIC_MARKER="${CRASH_START_MARKER:-KERNEL PANIC}"
+# The last line of a finished panic report: the cores halt, or the board resets.
+REPORT_END_MARKERS="${CRASH_END_MARKERS:-All CPU cores halted|Resetting through the watchdog}"
 started=$(date +%s)
 timed_out=0
 panicked=0
@@ -79,7 +83,7 @@ done
 
 if [ "$panicked" -eq 1 ]; then
     while true; do
-        if grep -qF "$HALT_MARKER" "$LOG" 2>/dev/null; then
+        if grep -qE "$REPORT_END_MARKERS" "$LOG" 2>/dev/null; then
             halted=1
             break
         fi
@@ -101,21 +105,21 @@ if [ -n "$qemu_pid" ]; then
 fi
 
 if [ "$timed_out" -eq 1 ] && [ "$panicked" -eq 0 ]; then
-    echo "FAIL: timed out after ${TIMEOUT}s without a kernel panic"
+    echo "FAIL: timed out after ${TIMEOUT}s without '$PANIC_MARKER'"
     echo "Last 20 lines of log:"
     tail -n 20 "$LOG"
     exit 1
 fi
 
 if [ "$panicked" -eq 0 ]; then
-    echo "FAIL: QEMU exited without a kernel panic"
+    echo "FAIL: QEMU exited without '$PANIC_MARKER'"
     echo "Last 20 lines of log:"
     tail -n 20 "$LOG"
     exit 1
 fi
 
 if [ "$halted" -eq 0 ]; then
-    echo "FAIL: panic report did not finish"
+    echo "FAIL: report did not finish"
     echo "Last 20 lines of log:"
     tail -n 20 "$LOG"
     exit 1
@@ -153,7 +157,7 @@ if [ "$missing" -eq 0 ]; then
     echo "PASS"
     exit 0
 else
-    echo "FAIL: panic output missing expected pattern(s)"
+    echo "FAIL: report missing expected pattern(s)"
     echo "Expected patterns:"
     for pat in "${PATTERNS[@]}"; do
         if ! grep -qF "$pat" "$LOG"; then

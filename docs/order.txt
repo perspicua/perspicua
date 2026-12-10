@@ -314,6 +314,21 @@ work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
         checks the console. A kind that ends in a reset and checks the second
         boot's report is this item's regression test, in QEMU if its raspi4b
         models the PM block and on hardware either way.
+      Status: built and checked in QEMU; the hardware table in
+        docs/hardware.txt waits for a run on a Pi, so the item is not [DONE].
+        The detector is a kernel thread that checks every second for a task
+        in an uninterruptible wait with no timeout for 10 s, and for a core
+        whose tick count stopped, and prints the task's backtrace. The
+        reason code is NOT in PM_RSTS: QEMU resets that register to 0x1000 on
+        every reset, and the firmware owns part of it, so the kernel only
+        reads it. The reason lives in a checked record at physical 0x7f000,
+        just under the kernel, cleaned to RAM before the reset (core/reboot.h).
+        Whether that page survives on a Pi is what the probe measures; if it
+        does not, the record moves to a page the table shows does. QEMU's PM
+        block resets the moment the watchdog is armed instead of counting
+        down, so the backstop, and the reset after a panic, are off unless
+        cmdline.txt says watchdog=on (pi4-boot/cmdline.txt does). `just crash-test watchdog` boots the
+        probe and checks the second boot's report.
 
   10. Per-CPU data API [DONE]
       Effort: S-M | Unlocks: cleaner SMP code; prerequisite for scalable counters

@@ -44,6 +44,8 @@ This describes what exists today. For planned work see
 - Per-core runqueues, round-robin selection; sleep and wait queues
 - Per-core kernel timers that fire at their deadline, not the next tick, and
   kernel threads that take an argument, can be pinned, stopped and joined
+- A hung-task detector that names a task stuck in an uninterruptible wait, and
+  a core that stopped ticking
 - Preemptible kernel: a task can be switched out anywhere outside a spinlock
 - Sleeping locks: mutex, semaphore, completion, and reader-writer semaphore
 - `fork`, `exec` (ELF loader), `exit`, `waitpid`
@@ -59,6 +61,8 @@ This describes what exists today. For planned work see
 - UART, GIC, GPIO, mailbox, SD card (4-bit bus, multi-block transfers) and
   block layer
 - Framebuffer: `fb` -> `graphics` -> `fb_console` (8x8 font)
+- BCM2711 hardware watchdog, opted into with `watchdog=on` in `cmdline.txt`; the
+  next boot prints why the last one ended
 - Devicetree-driven device and probe model
 
 **User/kernel interface**

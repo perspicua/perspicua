@@ -37,7 +37,9 @@
 #include "mm/mmu.h"
 #include "mm/pmm.h"
 #include "mm/slab.h"
+#include "core/reboot.h"
 #include "panic.h"
+#include "sched/hung_task.h"
 #include "sched/process.h"
 #include "sched/sched.h"
 
@@ -156,6 +158,7 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
 
     // Stage 2: Memory management initialization
     fdt_parse_memory_reservations();
+    crash_test_reserve_memory();
 
     pmm_init();
     mmu_init();
@@ -167,6 +170,8 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
 
     fb_remap_pages();
     heap_init();
+
+    reboot_record_init();
 
     // Stage 3: Interrupts and scheduling
     driver_probe_irqs();
@@ -200,6 +205,10 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
     run_all_tests();
     run_scheduler_tests();
 #endif
+
+    // After the boot-time suites: the detector's task stays on the heap, and the heap suite's
+    // placement checks depend on the layout boot leaves.
+    hung_task_init();
 
     if (process_create_from_file("/bin/init.elf", 1) != 0) {
         pr_err("init: Failed to load init\n");
