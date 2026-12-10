@@ -89,7 +89,13 @@ static void panic_dump_tf_registers(struct exception_trap_frame *tf)
     panic_printf("  x30: 0x%016lx\n", tf->x30);
 
     panic_printf("\n--- System Registers (from trap frame) ---\n");
-    panic_printf("  ELR_EL1  : 0x%016lx  (faulting PC)\n", tf->elr_el1);
+    panic_printf("  ELR_EL1  : 0x%016lx  (faulting PC)", tf->elr_el1);
+    unsigned long offset;
+    const char *sym = panic_resolve_symbol(tf->elr_el1, &offset);
+    if (sym) {
+        panic_printf(" <%s+0x%lx>", sym, offset);
+    }
+    panic_printf("\n");
     if (tf->sp_el1) {
         panic_printf("  SP       : 0x%016lx\n", tf->sp_el1);
     }

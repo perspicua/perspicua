@@ -27,7 +27,8 @@ SOURCE TREE
                         tty (raw input; ^C, ^\ and ^Z raise SIGINT, SIGQUIT and
                         SIGTSTP), timer, ELF loader, spinlock; the
                         sleeping locks kmutex, ksem, completion and rwsem;
-                        lockdep; and the in-kernel debugger (kdb).
+                        lockdep; the kernel log (klog); and the in-kernel
+                        debugger (kdb).
     mm/                 Memory management: pmm (physical page allocator), mmu
                         (page tables, map/unmap, CoW faults), heap and slab
                         (kernel allocators), asid (address-space ID pool).
@@ -164,6 +165,12 @@ Filesystems
   cache; block I/O flows through a block cache in the sd/block drivers. The page
   cache pins a page while a caller holds it; the block cache is write-through
   and copies blocks in and out under its lock.
+
+Kernel log
+  printk writes each message to a 64 KB ring of records (core/klog.h) before it
+  waits for the console. A record is a fixed header (timer ticks, core, type,
+  length) and a payload. /proc/kmsg and kdb's dmesg render the records as text,
+  from the first message of the boot until newer ones overwrite it.
 
 Drivers and interrupts
   The GIC routes interrupts; drivers register handlers through a probe model

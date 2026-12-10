@@ -26,6 +26,7 @@ void run_all_tests(void)
     test_heap();
     test_heap_props();
     test_timer();
+    test_klog();
     test_sd();
     test_mailbox();
     test_mmu();

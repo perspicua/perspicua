@@ -144,6 +144,7 @@ void test_slab(void);
 void test_heap(void);
 void test_heap_props(void);
 void test_timer(void);
+void test_klog(void);
 void test_sd(void);
 void test_mailbox(void);
 void test_mmu(void);
