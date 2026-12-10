@@ -1,5 +1,5 @@
 /*
- * test_kthread.c - Kernel threads: argument, result, stop, join and pinning.
+ * test_kthread.c - Kernel timers (deadline accuracy, order, cancel, re-arm) and kernel threads.
  */
 
 #include "test.h"
@@ -7,18 +7,256 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "uapi/errno.h"
+
 #include "arch/cpu.h"
 #include "arch/irq.h"
 
+#include "core/ktimer.h"
 #include "core/timer.h"
 #include "sched/kthread.h"
 #include "sched/sched.h"
+#include "sched/wait.h"
+
+// Spins, interrupts on, until cond holds or about limit_ms has passed.
+#define SPIN_UNTIL(cond, limit_ms)                                   \
+    do {                                                             \
+        uint64_t _end = timer_ticks() + timer_ms_to_ticks(limit_ms); \
+        while (!(cond) && timer_ticks() < _end) {                    \
+            asm volatile("yield");                                   \
+        }                                                            \
+    } while (0)
 
 static int core_online(int cpu)
 {
     uint64_t busy;
     uint64_t idle;
     return sched_core_cpu_ticks(cpu, &busy, &idle) == 0;
+}
+
+static int other_online_core(void)
+{
+    unsigned long flags = irq_save();
+    int self = cpu_id();
+    irq_restore(flags);
+
+    for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
+        if (cpu != self && core_online(cpu)) {
+            return cpu;
+        }
+    }
+    return -1;
+}
+
+static volatile uint64_t fired_at;
+static int fired_count;
+
+static void record_fire(void *arg)
+{
+    (void)arg;
+    fired_at = timer_ticks();
+    __atomic_fetch_add(&fired_count, 1, __ATOMIC_SEQ_CST);
+}
+
+static int fire_log[8];
+static int fire_log_len;
+
+static void log_fire(void *arg)
+{
+    int i = __atomic_fetch_add(&fire_log_len, 1, __ATOMIC_SEQ_CST);
+    if (i < 8) {
+        fire_log[i] = (int)(uintptr_t)arg;
+    }
+}
+
+static struct ktimer periodic_timer;
+static int periodic_runs;
+
+static void periodic_fire(void *arg)
+{
+    (void)arg;
+    if (__atomic_add_fetch(&periodic_runs, 1, __ATOMIC_SEQ_CST) < 5) {
+        ktimer_arm(&periodic_timer, timer_ticks() + timer_ms_to_ticks(1));
+    }
+}
+
+static struct ktimer slow_timer;
+static int slow_started;
+static int slow_finished;
+
+static void slow_fire(void *arg)
+{
+    (void)arg;
+    __atomic_store_n(&slow_started, 1, __ATOMIC_SEQ_CST);
+    uint64_t end = timer_ticks() + timer_ms_to_ticks(5);
+    while (timer_ticks() < end) {}
+    __atomic_store_n(&slow_finished, 1, __ATOMIC_SEQ_CST);
+}
+
+static int arm_slow_timer(void *arg)
+{
+    (void)arg;
+    ktimer_arm(&slow_timer, timer_ticks() + timer_ms_to_ticks(1));
+    return 0;
+}
+
+void test_ktimer(void)
+{
+    TEST_SUITE_BEGIN("Kernel Timers");
+    const uint64_t one_ms = timer_ms_to_ticks(1);
+
+    // A callback armed for 1 ms runs within a millisecond of its deadline, not at the next tick.
+    {
+        int missed = 0;
+        int early = 0;
+        uint64_t worst = 0;
+        for (int i = 0; i < 5; i++) {
+            struct ktimer t;
+            ktimer_init(&t, record_fire, NULL);
+            __atomic_store_n(&fired_count, 0, __ATOMIC_SEQ_CST);
+            uint64_t deadline = timer_ticks() + one_ms;
+            ktimer_arm(&t, deadline);
+            SPIN_UNTIL(__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST), 50);
+            ktimer_cancel(&t);
+            if (!__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST)) {
+                missed = 1;
+                continue;
+            }
+            if (fired_at < deadline) {
+                early = 1;
+            } else if (fired_at - deadline > worst) {
+                worst = fired_at - deadline;
+            }
+        }
+        TEST_ASSERT("ktimer: 1 ms timer fires", !missed);
+        TEST_ASSERT("ktimer: never before its deadline", !early);
+        TEST_ASSERT("ktimer: within 1 ms of its deadline", worst < one_ms);
+    }
+
+    // Timers fire in deadline order, whatever order they were armed in.
+    {
+        struct ktimer a;
+        struct ktimer b;
+        struct ktimer c;
+        ktimer_init(&a, log_fire, (void *)3);
+        ktimer_init(&b, log_fire, (void *)1);
+        ktimer_init(&c, log_fire, (void *)2);
+        __atomic_store_n(&fire_log_len, 0, __ATOMIC_SEQ_CST);
+        uint64_t now = timer_ticks();
+        ktimer_arm(&a, now + 3 * one_ms);
+        ktimer_arm(&b, now + 1 * one_ms);
+        ktimer_arm(&c, now + 2 * one_ms);
+        SPIN_UNTIL(__atomic_load_n(&fire_log_len, __ATOMIC_SEQ_CST) >= 3, 50);
+        TEST_ASSERT_EQ("ktimer: earliest deadline first", fire_log[0], 1);
+        TEST_ASSERT_EQ("ktimer: middle deadline second", fire_log[1], 2);
+        TEST_ASSERT_EQ("ktimer: latest deadline last", fire_log[2], 3);
+    }
+
+    // Equal deadlines fire in the order they were armed.
+    {
+        struct ktimer a;
+        struct ktimer b;
+        ktimer_init(&a, log_fire, (void *)1);
+        ktimer_init(&b, log_fire, (void *)2);
+        __atomic_store_n(&fire_log_len, 0, __ATOMIC_SEQ_CST);
+        uint64_t deadline = timer_ticks() + one_ms;
+        ktimer_arm(&a, deadline);
+        ktimer_arm(&b, deadline);
+        SPIN_UNTIL(__atomic_load_n(&fire_log_len, __ATOMIC_SEQ_CST) >= 2, 50);
+        TEST_ASSERT("ktimer: equal deadlines fire in arming order",
+                    fire_log_len == 2 && fire_log[0] == 1 && fire_log[1] == 2);
+    }
+
+    // A cancelled timer never fires; cancelling an idle timer reports it was not queued.
+    {
+        struct ktimer t;
+        ktimer_init(&t, record_fire, NULL);
+        __atomic_store_n(&fired_count, 0, __ATOMIC_SEQ_CST);
+        ktimer_arm(&t, timer_ticks() + 5 * one_ms);
+        TEST_ASSERT_EQ("ktimer: cancel reports a queued timer", ktimer_cancel(&t), 1);
+        TEST_ASSERT("ktimer: not pending after cancel", !ktimer_pending(&t));
+        sched_sleep_ms(15);
+        TEST_ASSERT_EQ("ktimer: cancelled timer did not fire", fired_count, 0);
+        TEST_ASSERT_EQ("ktimer: second cancel finds nothing", ktimer_cancel(&t), 0);
+    }
+
+    // Re-arming moves the deadline instead of queueing the timer twice.
+    {
+        struct ktimer t;
+        ktimer_init(&t, record_fire, NULL);
+        __atomic_store_n(&fired_count, 0, __ATOMIC_SEQ_CST);
+        uint64_t start = timer_ticks();
+        ktimer_arm(&t, start + 100 * one_ms);
+        ktimer_arm(&t, start + one_ms);
+        SPIN_UNTIL(__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST), 50);
+        TEST_ASSERT("ktimer: re-armed timer fires at the new deadline",
+                    fired_count == 1 && fired_at - start < 50 * one_ms);
+        sched_sleep_ms(120);
+        TEST_ASSERT_EQ("ktimer: re-armed timer fires once", fired_count, 1);
+        TEST_ASSERT("ktimer: not pending once fired", !ktimer_pending(&t));
+    }
+
+    // A callback can re-arm its own timer.
+    {
+        ktimer_init(&periodic_timer, periodic_fire, NULL);
+        __atomic_store_n(&periodic_runs, 0, __ATOMIC_SEQ_CST);
+        ktimer_arm(&periodic_timer, timer_ticks() + one_ms);
+        SPIN_UNTIL(__atomic_load_n(&periodic_runs, __ATOMIC_SEQ_CST) >= 5, 200);
+        TEST_ASSERT_EQ("ktimer: self re-arming callback ran 5 times", periodic_runs, 5);
+        TEST_ASSERT("ktimer: self re-arming timer stopped", !ktimer_pending(&periodic_timer));
+    }
+
+    // A deadline already past fires at once.
+    {
+        struct ktimer t;
+        ktimer_init(&t, record_fire, NULL);
+        __atomic_store_n(&fired_count, 0, __ATOMIC_SEQ_CST);
+        ktimer_arm(&t, timer_ticks() - 1);
+        SPIN_UNTIL(__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST), 1);
+        TEST_ASSERT_EQ("ktimer: past deadline fires at once", fired_count, 1);
+    }
+
+    // Cancel waits out a callback that is running on another core.
+    {
+        int other = other_online_core();
+        if (other < 0) {
+            TEST_SKIP("ktimer: no second core online", 2);
+        } else {
+            ktimer_init(&slow_timer, slow_fire, NULL);
+            __atomic_store_n(&slow_started, 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&slow_finished, 0, __ATOMIC_SEQ_CST);
+            struct kthread *k = kthread_create(arm_slow_timer, NULL, other);
+            if (k) {
+                kthread_join(k);
+            }
+            SPIN_UNTIL(__atomic_load_n(&slow_started, __ATOMIC_SEQ_CST), 200);
+            TEST_ASSERT("ktimer: callback started on the other core", slow_started);
+            ktimer_cancel(&slow_timer);
+            TEST_ASSERT("ktimer: cancel returned after the callback finished",
+                        __atomic_load_n(&slow_finished, __ATOMIC_SEQ_CST));
+        }
+    }
+
+    // Task sleeps and wait-queue timeouts ride the timers, so they end near their deadline.
+    {
+        uint64_t worst = 0;
+        for (int i = 0; i < 5; i++) {
+            uint64_t start = timer_ticks();
+            sched_sleep_ms(1);
+            uint64_t took = timer_ticks() - start;
+            worst = took > worst ? took : worst;
+        }
+        TEST_ASSERT("ktimer: 1 ms task sleep ends within 2 ms", worst < 2 * one_ms);
+
+        struct wait_queue wq = WAIT_QUEUE_INIT;
+        uint64_t start = timer_ticks();
+        int ret = wq_wait_event_timeout(&wq, 0, 2);
+        uint64_t took = timer_ticks() - start;
+        TEST_ASSERT("ktimer: 2 ms wait timeout ends within 3 ms",
+                    ret == -ETIMEDOUT && took < 3 * one_ms);
+    }
+
+    TEST_SUITE_END("Kernel Timers");
 }
 
 static int seen_arg_value;

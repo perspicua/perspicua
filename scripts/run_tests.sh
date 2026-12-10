@@ -82,6 +82,7 @@ KERNEL_SUITES=(
     "RWSEM-MultiTask:48"
     "Spinlock-MultiTask:3"
     "TTY:16"
+    "Kernel Timers:21"
     "Kernel Threads:22"
     "Signals:54"
 )

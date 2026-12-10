@@ -1,5 +1,5 @@
 /*
- * timer.c - Driver for the ARM Generic Timer and system ticks.
+ * timer.c - Driver for the ARM Generic Timer: the system tick and the kernel-timer deadline.
  */
 
 #include "core/timer.h"
@@ -14,6 +14,7 @@
 #include "arch/irq.h"
 
 #include "build_info.h"
+#include "core/ktimer.h"
 #include "core/lock.h"
 #include "devicetree/fdt.h"
 #include "driver/device.h"
@@ -37,6 +38,16 @@ static inline unsigned long read_cntpct(void)
 uint64_t timer_ticks(void)
 {
     return read_cntpct();
+}
+
+uint64_t timer_ms_to_ticks(uint64_t ms)
+{
+    // The inverse of timer_get_system_time, so a tick count from here reads back as ms.
+    uint64_t per_ms = read_cntfrq() / 1000;
+    if (per_ms != 0 && ms > KTIMER_NEVER / per_ms) {
+        return KTIMER_NEVER;
+    }
+    return ms * per_ms;
 }
 
 uint64_t timer_ticks_to_ms(uint64_t ticks)
@@ -104,40 +115,77 @@ static void qa7_timer_routing_init(void)
     qa7_timer_irq_ctrl = (volatile unsigned int *)(vbase + QA7_CORE_TIMER_IRQCNTL);
 }
 
-static void timer_interrupt_reset(void)
+#define TIMER_TICK_HZ 100
+
+static uint64_t timer_tick_period;
+
+// Absolute counter value of each core's next tick; 0 until that core's timer is running.
+static uint64_t timer_next_tick[CPU_MAX_CORES];
+
+void timer_reprogram(void)
 {
-    unsigned int freq = read_cntfrq();
-    asm volatile("msr cntp_tval_el0, %0" : : "r"(freq / 100));
+    int cpu = cpu_id();
+    if (timer_next_tick[cpu] == 0) {
+        return;
+    }
+
+    uint64_t next = timer_next_tick[cpu];
+    uint64_t first_timer = ktimer_next_deadline();
+    if (first_timer < next) {
+        next = first_timer;
+    }
+
+    asm volatile("msr cntp_cval_el0, %0" : : "r"(next));
+    asm volatile("isb");
 }
 
 static irq_result_t timer_irq_handler(void *ctx)
 {
     (void)ctx;
-    timer_interrupt_reset();
+    int cpu = cpu_id();
+    uint64_t now = read_cntpct();
+    irq_result_t res = IRQ_HANDLED;
 
-    return IRQ_HANDLED_RESCHED;
+    if (now >= timer_next_tick[cpu]) {
+        // Stepped from the last tick, not from now, so a late handler does not delay every tick
+        // after it; ticks missed altogether are skipped rather than replayed.
+        do {
+            timer_next_tick[cpu] += timer_tick_period;
+        } while (timer_next_tick[cpu] <= now);
+        res = IRQ_HANDLED_RESCHED;
+    }
+
+    ktimer_run_expired(now);
+
+    // Before the EOI: the line stays asserted until the compare value is in the future.
+    timer_reprogram();
+    return res;
 }
 
 void timer_interrupt_init(void)
 {
     int core = cpu_id();
+    unsigned int freq = read_cntfrq();
 
     if (core == 0) {
         qa7_timer_routing_init();
+        timer_tick_period = freq / TIMER_TICK_HZ;
     }
 
     mmio_write(&qa7_timer_irq_ctrl[core], 1 << 1);
 
-    unsigned int freq = read_cntfrq();
+    unsigned long flags = irq_save();
+    timer_next_tick[core] = read_cntpct() + timer_tick_period;
+    timer_reprogram();
+    irq_restore(flags);
 
-    asm volatile("msr cntp_tval_el0, %0" : : "r"(freq / 100));
     asm volatile("msr cntp_ctl_el0, %0" : : "r"(1));
 
     if (core == 0) {
         if (request_irq(GIC_TIMER_IRQ, timer_irq_handler, NULL, "timer") != 0) {
             PANIC("timer: the timer interrupt line is already claimed");
         }
-        pr_info("timer: generic timer: %u Hz, tick = 100 Hz (10ms)\n", freq);
+        pr_info("timer: generic timer: %u Hz, tick = %d Hz\n", freq, TIMER_TICK_HZ);
     }
 }
 

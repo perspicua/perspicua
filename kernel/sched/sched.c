@@ -14,6 +14,7 @@
 
 #include "arch/irq.h"
 
+#include "core/ktimer.h"
 #include "core/lock.h"
 #include "core/lockdep.h"
 #include "core/signals.h"
@@ -43,10 +44,6 @@ static struct task *sched_idle[CPU_MAX_CORES];
 static struct task *sched_rq_head[CPU_MAX_CORES];
 static struct task *sched_rq_tail[CPU_MAX_CORES];
 static spinlock_t sched_rq_lock[CPU_MAX_CORES] = {[0 ... CPU_MAX_CORES - 1] = SPINLOCK_INIT};
-
-// Global sleep queue (ordered by wake_time).
-static struct task *sched_sleep_head;
-static spinlock_t sched_sleep_lock = SPINLOCK_INIT;
 
 // Per-core state tracking.
 static struct task *sched_cleanup[CPU_MAX_CORES];
@@ -152,9 +149,24 @@ static void init_task_stack_context(struct task *t, unsigned char *stack, unsign
     t->context.x20 = (unsigned long)arg;
 }
 
+// A BLOCKED task's deadline: the sleep or wait it is in ends, unless a wakeup got there first.
+static void sleep_timer_fire(void *arg)
+{
+    struct task *t = (struct task *)arg;
+
+    enum sched_task_state expected = SCHED_TASK_BLOCKED;
+    if (__atomic_compare_exchange_n(&t->state, &expected, SCHED_TASK_READY, 0, __ATOMIC_SEQ_CST,
+                                    __ATOMIC_SEQ_CST)) {
+        sched_enqueue(cpu_id(), t);
+        // Preempts what runs here, the idle task included, so the sleeper runs now, not next tick.
+        sched_current_task()->need_resched = 1;
+    }
+}
+
 // Every task, after it is zeroed.
 static void task_init_common(struct task *t)
 {
+    ktimer_init(&t->sleep_timer, sleep_timer_fire, t);
     t->pinned_cpu = SCHED_ANY_CPU;
 }
 
@@ -216,86 +228,16 @@ static struct task *rq_dequeue(int cpu, int allow_pid0)
     return NULL;
 }
 
-// Removes a task from the sleep queue if present. Caller holds sched_sleep_lock.
-static void sleep_unlink_locked(struct task *t)
-{
-    if (sched_sleep_head == t) {
-        sched_sleep_head = t->sleep_next;
-        t->sleep_next = NULL;
-        return;
-    }
-
-    struct task *scan = sched_sleep_head;
-    while (scan && scan->sleep_next != t) {
-        scan = scan->sleep_next;
-    }
-    if (scan) {
-        scan->sleep_next = t->sleep_next;
-        t->sleep_next = NULL;
-    }
-}
-
-// Removes a task from the sleep queue, taking the lock itself.
+// Unarms a task's timed wakeup, if armed; on return its callback is not running.
 static void sleep_dequeue(struct task *t)
 {
-    unsigned long flags = spin_lock_irqsave(&sched_sleep_lock);
-    sleep_unlink_locked(t);
-    spin_unlock_irqrestore(&sched_sleep_lock, flags);
+    ktimer_cancel(&t->sleep_timer);
 }
 
+// Arms a task's timed wakeup for wake_time (ms); re-arming moves it.
 static void sleep_enqueue(struct task *t, unsigned long wake_time)
 {
-    unsigned long flags = spin_lock_irqsave(&sched_sleep_lock);
-
-    // A task woken early stays queued until its wake_time: a second insert would loop the list.
-    sleep_unlink_locked(t);
-
-    // Written under the lock, after the unlink, so a linked entry's key never changes.
-    t->wake_time = wake_time;
-
-    if (!sched_sleep_head || (long)(t->wake_time - sched_sleep_head->wake_time) < 0) {
-        t->sleep_next = sched_sleep_head;
-        sched_sleep_head = t;
-        spin_unlock_irqrestore(&sched_sleep_lock, flags);
-        return;
-    }
-
-    struct task *curr = sched_sleep_head;
-    while (curr->sleep_next && (long)(t->wake_time - curr->sleep_next->wake_time) >= 0) {
-        curr = curr->sleep_next;
-    }
-
-    t->sleep_next = curr->sleep_next;
-    curr->sleep_next = t;
-
-    spin_unlock_irqrestore(&sched_sleep_lock, flags);
-}
-
-// Returns expired tasks to ready queues.
-static void sleep_drain(int cpu)
-{
-    unsigned long now = timer_get_system_time();
-    unsigned long flags = spin_lock_irqsave(&sched_sleep_lock);
-
-    while (sched_sleep_head && (long)(now - sched_sleep_head->wake_time) >= 0) {
-        struct task *w = sched_sleep_head;
-        sched_sleep_head = w->sleep_next;
-        w->sleep_next = NULL;
-
-        // Under the lock, which cleanup_dead_task takes before freeing w.
-        enum sched_task_state expected = SCHED_TASK_BLOCKED;
-        int won = __atomic_compare_exchange_n(&w->state, &expected, SCHED_TASK_READY, 0,
-                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-        spin_unlock_irqrestore(&sched_sleep_lock, flags);
-
-        if (won) {
-            rq_enqueue(cpu, w);
-        }
-
-        flags = spin_lock_irqsave(&sched_sleep_lock);
-    }
-
-    spin_unlock_irqrestore(&sched_sleep_lock, flags);
+    ktimer_arm(&t->sleep_timer, timer_ms_to_ticks(wake_time));
 }
 
 static void idle_entry(void)
@@ -350,7 +292,7 @@ static void cleanup_dead_task(int cpu)
         PANIC("sched: t->stack corrupted before cleanup_dead_task");
     }
 
-    // Last line of defence: the sleep queue must not outlive the task.
+    // Last line of defence: a timed wakeup must not outlive the task.
     sleep_dequeue(dead);
 
 #ifdef CONFIG_TESTS
@@ -643,7 +585,7 @@ void sched_unblock(struct task *t)
     enum sched_task_state expected = SCHED_TASK_BLOCKED;
     if (__atomic_compare_exchange_n(&t->state, &expected, SCHED_TASK_READY, 0, __ATOMIC_SEQ_CST,
                                     __ATOMIC_SEQ_CST)) {
-        // A timed sleep leaves the task queued, where sleep_drain could re-ready or walk it later.
+        // Left armed, the deadline would ready the task again in some later, unrelated block.
         sleep_dequeue(t);
         rq_enqueue(cpu_id(), t);
     }
@@ -677,18 +619,7 @@ struct task *sched_current_task(void)
 #ifdef CONFIG_TESTS
 int sched_test_in_sleep_queue(const struct task *t)
 {
-    unsigned long flags = spin_lock_irqsave(&sched_sleep_lock);
-    int found = 0;
-
-    for (struct task *scan = sched_sleep_head; scan; scan = scan->sleep_next) {
-        if (scan == t) {
-            found = 1;
-            break;
-        }
-    }
-
-    spin_unlock_irqrestore(&sched_sleep_lock, flags);
-    return found;
+    return ktimer_pending(&t->sleep_timer);
 }
 
 int sched_test_in_run_queue(const struct task *t)
@@ -796,7 +727,6 @@ void sched_schedule(void)
     release_prev_task(cpu);
 
     cleanup_dead_task(cpu);
-    sleep_drain(cpu);
     sched_check_bss_canaries();
 
     struct task *prev = sched_current_task();

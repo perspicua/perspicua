@@ -9,6 +9,7 @@
 
 #include "arch/cpu.h"
 
+#include "core/ktimer.h"
 #include "mm/pmm.h"
 
 // Peak use measured ~11 KB, an IRQ inside a filesystem syscall; the total is a power of two.
@@ -76,12 +77,12 @@ struct task {
     struct cpu_context context;
     unsigned long ttbr0;
     enum sched_task_state state;
-    unsigned long wake_time;
     unsigned long id;
     uint32_t pid;
     unsigned char *stack;
     struct task *rq_next;
-    struct task *sleep_next;
+    // Readies a BLOCKED task at its sleep or wait deadline.
+    struct ktimer sleep_timer;
     int skip_signals;
     volatile int on_core;
     // The only core whose run queue takes the task, or SCHED_ANY_CPU.
@@ -135,7 +136,7 @@ int sched_task_set_blocked(struct task *t);
 int sched_task_set_stopped(struct task *t);
 int sched_task_is_idle(const struct task *t);
 
-// Wakes a BLOCKED task at deadline (ms) unless something wakes it first.
+// Wakes a BLOCKED task at deadline (ms) unless something wakes it first. Armed on this core.
 void sched_timeout_arm(struct task *t, unsigned long deadline);
 void sched_timeout_cancel(struct task *t);
 void sched_exit_current(void) __attribute__((noreturn));
@@ -152,7 +153,7 @@ void sched_task_start(void);
 extern void switch_context(struct cpu_context *prev, struct cpu_context *next);
 
 #ifdef CONFIG_TESTS
-// True while a task is linked in the timed sleep queue.
+// True while a task's timed wakeup is armed.
 int sched_test_in_sleep_queue(const struct task *t);
 
 // True while a task is linked in any CPU run queue.
