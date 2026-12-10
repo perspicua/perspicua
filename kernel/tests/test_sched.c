@@ -282,7 +282,7 @@ static void task_race_unblocker(void)
     sched_unblock(t);
 }
 
-#define TEST_SGI 1
+#define TEST_SGI 8 // past the ones core/ipi.h names
 
 static volatile int resched_sgi_hits = 0;
 static volatile int competitor_done = 0;

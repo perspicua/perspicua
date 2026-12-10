@@ -29,16 +29,35 @@ static volatile unsigned int *gic_c_pmr = NULL;
 volatile unsigned int *gic_c_iar = NULL;
 volatile unsigned int *gic_c_eoir = NULL;
 
-void gic_send_panic_ipi(void)
+// GICD_SGIR's target filter: the listed cores, every core but the sender, or the sender alone.
+#define SGIR_LISTED (0b00 << 24)
+#define SGIR_OTHERS (0b01 << 24)
+#define SGIR_SELF   (0b10 << 24)
+
+// SGIs are banked per core, and whether they come up enabled is the implementation's choice.
+#define GIC_SGI_MASK 0xFFFF
+
+static void send_sgi(unsigned int target, unsigned int sgi)
 {
-    // Target filter 0b01: all cores except self
-    mmio_write(gic_d_sgir, (0b01 << 24) | 0);
+    // A panic can come before the distributor is mapped.
+    if (gic_d_sgir) {
+        mmio_write(gic_d_sgir, target | (sgi & 0xF));
+    }
+}
+
+void gic_send_sgi(int cpu, unsigned int sgi)
+{
+    send_sgi(SGIR_LISTED | (1u << (16 + cpu)), sgi);
+}
+
+void gic_send_sgi_others(unsigned int sgi)
+{
+    send_sgi(SGIR_OTHERS, sgi);
 }
 
 void gic_send_sgi_self(unsigned int sgi)
 {
-    // Target filter 0b10: only the requesting core
-    mmio_write(gic_d_sgir, (0b10 << 24) | (sgi & 0xF));
+    send_sgi(SGIR_SELF, sgi);
 }
 
 static int gic_probe(struct device *dev)
@@ -64,8 +83,8 @@ static int gic_probe(struct device *dev)
 
     mmio_write(gic_d_ctlr, 1);
 
-    // The physical timer's PPI, at top priority.
-    mmio_write(&gic_d_isenablern[GIC_TIMER_IRQ / 32], (1 << (GIC_TIMER_IRQ % 32)));
+    // This core's SGIs and the physical timer's PPI, the timer at top priority.
+    mmio_write(&gic_d_isenablern[0], GIC_SGI_MASK | (1 << GIC_TIMER_IRQ));
     mmio_write8(&gic_d_ipriorityr[GIC_TIMER_IRQ], 0);
 
     // The CPU interface forwards every priority level.
@@ -119,5 +138,5 @@ void gic_secondary_init(void)
 {
     mmio_write(gic_c_ctlr, 1);
     mmio_write(gic_c_pmr, 0xFF);
-    mmio_write(&gic_d_isenablern[GIC_TIMER_IRQ / 32], (1 << (GIC_TIMER_IRQ % 32)));
+    mmio_write(&gic_d_isenablern[0], GIC_SGI_MASK | (1 << GIC_TIMER_IRQ));
 }
