@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include "fs/vfs.h"
 
+// 4 MB, file and device pages together. Soft: pinned and dirty pages are never evicted.
+#define PAGECACHE_MAX_PAGES 1024
+
 void pagecache_init(void);
 
 /*
@@ -52,6 +55,15 @@ void pagecache_invalidate(struct vfs_vnode *node);
 void pagecache_discard(void *fs_ops, void *file_id);
 
 /*
+ * pagecache_truncate - Fits a file's cached pages to a new length, without writing any back.
+ *
+ * Pages wholly past length are dropped, and the bytes past length in the page it falls in
+ * are zeroed. Pages before it keep their contents, dirty or not. Safe under the
+ * filesystem's lock, since it starts no writeback.
+ */
+void pagecache_truncate(struct vfs_vnode *node, size_t length);
+
+/*
  * pagecache_drop_page - Removes one page without writing it back, if nothing
  * has it pinned. For a page whose write failed: the caller was told those
  * bytes did not land, so the next read must come from the disk.
@@ -64,5 +76,32 @@ void pagecache_drop_page(struct vfs_vnode *node, size_t page_index);
  * through the freed one.
  */
 void pagecache_forget_vnode(struct vfs_vnode *node);
+
+/*
+ * Device pages: a block device's blocks, cached a page at a time beside file pages, for a
+ * filesystem's own structures and for raw device access. Writes reach the device before
+ * they return and update any cached copy, so the device always has the newest bytes and
+ * reading it directly is never stale. Both calls fail with -EIO for a range that leaves
+ * the device.
+ */
+struct block_device;
+
+int pagecache_read_blocks(struct block_device *dev, void *buffer, size_t start_block,
+                          size_t num_blocks);
+
+int pagecache_write_blocks(struct block_device *dev, const void *buffer, size_t start_block,
+                           size_t num_blocks);
+
+// Drops every cached page of dev, so the next read of each block reaches the device.
+void pagecache_drop_device(struct block_device *dev);
+
+#ifdef CONFIG_TESTS
+// Called by a device read between its device access and its cache fill; NULL when unset.
+extern void (*pagecache_test_before_fill)(struct block_device *dev, size_t first_block);
+
+// Device pages read from a device since boot, and how many of dev's are cached now.
+extern unsigned long pagecache_test_device_fills;
+size_t pagecache_test_device_pages(struct block_device *dev);
+#endif
 
 #endif // PERSPICUA_FS_PAGECACHE_H

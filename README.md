@@ -54,7 +54,8 @@ This describes what exists today. For planned work see
 **Filesystems**
 - VFS core with an ops table per node and path resolution through mounts
 - FAT32 (on-disk root, with long names), devfs, procfs, pipes
-- Page cache for file data; block cache in the sd/block drivers
+- One page cache for file data and for the FAT and directory sectors under it;
+  every block request is range-checked against its device
 
 **Drivers**
 - UART, GIC, GPIO, mailbox, SD card (4-bit bus, multi-block transfers) and
