@@ -157,6 +157,11 @@ Scheduling and processes
   earlier of the 100 Hz tick and the first deadline and runs callbacks with
   IRQs masked. Kernel threads (sched/kthread.h) take an argument, can be
   pinned to a core, and are stopped and joined through a handle.
+  The hung-task detector (sched/hung_task.h) is a kernel thread that wakes once
+  a second. It reports a task that has spent 10 s in an uninterruptible wait
+  with no timeout, with its backtrace, and a core whose tick count stopped
+  moving. Every check pets the hardware watchdog, so if the detector itself
+  stops for 10 s the board resets.
   A process owns an address space, a file-descriptor table, and signal state;
   exec loads an ELF, exit tears the process down. Signals are POSIX-style,
   including job-control stops (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) and SIGCONT;
@@ -189,6 +194,12 @@ Drivers and interrupts
   the tty (the tty registers callbacks with it). The framebuffer
   stack is fb (mailbox-allocated surface) -> graphics (primitives) -> fb_console
   (an 8x8-font text console).
+  The BCM2711 PM block's watchdog (driver/watchdog.h) is armed only when the
+  boot command line (cmdline.txt, or QEMU's -append) contains watchdog=on.
+  Before a deliberate reset the kernel writes why into a record at physical
+  0x7f000 (core/reboot.h), and the next boot prints it. With
+  CONFIG_KDB_ON_PANIC off, a panic resets through the watchdog instead of
+  halting.
 
 The user/kernel boundary
   Userspace talks to the kernel only through the syscall numbers and struct

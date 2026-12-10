@@ -230,7 +230,7 @@ card is mounted (CARD below):
     just build
     CARD=/mnt                         # or /Volumes/PERSPICUA, ...
     cd pi4-boot
-    cp config.txt start4.elf fixup4.dat bcm2711-rpi-4-b.dtb kernel8.img $CARD/
+    cp config.txt cmdline.txt start4.elf fixup4.dat bcm2711-rpi-4-b.dtb kernel8.img $CARD/
     cd ..
     mkdir -p $CARD/bin
     cp build/user/*.elf $CARD/bin/
@@ -252,6 +252,39 @@ BOOTING
   2. Insert the card and power the Pi.
   3. The boot log scrolls past, ending in "Perspicua Shell" and a
      `perspicua:/$` prompt.
+
+--------------------------------------------------------------------------------
+THE WATCHDOG AND WHAT SURVIVES A RESET
+--------------------------------------------------------------------------------
+cmdline.txt holds the kernel's command line. With watchdog=on in it the kernel
+arms the PM block's watchdog, and a kernel that stops for 10 s resets the
+board. Each boot prints why the last one ended:
+
+    reboot: boot 2; the last one ended in: kernel panic
+
+That reason is kept in RAM below the kernel, at physical 0x7f000. The reset
+probe measures whether such a page survives a watchdog reset on a real board.
+Build it, copy kernel8.img to the card as above, and boot with the console
+open:
+
+    just crash-test watchdog          # builds into build-crash/, checks QEMU
+    cp build-crash/kernel/kernel8.img $CARD/
+
+The board resets about once a second, and each boot prints a block from
+"reset-probe: report from boot N" to "reset-probe: end of report from boot
+N". The block from boot 2 onwards is the measurement; boot 1 follows power-on
+and shows every page lost. Power the board off to stop it, and copy the
+normal kernel8.img back afterwards.
+
+  Page        Where                                     QEMU 10.1.5   Pi 4B
+  0x0007f800  the reboot record page, below the kernel  kept          not measured
+  0x00040000  low memory, under the kernel              kept          not measured
+  0x10000000  RAM at 256 MB                             kept          not measured
+  0x30000000  RAM at 768 MB                             kept          not measured
+  PM_RSTS     read at boot after a watchdog reset       0x00001000    not measured
+
+The kernel never writes PM_RSTS: the firmware reads part of it as the
+partition to boot from.
 
 --------------------------------------------------------------------------------
 TROUBLESHOOTING
@@ -277,6 +310,12 @@ TROUBLESHOOTING
   The console drops, and the boot log starts late, after a power cycle
       The ESP32 is powered from the Pi's 5V pin, so it reboots with the Pi.
       Expected; give it its own USB cable if you need those first lines.
+
+  The Pi resets every 10 seconds, with "the watchdog fired" at each boot
+      The kernel stopped petting the watchdog: a core or the hung-task
+      detector is stuck. Remove watchdog=on from cmdline.txt to keep the
+      board up while you look, and check that kernel8.img is not the reset
+      probe's.
 
   The Pi resets repeatedly, or never boots, with the reset wire attached
       The reset output's polarity is wrong and it is holding RUN low. Unplug

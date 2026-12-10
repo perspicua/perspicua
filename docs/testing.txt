@@ -58,8 +58,12 @@ RUNNING THE TESTS
   just crash-test [kind] Build a crash-test kernel into build-crash/ with
                          deliberate crash injection (default kind: stack), boot
                          headless in QEMU, and assert expected panic output via
-                         scripts/run_crash_test.sh. The other kind, ubsan, shifts
-                         out of range in a CONFIG_UBSAN kernel.
+                         scripts/run_crash_test.sh. The kind ubsan shifts
+                         out of range in a CONFIG_UBSAN kernel. The kind
+                         watchdog runs the reset probe: every boot reports
+                         which RAM pages kept the last boot's pattern, then
+                         hangs until the watchdog resets the board; the test
+                         checks the second boot's report.
 
 Override configuration the same way as a normal build, e.g.:
   just cmake_args="-DCONFIG_SMP=OFF -DCONFIG_LOCKDEP=OFF" test
