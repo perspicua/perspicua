@@ -144,9 +144,9 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         writer.
         The FAT32 audit: lookup calls open_track; revalidate runs on every read
         and, after any entry-changing operation (every write is one), re-walks
-        the parent directory and rewrites the vnode; eviction's writeback branch
-        (pagecache.c) is never reached while FAT32 writes through, and becomes
-        live once writes are deferred; release can free a cluster chain.
+        the parent directory and rewrites the vnode; eviction never writes back
+        (item 5 removed that branch from pagecache.c); release can free a
+        cluster chain.
         The prerequisites for a split: (a) a spinlock for fat32_opens;
         (b) revalidate kept off the read path; (c) no writeback started while
         holding the FS lock.
@@ -182,7 +182,7 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         slab_init, the idle tasks) still PANICs, before userspace exists. A CoW
         allocation failure SIGKILLs the faulting process.
 
-   5. Unified buffer cache                                        (IMP-009, part 1)
+   5. Unified buffer cache [DONE]                                 (IMP-009, part 1)
       Effort: M-L | Unlocks: demand paging; halves cache memory
       Scope: collapse the page cache and block cache into one cache; the FS reads
         through it. Move FAT-table and directory reads off raw read_blocks and
@@ -201,6 +201,21 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         content before it becomes a block read; on-disk data is untrusted input.
         Once this lands, split fat32_lock into an rwsem, with prerequisites
         (a) to (c) from item 2's note. This item handles (c) itself.
+        As built: the page cache holds both kinds of page, keyed by (owner ops,
+        owner id, page index), where a device page is 4 KB of a block device's
+        blocks. FAT and directory sectors are read through device pages; file
+        data goes straight from the device into the file's page; every write
+        goes through to the device and updates any cached device page, so a
+        device page is never dirty. Mounting drops the device's pages. The
+        block layer checks every request in block_device_register's wrapper,
+        so the SD driver's own -EINVAL check is now a second line. The chain
+        cache is a cursor (last cluster index reached, and its cluster) kept
+        per open file in fat32_opens rather than per vnode, so a truncate
+        through one vnode resets it for every vnode of the file. Prerequisite
+        (c): eviction takes only clean, unpinned pages and never writes back,
+        and truncate uses pagecache_truncate, which drops and zeroes without
+        writeback. pagecache_writeback, pagecache_sync and pagecache_invalidate
+        still write back, and must not be called under fat32_lock.
 
    6. VFS inode / dentry cache with refcounted vnodes, and a mount object
       Effort: M-L | Unlocks: hardlinks, safe rename, stable inode identity, perf
@@ -874,7 +889,8 @@ nowhere to mount; 7; 8; the rest of 9. Item 2 is folded into item 1.
         here. This item was "COW and reclaim refinements"; its demand-zero
         pages and stack growth are item 3's, which leaves reclaim, and the
         victim policy item 3 makes necessary. The page cache is capped at
-        PAGECACHE_MAX_PAGES, 1024 pages (4 MB), whatever the board's RAM.
+        PAGECACHE_MAX_PAGES, 1024 pages (4 MB) of file and device pages
+        together, whatever the board's RAM.
         This file plans no swap, so reclaim means dropping clean cache pages,
         and past that the only thing left to free is a process.
 
