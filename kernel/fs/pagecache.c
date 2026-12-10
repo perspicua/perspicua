@@ -62,6 +62,7 @@ static unsigned long device_write_gen;
 
 #ifdef CONFIG_TESTS
 void (*pagecache_test_before_fill)(struct block_device *dev, size_t first_block);
+unsigned long pagecache_test_device_fills;
 #endif
 
 static size_t key_hash(void *owner_ops, void *owner_id, size_t page_index)
@@ -463,6 +464,7 @@ static int fill_device_page(struct block_device *dev, size_t page_index, size_t 
         return res;
     }
 #ifdef CONFIG_TESTS
+    __atomic_fetch_add(&pagecache_test_device_fills, 1, __ATOMIC_RELAXED);
     if (pagecache_test_before_fill) {
         pagecache_test_before_fill(dev, first);
     }
@@ -570,3 +572,16 @@ void pagecache_drop_device(struct block_device *dev)
 
     free_chain(doomed);
 }
+
+#ifdef CONFIG_TESTS
+size_t pagecache_test_device_pages(struct block_device *dev)
+{
+    size_t pages = 0;
+    unsigned long flags = spin_lock_irqsave(&pagecache_lock);
+    for (struct page_cache_entry *e = lru_head; e; e = e->lru_next) {
+        pages += e->owner_ops == DEVICE_OWNER && e->owner_id == dev;
+    }
+    spin_unlock_irqrestore(&pagecache_lock, flags);
+    return pages;
+}
+#endif

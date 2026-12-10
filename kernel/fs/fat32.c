@@ -225,6 +225,28 @@ typedef enum fat32_walk_action (*fat32_dir_walk_cb)(struct fat32_dir_entry *entr
 static int fat32_dir_walk(uint32_t parent_cluster, int grow_chain, fat32_dir_walk_cb cb, void *ctx);
 
 /*
+ * The three ways this driver reaches the disk. FAT and directory sectors are read through
+ * the page cache's device pages. File contents are read straight from the device: the
+ * file's own page in the page cache is what caches them, and a second copy would only
+ * double the memory. Every write goes through to the device and updates any cached device
+ * page, so the device always has the newest bytes and neither read path is ever stale.
+ */
+static int meta_read(void *buffer, uint32_t lba, uint32_t count)
+{
+    return pagecache_read_blocks(current_fs.dev, buffer, lba, count);
+}
+
+static int data_read(void *buffer, uint32_t lba, uint32_t count)
+{
+    return current_fs.dev->read_blocks(current_fs.dev, buffer, lba, count);
+}
+
+static int disk_write(const void *buffer, uint32_t lba, uint32_t count)
+{
+    return pagecache_write_blocks(current_fs.dev, buffer, lba, count);
+}
+
+/*
  * cluster_valid - True for a cluster the data area can actually address.
  *
  * Cluster numbers come from directory entries and the FAT itself, so they are
@@ -268,7 +290,7 @@ static uint32_t get_next_cluster(uint32_t cluster)
     uint32_t fat_offset = cluster % 128;
     uint32_t fat_buffer[128];
 
-    if (current_fs.dev->read_blocks(current_fs.dev, &fat_buffer, fat_sector, 1) != 0) {
+    if (meta_read(&fat_buffer, fat_sector, 1) != 0) {
         return FAT32_CLUSTER_IOERR;
     }
 
@@ -295,13 +317,13 @@ static int set_fat_entry(uint32_t cluster, uint32_t value)
         uint32_t fat_sector =
             current_fs.fat_lba_start + (i * current_fs.sectors_per_fat) + fat_sector_offset;
 
-        if (current_fs.dev->read_blocks(current_fs.dev, fat_buffer, fat_sector, 1) != 0) {
+        if (meta_read(fat_buffer, fat_sector, 1) != 0) {
             return -EIO;
         }
 
         fat_buffer[fat_offset] = value & FAT32_CLUSTER_MASK;
 
-        if (current_fs.dev->write_blocks(current_fs.dev, fat_buffer, fat_sector, 1) != 0) {
+        if (disk_write(fat_buffer, fat_sector, 1) != 0) {
             return -EIO;
         }
     }
@@ -344,7 +366,7 @@ static uint32_t find_free_cluster(void)
         uint32_t fat_offset = cluster % 128;
 
         if (fat_sector != last_sector) {
-            if (current_fs.dev->read_blocks(current_fs.dev, fat_buffer, fat_sector, 1) != 0) {
+            if (meta_read(fat_buffer, fat_sector, 1) != 0) {
                 return 0;
             }
             last_sector = fat_sector;
@@ -387,12 +409,12 @@ static int set_fat_entries(uint32_t a, uint32_t a_value, uint32_t b, uint32_t b_
     uint32_t fat_buffer[128];
     for (uint32_t i = 0; i < current_fs.num_fats; i++) {
         uint32_t fat_sector = current_fs.fat_lba_start + (i * current_fs.sectors_per_fat) + a / 128;
-        if (current_fs.dev->read_blocks(current_fs.dev, fat_buffer, fat_sector, 1) != 0) {
+        if (meta_read(fat_buffer, fat_sector, 1) != 0) {
             return -EIO;
         }
         fat_buffer[a % 128] = a_value & FAT32_CLUSTER_MASK;
         fat_buffer[b % 128] = b_value & FAT32_CLUSTER_MASK;
-        if (current_fs.dev->write_blocks(current_fs.dev, fat_buffer, fat_sector, 1) != 0) {
+        if (disk_write(fat_buffer, fat_sector, 1) != 0) {
             return -EIO;
         }
     }
@@ -418,11 +440,11 @@ static int zero_cluster_from(uint32_t cluster, uint32_t from)
     uint32_t base = cluster_to_lba(cluster);
     for (uint32_t s = from / 512; s < current_fs.sectors_per_cluster; s++) {
         uint32_t keep = s == from / 512 ? from % 512 : 0;
-        if (keep && current_fs.dev->read_blocks(current_fs.dev, sector, base + s, 1) != 0) {
+        if (keep && data_read(sector, base + s, 1) != 0) {
             return -EIO;
         }
         memset(sector + keep, 0, sizeof(sector) - keep);
-        if (current_fs.dev->write_blocks(current_fs.dev, sector, base + s, 1) != 0) {
+        if (disk_write(sector, base + s, 1) != 0) {
             return -EIO;
         }
     }
@@ -780,7 +802,7 @@ static int fat32_read_page(struct vfs_vnode *node, size_t page_index, void *page
 
     uint8_t *dst = page_buffer;
     for (int i = 0; i < n; i++) {
-        int rerr = current_fs.dev->read_blocks(current_fs.dev, dst, runs[i].lba, runs[i].count);
+        int rerr = data_read(dst, runs[i].lba, runs[i].count);
         if (rerr != 0) {
             return rerr < 0 ? rerr : -EIO;
         }
@@ -852,7 +874,7 @@ static int fat32_write_page(struct vfs_vnode *node, size_t page_index, void *pag
     for (int i = 0; i < n; i++) {
         // Only the page's last sector can be partial, and it keeps the disk's bytes past valid_bytes.
         uint32_t whole = (tail && i == n - 1) ? runs[i].count - 1 : runs[i].count;
-        if (whole && current_fs.dev->write_blocks(current_fs.dev, src, runs[i].lba, whole) != 0) {
+        if (whole && disk_write(src, runs[i].lba, whole) != 0) {
             return -EIO;
         }
         src += whole * 512;
@@ -860,11 +882,11 @@ static int fat32_write_page(struct vfs_vnode *node, size_t page_index, void *pag
         if (whole < runs[i].count) {
             uint8_t sector[512];
             uint32_t lba = runs[i].lba + whole;
-            if (current_fs.dev->read_blocks(current_fs.dev, sector, lba, 1) != 0) {
+            if (data_read(sector, lba, 1) != 0) {
                 memset(sector, 0, sizeof(sector));
             }
             memcpy(sector, src, tail);
-            if (current_fs.dev->write_blocks(current_fs.dev, sector, lba, 1) != 0) {
+            if (disk_write(sector, lba, 1) != 0) {
                 return -EIO;
             }
         }
@@ -1141,11 +1163,11 @@ static int fat32_put_slot(const struct fat32_dir_slot *slot, const struct fat32_
 {
     struct fat32_dir_entry sector[16];
 
-    if (current_fs.dev->read_blocks(current_fs.dev, sector, slot->lba, 1) != 0) {
+    if (meta_read(sector, slot->lba, 1) != 0) {
         return -EIO;
     }
     sector[slot->index] = *entry;
-    if (current_fs.dev->write_blocks(current_fs.dev, sector, slot->lba, 1) != 0) {
+    if (disk_write(sector, slot->lba, 1) != 0) {
         return -EIO;
     }
     return 0;
@@ -1174,11 +1196,11 @@ static int fat32_clear_lfn_slots(const struct fat32_dir_pos *pos,
         }
 
         struct fat32_dir_entry sector[16];
-        if (current_fs.dev->read_blocks(current_fs.dev, sector, slot->lba, 1) != 0) {
+        if (meta_read(sector, slot->lba, 1) != 0) {
             return -EIO;
         }
         sector[slot->index].name[0] = 0xE5;
-        if (current_fs.dev->write_blocks(current_fs.dev, sector, slot->lba, 1) != 0) {
+        if (disk_write(sector, slot->lba, 1) != 0) {
             return -EIO;
         }
     }
@@ -1653,7 +1675,7 @@ static int fat32_dir_walk(uint32_t parent_cluster, int grow_chain, fat32_dir_wal
 
         uint32_t lba = cluster_to_lba(cluster);
         for (int s = 0; s < (int)current_fs.sectors_per_cluster; s++) {
-            if (current_fs.dev->read_blocks(current_fs.dev, &dirs, lba + s, 1) != 0) {
+            if (meta_read(&dirs, lba + s, 1) != 0) {
                 return -EIO;
             }
             for (int i = 0; i < 16; i++, ordinal++) {
@@ -1693,7 +1715,7 @@ static int fat32_dir_walk(uint32_t parent_cluster, int grow_chain, fat32_dir_wal
                 enum fat32_walk_action action = cb(&dirs[i], &pos, ctx_, &out_err, &dirty);
 
                 if (dirty) {
-                    if (current_fs.dev->write_blocks(current_fs.dev, &dirs, lba + s, 1) != 0) {
+                    if (disk_write(&dirs, lba + s, 1) != 0) {
                         return -EIO;
                     }
                 }
@@ -1831,7 +1853,7 @@ static int fat32_vfs_readdir(struct vfs_file *file, void *buffer, size_t count)
         for (uint32_t s = start_sector;
              s < current_fs.sectors_per_cluster && entries_read < (int)max_entries; s++) {
             uint32_t lba = cluster_to_lba(cluster) + s;
-            if (current_fs.dev->read_blocks(current_fs.dev, &dirs, lba, 1) != 0) {
+            if (meta_read(&dirs, lba, 1) != 0) {
                 return -EIO;
             }
 
@@ -2071,7 +2093,7 @@ static int fat32_mkdir(struct vfs_vnode *parent, const char *name)
     sector[1].cluster_high = dotdot >> 16;
     sector[1].cluster_low = dotdot & 0xFFFF;
 
-    if (current_fs.dev->write_blocks(current_fs.dev, sector, cluster_to_lba(new_cluster), 1) != 0) {
+    if (disk_write(sector, cluster_to_lba(new_cluster), 1) != 0) {
         fat32_free_cluster_chain(new_cluster);
         return -EIO;
     }
@@ -2133,7 +2155,7 @@ static int fat32_set_dotdot(uint32_t dir_cluster, uint32_t parent_cluster)
     struct fat32_dir_entry sector[16];
     uint32_t lba = cluster_to_lba(dir_cluster);
 
-    if (current_fs.dev->read_blocks(current_fs.dev, sector, lba, 1) != 0) {
+    if (meta_read(sector, lba, 1) != 0) {
         return -EIO;
     }
     if (sector[1].name[0] != '.' || sector[1].name[1] != '.') {
@@ -2143,7 +2165,7 @@ static int fat32_set_dotdot(uint32_t dir_cluster, uint32_t parent_cluster)
     uint32_t dotdot = dotdot_cluster(parent_cluster);
     sector[1].cluster_high = (uint16_t)(dotdot >> 16);
     sector[1].cluster_low = (uint16_t)(dotdot & 0xFFFF);
-    return current_fs.dev->write_blocks(current_fs.dev, sector, lba, 1) != 0 ? -EIO : 0;
+    return disk_write(sector, lba, 1) != 0 ? -EIO : 0;
 }
 
 static int fat32_rename(struct vfs_vnode *old_parent, const char *old_name,
@@ -2191,14 +2213,14 @@ static int fat32_rename(struct vfs_vnode *old_parent, const char *old_name,
         // The source takes over the target's entry, name and all, so there is
         // no moment at which the target name is missing and no slot to find.
         struct fat32_dir_entry sector[16];
-        if (current_fs.dev->read_blocks(current_fs.dev, sector, target.slot.lba, 1) != 0) {
+        if (meta_read(sector, target.slot.lba, 1) != 0) {
             return -EIO;
         }
         struct fat32_dir_entry taken = ctx.entry;
         memcpy(taken.name, target.entry.name, sizeof(taken.name));
         memcpy(taken.ext, target.entry.ext, sizeof(taken.ext));
         sector[target.slot.index] = taken;
-        if (current_fs.dev->write_blocks(current_fs.dev, sector, target.slot.lba, 1) != 0) {
+        if (disk_write(sector, target.slot.lba, 1) != 0) {
             return -EIO;
         }
 
@@ -2225,22 +2247,22 @@ static int fat32_rename(struct vfs_vnode *old_parent, const char *old_name,
      * the insert above may have grown or rewritten the directory.
      */
     struct fat32_dir_entry dirs[16];
-    if (current_fs.dev->read_blocks(current_fs.dev, &dirs, ctx.slot.lba, 1) != 0) {
+    if (meta_read(&dirs, ctx.slot.lba, 1) != 0) {
         return -EIO;
     }
     dirs[ctx.slot.index].name[0] = 0xE5;
-    if (current_fs.dev->write_blocks(current_fs.dev, &dirs, ctx.slot.lba, 1) != 0) {
+    if (disk_write(&dirs, ctx.slot.lba, 1) != 0) {
         return -EIO;
     }
 
     // The old name's LFN entries spell the old name and must go with it.
     for (int k = 0; k < ctx.lfn_count; k++) {
         struct fat32_dir_entry sector[16];
-        if (current_fs.dev->read_blocks(current_fs.dev, sector, ctx.lfn_slots[k].lba, 1) != 0) {
+        if (meta_read(sector, ctx.lfn_slots[k].lba, 1) != 0) {
             return -EIO;
         }
         sector[ctx.lfn_slots[k].index].name[0] = 0xE5;
-        if (current_fs.dev->write_blocks(current_fs.dev, sector, ctx.lfn_slots[k].lba, 1) != 0) {
+        if (disk_write(sector, ctx.lfn_slots[k].lba, 1) != 0) {
             return -EIO;
         }
     }
@@ -2709,6 +2731,9 @@ static int fat32_geometry_from_bpb(const struct fat32_bpb *bpb, uint32_t partiti
  */
 static int fat32_read_volume(struct block_device *dev, struct fat32_fs *out)
 {
+    // A volume read before, or since changed under the cache, must not be served from it.
+    pagecache_drop_device(dev);
+
     uint8_t sector0[512];
     if (dev->read_blocks(dev, sector0, 0, 1) != 0) {
         return -EIO;
@@ -2762,7 +2787,7 @@ int fat32_test_dotdot(struct vfs_vnode *dir, uint32_t *out)
 
     kmutex_lock(&fat32_lock);
     uint32_t lba = cluster_to_lba((uint32_t)(uintptr_t)dir->internal_info);
-    int r = current_fs.dev->read_blocks(current_fs.dev, sector, lba, 1);
+    int r = meta_read(sector, lba, 1);
     kmutex_unlock(&fat32_lock);
 
     if (r != 0) {

@@ -86,6 +86,10 @@ void pagecache_drop_device(struct block_device *dev);
 #ifdef CONFIG_TESTS
 // Called by a device read between its device access and its cache fill; NULL when unset.
 extern void (*pagecache_test_before_fill)(struct block_device *dev, size_t first_block);
+
+// Device pages read from a device since boot, and how many of dev's are cached now.
+extern unsigned long pagecache_test_device_fills;
+size_t pagecache_test_device_pages(struct block_device *dev);
 #endif
 
 #endif // PERSPICUA_FS_PAGECACHE_H
