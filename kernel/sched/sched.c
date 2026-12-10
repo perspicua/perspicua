@@ -158,8 +158,12 @@ static void sleep_timer_fire(void *arg)
     if (__atomic_compare_exchange_n(&t->state, &expected, SCHED_TASK_READY, 0, __ATOMIC_SEQ_CST,
                                     __ATOMIC_SEQ_CST)) {
         sched_enqueue(cpu_id(), t);
-        // Preempts what runs here, the idle task included, so the sleeper runs now, not next tick.
-        sched_current_task()->need_resched = 1;
+
+        // An idle core switches to the sleeper now; a busy one keeps its slice until the tick.
+        struct task *running = sched_current_task();
+        if (running == sched_idle[cpu_id()]) {
+            running->need_resched = 1;
+        }
     }
 }
 
@@ -365,9 +369,16 @@ void sched_secondary_init(void)
     PANIC("sched_secondary_init: sched_schedule() returned unexpectedly");
 }
 
+// A core is online once it has its idle task.
+static int cpu_online(int cpu)
+{
+    return cpu >= 0 && cpu < CPU_MAX_CORES && sched_idle[cpu] != NULL;
+}
+
 static struct task *create_kernel_task(unsigned long entry, void *arg, int cpu)
 {
-    if (cpu != SCHED_ANY_CPU && (cpu < 0 || cpu >= CPU_MAX_CORES)) {
+    // A task pinned to a core that never runs would wait in its queue forever.
+    if (cpu != SCHED_ANY_CPU && !cpu_online(cpu)) {
         return NULL;
     }
 
@@ -503,7 +514,14 @@ void sched_exit_current(void)
 
 unsigned long sched_deadline(unsigned long ms)
 {
-    return timer_get_system_time() + (ms < SCHED_SLEEP_MAX_MS ? ms : SCHED_SLEEP_MAX_MS);
+    if (ms > SCHED_SLEEP_MAX_MS) {
+        ms = SCHED_SLEEP_MAX_MS;
+    }
+
+    // The current millisecond has partly passed, so counting from it would end the wait early.
+    unsigned long round_up = ms > 0 ? 1 : 0;
+
+    return timer_get_system_time() + ms + round_up;
 }
 
 void sched_sleep_ms(unsigned long ms)

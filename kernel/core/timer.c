@@ -42,7 +42,6 @@ uint64_t timer_ticks(void)
 
 uint64_t timer_ms_to_ticks(uint64_t ms)
 {
-    // The inverse of timer_get_system_time, so a tick count from here reads back as ms.
     uint64_t per_ms = read_cntfrq() / 1000;
     if (per_ms != 0 && ms > KTIMER_NEVER / per_ms) {
         return KTIMER_NEVER;

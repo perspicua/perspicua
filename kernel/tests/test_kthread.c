@@ -93,10 +93,12 @@ static void slow_fire(void *arg)
     __atomic_store_n(&slow_finished, 1, __ATOMIC_SEQ_CST);
 }
 
+// Arms the slow timer on this thread's core, then stays out of the way until stopped.
 static int arm_slow_timer(void *arg)
 {
     (void)arg;
     ktimer_arm(&slow_timer, timer_ticks() + timer_ms_to_ticks(1));
+    kthread_sleep_ms(10000);
     return 0;
 }
 
@@ -150,6 +152,9 @@ void test_ktimer(void)
         TEST_ASSERT_EQ("ktimer: earliest deadline first", fire_log[0], 1);
         TEST_ASSERT_EQ("ktimer: middle deadline second", fire_log[1], 2);
         TEST_ASSERT_EQ("ktimer: latest deadline last", fire_log[2], 3);
+        ktimer_cancel(&a);
+        ktimer_cancel(&b);
+        ktimer_cancel(&c);
     }
 
     // Equal deadlines fire in the order they were armed.
@@ -165,6 +170,8 @@ void test_ktimer(void)
         SPIN_UNTIL(__atomic_load_n(&fire_log_len, __ATOMIC_SEQ_CST) >= 2, 50);
         TEST_ASSERT("ktimer: equal deadlines fire in arming order",
                     fire_log_len == 2 && fire_log[0] == 1 && fire_log[1] == 2);
+        ktimer_cancel(&a);
+        ktimer_cancel(&b);
     }
 
     // A cancelled timer never fires; cancelling an idle timer reports it was not queued.
@@ -194,6 +201,7 @@ void test_ktimer(void)
         sched_sleep_ms(120);
         TEST_ASSERT_EQ("ktimer: re-armed timer fires once", fired_count, 1);
         TEST_ASSERT("ktimer: not pending once fired", !ktimer_pending(&t));
+        ktimer_cancel(&t);
     }
 
     // A callback can re-arm its own timer.
@@ -204,6 +212,7 @@ void test_ktimer(void)
         SPIN_UNTIL(__atomic_load_n(&periodic_runs, __ATOMIC_SEQ_CST) >= 5, 200);
         TEST_ASSERT_EQ("ktimer: self re-arming callback ran 5 times", periodic_runs, 5);
         TEST_ASSERT("ktimer: self re-arming timer stopped", !ktimer_pending(&periodic_timer));
+        ktimer_cancel(&periodic_timer);
     }
 
     // A deadline already past fires at once.
@@ -211,49 +220,59 @@ void test_ktimer(void)
         struct ktimer t;
         ktimer_init(&t, record_fire, NULL);
         __atomic_store_n(&fired_count, 0, __ATOMIC_SEQ_CST);
-        ktimer_arm(&t, timer_ticks() - 1);
-        SPIN_UNTIL(__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST), 1);
-        TEST_ASSERT_EQ("ktimer: past deadline fires at once", fired_count, 1);
+        uint64_t deadline_armed_at = timer_ticks();
+        ktimer_arm(&t, deadline_armed_at - 1);
+        SPIN_UNTIL(__atomic_load_n(&fired_count, __ATOMIC_SEQ_CST), 50);
+        TEST_ASSERT("ktimer: past deadline fires at once",
+                    fired_count == 1 && fired_at - deadline_armed_at < one_ms);
+        ktimer_cancel(&t);
     }
 
-    // Cancel waits out a callback that is running on another core.
+    // Cancel waits out a callback that is running on another core. This task spins rather than
+    // blocks, so it stays on its own core while the 5 ms callback runs on the other one.
     {
         int other = other_online_core();
-        if (other < 0) {
-            TEST_SKIP("ktimer: no second core online", 2);
-        } else {
+        struct kthread *k = NULL;
+        if (other >= 0) {
             ktimer_init(&slow_timer, slow_fire, NULL);
             __atomic_store_n(&slow_started, 0, __ATOMIC_SEQ_CST);
             __atomic_store_n(&slow_finished, 0, __ATOMIC_SEQ_CST);
-            struct kthread *k = kthread_create(arm_slow_timer, NULL, other);
-            if (k) {
-                kthread_join(k);
-            }
+            k = kthread_create(arm_slow_timer, NULL, other);
+        }
+        if (!k) {
+            TEST_SKIP("ktimer: no second core to run a callback on", 2);
+        } else {
             SPIN_UNTIL(__atomic_load_n(&slow_started, __ATOMIC_SEQ_CST), 200);
             TEST_ASSERT("ktimer: callback started on the other core", slow_started);
             ktimer_cancel(&slow_timer);
             TEST_ASSERT("ktimer: cancel returned after the callback finished",
                         __atomic_load_n(&slow_finished, __ATOMIC_SEQ_CST));
+            kthread_stop(k);
+            kthread_join(k);
         }
     }
 
-    // Task sleeps and wait-queue timeouts ride the timers, so they end near their deadline.
+    // Task sleeps and wait-queue timeouts ride the timers: never shorter than asked, and over
+    // within about a millisecond of it rather than at the next tick.
     {
-        uint64_t worst = 0;
+        uint64_t shortest = KTIMER_NEVER;
+        uint64_t longest = 0;
         for (int i = 0; i < 5; i++) {
             uint64_t start = timer_ticks();
             sched_sleep_ms(1);
             uint64_t took = timer_ticks() - start;
-            worst = took > worst ? took : worst;
+            shortest = took < shortest ? took : shortest;
+            longest = took > longest ? took : longest;
         }
-        TEST_ASSERT("ktimer: 1 ms task sleep ends within 2 ms", worst < 2 * one_ms);
+        TEST_ASSERT("ktimer: 1 ms task sleep lasts 1 to 3 ms",
+                    shortest >= one_ms && longest < 3 * one_ms);
 
         struct wait_queue wq = WAIT_QUEUE_INIT;
         uint64_t start = timer_ticks();
         int ret = wq_wait_event_timeout(&wq, 0, 2);
         uint64_t took = timer_ticks() - start;
-        TEST_ASSERT("ktimer: 2 ms wait timeout ends within 3 ms",
-                    ret == -ETIMEDOUT && took < 3 * one_ms);
+        TEST_ASSERT("ktimer: 2 ms wait timeout lasts 2 to 4 ms",
+                    ret == -ETIMEDOUT && took >= 2 * one_ms && took < 4 * one_ms);
     }
 
     TEST_SUITE_END("Kernel Timers");
@@ -358,20 +377,40 @@ void test_kthread(void)
         }
     }
 
-    // A pinned thread runs only on its core, even when woken from another one.
-    for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
-        if (!core_online(cpu)) {
-            TEST_SKIP("kthread: core offline", 2);
-            continue;
+    // One pinned thread per online core, all at once: each runs only on its core, even when
+    // woken from another one. An offline core is refused.
+    {
+        struct kthread *pinned[CPU_MAX_CORES] = {NULL};
+        int online = 0;
+        int created = 0;
+        int offline = -1;
+        for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
+            if (!core_online(cpu)) {
+                offline = cpu;
+                continue;
+            }
+            online++;
+            pinned[cpu] = kthread_create(pinned_worker, (void *)(uintptr_t)cpu, cpu);
+            created += pinned[cpu] != NULL;
         }
-        struct kthread *k = kthread_create(pinned_worker, (void *)(uintptr_t)cpu, cpu);
-        TEST_ASSERT("kthread: create pinned", k != NULL);
-        if (k) {
-            sched_sleep_ms(30);
-            kthread_stop(k);
-            TEST_ASSERT_EQ("kthread: pinned thread never left its core", kthread_join(k), 0);
+
+        sched_sleep_ms(30);
+
+        int strays = 0;
+        for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
+            if (pinned[cpu]) {
+                kthread_stop(pinned[cpu]);
+                strays += kthread_join(pinned[cpu]);
+            }
+        }
+        TEST_ASSERT_EQ("kthread: a pinned thread started on every online core", created, online);
+        TEST_ASSERT_EQ("kthread: pinned threads never left their core", strays, 0);
+
+        if (offline < 0) {
+            TEST_SKIP("kthread: every core is online", 1);
         } else {
-            TEST_SKIP("kthread: no pinned thread", 1);
+            TEST_ASSERT("kthread: offline core refused",
+                        kthread_create(double_arg, NULL, offline) == NULL);
         }
     }
 
@@ -406,13 +445,13 @@ void test_kthread(void)
         TEST_ASSERT_EQ("kthread: join after exit", k ? kthread_join(k) : -1, 99);
     }
 
-    // A stop that lands before the thread first runs is still seen.
+    // A stop is seen however early it lands: before the thread first runs, or while it sleeps.
     {
         struct kthread *k = kthread_create(stop_aware, NULL, KTHREAD_ANY_CPU);
         if (k) {
             kthread_stop(k);
         }
-        TEST_ASSERT_EQ("kthread: stop before first run", k ? kthread_join(k) : -1, 7);
+        TEST_ASSERT_EQ("kthread: an early stop is seen", k ? kthread_join(k) : -1, 7);
     }
 
     TEST_SUITE_END("Kernel Threads");

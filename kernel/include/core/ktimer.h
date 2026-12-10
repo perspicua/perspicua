@@ -30,11 +30,14 @@ struct ktimer {
 void ktimer_init(struct ktimer *t, ktimer_fn_t fn, void *arg);
 
 // Queues t on this core for deadline, moving it if it was queued already. A deadline that
-// has passed fires at once.
+// has passed fires at once. One armer at a time: two cores arming t together can queue it
+// twice. A callback that re-arms its own timer must pick a deadline in the future, or it
+// runs again in the same interrupt, forever.
 void ktimer_arm(struct ktimer *t, uint64_t deadline);
 
 // Unqueues t. On return its callback is not running on another core, so t may be freed;
-// a callback may cancel its own timer. Returns 1 if t was queued.
+// a callback may cancel its own timer. Never call it holding a lock the callback takes: it
+// would wait on the callback forever. Returns 1 if t was queued.
 int ktimer_cancel(struct ktimer *t);
 
 int ktimer_pending(const struct ktimer *t);

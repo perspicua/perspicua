@@ -149,8 +149,9 @@ int ktimer_run_expired(uint64_t now)
     spin_lock(&q->lock);
     while (q->head && q->head->deadline <= now) {
         struct ktimer *t = q->head;
-        queue_unlink_locked(q, t);
+        // Marked running before it is unlinked: a cancel that sees it unqueued must see this too.
         __atomic_store_n(&q->running, t, __ATOMIC_RELEASE);
+        queue_unlink_locked(q, t);
         spin_unlock(&q->lock);
 
         // t may be re-armed, or freed once running is cleared: nothing reads it after this.

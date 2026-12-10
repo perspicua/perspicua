@@ -12,7 +12,8 @@
 struct kthread;
 
 // Runs fn(arg) on a new kernel thread, kept on cpu unless that is KTHREAD_ANY_CPU. The handle
-// belongs to the caller until kthread_join; NULL if cpu is out of range or memory is short.
+// belongs to the caller until kthread_join; NULL if cpu is not an online core or memory is
+// short.
 struct kthread *kthread_create(int (*fn)(void *arg), void *arg, int cpu);
 
 // Asks k to stop: kthread_should_stop turns true in it and its kthread_sleep_ms returns.

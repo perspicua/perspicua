@@ -393,16 +393,21 @@ ahead of the lifetime work it helps debug; 10; 11; 6; 16 (on top of 5); 15; 7.
         (cntp_cval), so a late handler no longer delays every tick after it.
         Every task carries a sleep_timer, which replaced the global sleep queue
         and its drain in sched_schedule: sleeps and wait-queue timeouts end
-        within a millisecond instead of at the next tick. Their deadlines are
-        still in ms, converted at the timer by timer_ms_to_ticks.
+        within about a millisecond after their deadline, never before it,
+        instead of at the next tick. Their deadlines are still in ms, rounded
+        up by sched_deadline and converted at the timer by timer_ms_to_ticks.
         Kernel threads (sched/kthread.h) are joined exactly once, and the
         handle is reference counted so it outlives the task. kthread_stop
         wakes only kthread_sleep_ms; a thread blocked anywhere else sees the
-        stop when that wait ends. A pinned thread is queued on its own core
-        whoever wakes it, but an idle core notices a wakeup only at its next
-        interrupt until item 14's reschedule IPI. Kernel tasks (pid 0) are
-        never stolen by another core's balancing, pinned or not. The tests are
-        the Kernel Timers and Kernel Threads suites.
+        stop when that wait ends. kthread_create refuses a core that is not
+        online. A pinned thread is queued on its own core whoever wakes it,
+        but an idle core notices a wakeup from another core only at its next
+        interrupt until item 14's reschedule IPI. A sleep's timer switches to
+        the sleeper at once only if its core is idle; a busy core keeps its
+        slice until the tick. Kernel tasks (pid 0) are
+        never stolen by another core's balancing, but a wakeup queues an
+        unpinned one on the waker's core. The tests are the Kernel Timers and
+        Kernel Threads suites.
 
   14. IPI layer and the reschedule IPI
       Effort: S | Unlocks: prompt cross-core wakeups; tickless idle; supervisor
