@@ -62,7 +62,7 @@ void gpio_set_pull(unsigned int pin, unsigned int pull)
     unsigned int bit_offset = (pin % 16) * 2;
     unsigned int current_val = gpio_gppupdn0[reg_index];
 
-    current_val &= ~(0b11 << bit_offset);
+    current_val &= ~(0b11U << bit_offset);
     current_val |= (pull & 0b11) << bit_offset;
 
     gpio_gppupdn0[reg_index] = current_val;
