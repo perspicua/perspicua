@@ -11,8 +11,6 @@
 
 #include "string.h"
 
-#include "arch/cpu.h"
-
 #include "core/completion.h"
 #include "mm/heap.h"
 #include "panic.h"
@@ -78,7 +76,7 @@ struct kthread *kthread_create(int (*fn)(void *arg), void *arg, int cpu)
     }
     t->kthread = k;
 
-    sched_enqueue(cpu_id(), t);
+    sched_enqueue(t);
     return k;
 }
 

@@ -710,6 +710,213 @@ static void hammer_proc(int pid)
     _exit(0);
 }
 
+static void test_kmsg(void)
+{
+    printf("[ TEST ] Running kernel log tests...\n");
+
+    int fd = open("/proc/kmsg", O_RDONLY);
+    CHECK(fd >= 0);
+
+    // The log starts at the kernel's first message, from before the console was up
+    static char block[4096];
+    int n = read(fd, block, sizeof(block) - 1);
+    CHECK(n > 0);
+    char *eol = strchr(block, '\n');
+    char *first = strstr(block, "dtb: initializing");
+    CHECK(block[0] == '[' && first != NULL && first < eol);
+
+    // Read a byte at a time, the text is the same
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    int same = 1;
+    for (int i = 0; i < 600 && i < n && same; i++) {
+        char c;
+        same = read(fd, &c, 1) == 1 && c == block[i];
+    }
+    CHECK(same);
+
+    // Any offset is safe: a read from one that names no record starts at the next record's line
+    char c = 0;
+    CHECK(lseek(fd, 3L << 10, SEEK_SET) >= 0);
+    CHECK(read(fd, &c, 1) == 1 && c == '[');
+    CHECK(lseek(fd, 1L << 62, SEEK_SET) >= 0);
+    CHECK(read(fd, &c, 1) == 0);
+
+    // The whole log reads through to its end, and ends on a whole line
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    char last = 0;
+    long total = 0;
+    while ((n = read(fd, block, sizeof(block))) > 0) {
+        last = block[n - 1];
+        total += n;
+    }
+    CHECK(n == 0 && last == '\n' && total > 1000);
+    close(fd);
+}
+
+static int write_word(const char *path, const char *word)
+{
+    int fd = open(path, O_WRONLY);
+    int n = fd < 0 ? -1 : write(fd, word, strlen(word));
+    if (fd >= 0) {
+        close(fd);
+    }
+    return n == (int)strlen(word);
+}
+
+static int read_word(const char *path, char *buf, size_t size)
+{
+    int fd = open(path, O_RDONLY);
+    int n = fd < 0 ? -1 : read(fd, buf, size - 1);
+    if (fd >= 0) {
+        close(fd);
+    }
+    buf[n > 0 ? n : 0] = '\0';
+    return n;
+}
+
+// The log position now, and the text logged from there on.
+static int kmsg_mark(void)
+{
+    char c;
+    int fd = open("/proc/kmsg", O_RDONLY);
+    lseek(fd, 1L << 62, SEEK_SET);
+    read(fd, &c, 1);
+    return fd;
+}
+
+static const char *kmsg_since(int fd)
+{
+    static char text[16384];
+    int len = 0, n;
+    while ((n = read(fd, text + len, sizeof(text) - 1 - (size_t)len)) > 0) {
+        len += n;
+    }
+    text[len] = '\0';
+    close(fd);
+    return text;
+}
+
+static void test_syscall_trace(void)
+{
+    printf("[ TEST ] Running syscall trace tests...\n");
+    char buf[64], want[128];
+
+    CHECK(read_word("/proc/self/trace", buf, sizeof(buf)) == 2 && strcmp(buf, "0\n") == 0);
+    CHECK(!write_word("/proc/self/trace", "2"));
+    CHECK(!write_word("/proc/self/trace", "11"));
+    CHECK(!write_word("/proc/self/trace", "\n"));
+
+    static char long_path[300];
+    memset(long_path, 'p', sizeof(long_path) - 1);
+    long_path[0] = '/';
+
+    int log = kmsg_mark();
+    int pid = fork();
+    if (pid == 0) {
+        getppid();
+        int ok = write_word("/proc/self/trace", "1\n");
+        open("/no/such/file", O_RDONLY);
+        open(long_path, O_RDONLY);
+        rename("/no/a", "/no/b");
+        int child = fork();
+        if (child == 0) {
+            rmdir("/no/dir");
+            _exit(0);
+        }
+        waitpid(child, NULL, 0);
+        write_word("/proc/self/trace", "0\n");
+        chdir("/no/untraced");
+        _exit(ok ? child : 0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    int grandchild = WEXITSTATUS(status);
+    const char *text = kmsg_since(log);
+    CHECK(grandchild > 0);
+
+    snprintf(want, sizeof(want), "syscall: pid %d open(\"/no/such/file\", 0)\n", pid);
+    CHECK(strstr(text, want) != NULL);
+    snprintf(want, sizeof(want), "syscall: pid %d open = -2 (No such file or directory)\n", pid);
+    CHECK(strstr(text, want) != NULL);
+    snprintf(want, sizeof(want), "syscall: pid %d rename(\"/no/a\", \"/no/b\")\n", pid);
+    CHECK(strstr(text, want) != NULL);
+    CHECK(strstr(text, "ppp...\", 0)\n") != NULL);
+
+    // A child inherits the setting, and a call that never returns has no result
+    snprintf(want, sizeof(want), "syscall: pid %d rmdir(\"/no/dir\")\n", grandchild);
+    CHECK(strstr(text, want) != NULL);
+    snprintf(want, sizeof(want), "syscall: pid %d exit(0)\n", grandchild);
+    CHECK(strstr(text, want) != NULL);
+    snprintf(want, sizeof(want), "syscall: pid %d exit =", grandchild);
+    CHECK(strstr(text, want) == NULL);
+
+    // Nothing from before it was turned on, after it was turned off, or of this process
+    CHECK(strstr(text, "getppid") == NULL && strstr(text, "/no/untraced") == NULL);
+    snprintf(want, sizeof(want), "syscall: pid %d ", getpid());
+    CHECK(strstr(text, want) == NULL);
+}
+
+// A reader the log has overtaken is told once, however small its reads, then reads on.
+static void test_kmsg_gap(void)
+{
+    static const char notice[] = "(records lost: overwritten before they were read)\n[";
+
+    int log = kmsg_mark();
+    int pid = fork();
+    if (pid == 0) {
+        write_word("/proc/self/trace", "1");
+        for (int i = 0; i < 2000; i++) {
+            getppid();
+        }
+        _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+
+    int same = 1;
+    for (size_t i = 0; i < sizeof(notice) - 1 && same; i++) {
+        char c;
+        same = read(log, &c, 1) == 1 && c == notice[i];
+    }
+    CHECK(same);
+
+    // The rest of the log follows with no second notice
+    const char *text = kmsg_since(log);
+    CHECK(strstr(text, "getppid") != NULL && strstr(text, "(records lost") == NULL);
+}
+
+static void test_loglevel(void)
+{
+    printf("[ TEST ] Running log level tests...\n");
+    char buf[64], want[64];
+
+    CHECK(read_word("/proc/loglevel", buf, sizeof(buf)) > 0 && strcmp(buf, "info\n") == 0);
+    CHECK(!write_word("/proc/loglevel", "loud"));
+    CHECK(!write_word("/proc/loglevel", "debugdebug"));
+    CHECK(!write_word("/proc/version", "x"));
+
+    int log = kmsg_mark();
+    CHECK(write_word("/proc/loglevel", "debug\n"));
+    CHECK(read_word("/proc/loglevel", buf, sizeof(buf)) > 0 && strcmp(buf, "debug\n") == 0);
+    int pid = fork();
+    if (pid == 0) {
+        _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+    CHECK(write_word("/proc/loglevel", "info"));
+
+    int quiet = fork();
+    if (quiet == 0) {
+        _exit(0);
+    }
+    waitpid(quiet, NULL, 0);
+
+    const char *text = kmsg_since(log);
+    snprintf(want, sizeof(want), "DEBUG: proc: PID %d forked -> PID %d\n", getpid(), pid);
+    CHECK(strstr(text, want) != NULL);
+    char *first = strstr(text, "forked");
+    CHECK(first != NULL && strstr(first + 1, "forked") == NULL);
+}
+
 // The per-pid procfs files read a process's cwd and descriptors, even while it exits.
 static void test_procfs_pid_files(void)
 {
@@ -984,6 +1191,10 @@ int main(void)
     test_fstat();
     test_truncate();
     test_procfs();
+    test_kmsg();
+    test_syscall_trace();
+    test_kmsg_gap();
+    test_loglevel();
     test_dispatch_and_reaping();
     test_exec_limits_and_fds();
     test_bad_arguments();

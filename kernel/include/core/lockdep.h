@@ -23,6 +23,9 @@ void lockdep_release_sleep(const void *lock);
 void lockdep_assert_no_sleep_locks(const char *where);
 void lockdep_assert_preemptible(void);
 
+// name is the per-CPU variable being reached.
+void lockdep_assert_preempt_off(const char *name);
+
     #ifdef CONFIG_TESTS
 void lockdep_test_quiet(int on);
 int lockdep_test_violations(void);
@@ -54,6 +57,10 @@ static inline void lockdep_assert_no_sleep_locks(const char *where)
     (void)where;
 }
 static inline void lockdep_assert_preemptible(void) {}
+static inline void lockdep_assert_preempt_off(const char *name)
+{
+    (void)name;
+}
 
     #ifdef CONFIG_TESTS
 static inline void lockdep_test_quiet(int on)

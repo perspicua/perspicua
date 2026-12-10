@@ -27,7 +27,8 @@ SOURCE TREE
                         tty (raw input; ^C, ^\ and ^Z raise SIGINT, SIGQUIT and
                         SIGTSTP), timer, ELF loader, spinlock; the
                         sleeping locks kmutex, ksem, completion and rwsem;
-                        lockdep; and the in-kernel debugger (kdb).
+                        lockdep; the kernel log (klog) and the syscall
+                        trace in it; and the in-kernel debugger (kdb).
     mm/                 Memory management: pmm (physical page allocator), mmu
                         (page tables, map/unmap, CoW faults), heap and slab
                         (kernel allocators), asid (address-space ID pool).
@@ -140,9 +141,12 @@ Scheduling and processes
   switched out anywhere except while it holds a spinlock; a reschedule refused
   then is remembered in need_resched and served at the last unlock, the next
   interrupt exit, or the return to user mode. lockdep panics if sched_schedule
-  is ever entered with a spinlock held. Wait queues (sched/wait.h) link an entry
-  on the waiting task's stack instead, so a task is never linked into one
-  directly. A task never overwrites its own READY: going BLOCKED, STOPPED or
+  is ever entered with a spinlock held.
+  Most per-core state is declared with DEFINE_PER_CPU (core/percpu.h) and
+  reached through this_cpu() and per_cpu(), which lockdep refuses with
+  preemption on.
+  Wait queues (sched/wait.h) link an entry on the waiting task's stack, so a
+  task is never linked into one directly. A task never overwrites its own READY: going BLOCKED, STOPPED or
   DEAD is a CAS from RUNNING, so a wake that lands before the switch is kept.
   The sleeping locks are built on wait queues. lockdep tracks them per task,
   because a holder can resume on another core; it refuses a sleeping lock taken
@@ -168,6 +172,16 @@ Filesystems
   cache; block I/O flows through a block cache in the sd/block drivers. The page
   cache pins a page while a caller holds it; the block cache is write-through
   and copies blocks in and out under its lock.
+
+Kernel log
+  printk writes each message to a 64 KB ring of records (core/klog.h) before it
+  waits for the console. A record is a fixed header (timer ticks, core, type,
+  length) and a payload. /proc/kmsg and kdb's dmesg render the records as text,
+  from the first message of the boot until newer ones overwrite it.
+  /proc/loglevel sets the least important message the console shows: err, warn,
+  info or debug. /proc/<pid>/trace set to 1 records that process's system calls
+  in the same ring, as binary entry and exit records that are only turned into
+  text when read; `strace cmd` runs a command that way and prints its calls.
 
 Drivers and interrupts
   The GIC routes interrupts; drivers register handlers through a probe model

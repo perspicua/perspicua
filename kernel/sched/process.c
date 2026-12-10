@@ -90,7 +90,7 @@ static void process_clone_fds(struct process *child, struct process *parent)
 static void process_start_task(struct process *p, struct task *t)
 {
     p->main_task = t;
-    sched_enqueue(cpu_id(), t);
+    sched_enqueue(t);
 }
 
 // Each file is put outside fd_lock: the last reference may sleep in release.
@@ -914,6 +914,7 @@ int process_fork(struct exception_trap_frame *parent_tf)
     child->pgid = parent->pgid;
     child->sid = parent->sid;
     child->has_execed = 0;
+    child->trace_syscalls = __atomic_load_n(&parent->trace_syscalls, __ATOMIC_RELAXED);
     strncpy(child->name, parent->name, sizeof(child->name) - 1);
     child->name[sizeof(child->name) - 1] = '\0';
 

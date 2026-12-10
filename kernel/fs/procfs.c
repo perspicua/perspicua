@@ -18,6 +18,7 @@
 #include "arch/irq.h"
 
 #include "build_info.h"
+#include "core/klog.h"
 #include "core/lock.h"
 #include "core/timer.h"
 #include "core/tty.h"
@@ -112,6 +113,20 @@ static int procfs_copy_out(vfs_off_t *offset, void *buffer, size_t size, const c
 // Renders a whole /proc file into buf and returns its length; one consistent sample per read.
 typedef int (*procfs_generate_fn)(char *buf, int size);
 
+// Copies what a program wrote to a control file into word, less a final newline, as echo adds one.
+static int procfs_written_word(const void *buffer, size_t size, char *word, size_t cap)
+{
+    if (size > 0 && ((const char *)buffer)[size - 1] == '\n') {
+        size--;
+    }
+    if (size == 0 || size >= cap) {
+        return -EINVAL;
+    }
+    memcpy(word, buffer, size);
+    word[size] = '\0';
+    return 0;
+}
+
 static int procfs_gen_version(char *buf, int size)
 {
     int pos = 0;
@@ -159,7 +174,7 @@ static int procfs_gen_interrupts(char *buf, int size)
 
         procfs_append(buf, &pos, size, "%-4u%-7s", irq, desc->name);
         for (int i = 0; i < CPU_MAX_CORES; i++) {
-            procfs_append(buf, &pos, size, "%-13lu", desc->count[i]);
+            procfs_append(buf, &pos, size, "%-13lu", irq_get_count(irq, i));
         }
         procfs_append(buf, &pos, size, "\n");
     }
@@ -171,8 +186,9 @@ static int procfs_gen_schedstat(char *buf, int size)
     int pos = 0;
     procfs_append(buf, &pos, size, "cpu  context_switches  idle_entries\n");
     for (int i = 0; i < CPU_MAX_CORES; i++) {
-        procfs_append(buf, &pos, size, "%-5d%-18lu%-13lu\n", i,
-                      core_sched_stats[i].context_switches, core_sched_stats[i].idle_count);
+        struct sched_stats stats = sched_core_stats(i);
+        procfs_append(buf, &pos, size, "%-5d%-18lu%-13lu\n", i, stats.context_switches,
+                      stats.idle_count);
     }
     return pos;
 }
@@ -271,11 +287,44 @@ static int procfs_gen_tty(char *buf, int size)
     return pos;
 }
 
+static const char *const log_level_names[] = {
+    [KLOG_ERR] = "err",
+    [KLOG_WARN] = "warn",
+    [KLOG_INFO] = "info",
+    [KLOG_DEBUG] = "debug",
+};
+
+static int procfs_gen_loglevel(char *buf, int size)
+{
+    int pos = 0;
+    procfs_append(buf, &pos, size, "%s\n", log_level_names[klog_get_level()]);
+    return pos;
+}
+
+static int procfs_loglevel_write(struct vfs_file *file, const void *buffer, size_t size,
+                                 vfs_off_t *offset)
+{
+    (void)file;
+    (void)offset;
+    char word[8];
+    int err = procfs_written_word(buffer, size, word, sizeof(word));
+    if (err != 0) {
+        return err;
+    }
+    for (int i = KLOG_ERR; i <= KLOG_DEBUG; i++) {
+        if (strcmp(word, log_level_names[i]) == 0) {
+            klog_set_level((enum klog_level)i);
+            return (int)size;
+        }
+    }
+    return -EINVAL;
+}
+
 static int procfs_gen_stat(char *buf, int size)
 {
     uint64_t total_ctx = 0;
     for (int i = 0; i < CPU_MAX_CORES; i++) {
-        total_ctx += core_sched_stats[i].context_switches;
+        total_ctx += sched_core_stats(i).context_switches;
     }
 
     unsigned long forks = __atomic_load_n(&process_forks, __ATOMIC_RELAXED);
@@ -425,6 +474,42 @@ static int procfs_pid_cmdline_read(struct vfs_file *file, void *buffer, size_t s
     return procfs_copy_out(offset, buffer, size, buf, len);
 }
 
+static int procfs_pid_trace_read(struct vfs_file *file, void *buffer, size_t size,
+                                 vfs_off_t *offset)
+{
+    uint32_t pid = (uint32_t)(uintptr_t)file->node->internal_info;
+
+    unsigned long flags = spin_lock_irqsave(&process_table_lock);
+    struct process *p = process_slot(pid);
+    int traced = p && p->trace_syscalls;
+    spin_unlock_irqrestore(&process_table_lock, flags);
+
+    return p ? procfs_copy_out(offset, buffer, size, traced ? "1\n" : "0\n", 2) : 0;
+}
+
+static int procfs_pid_trace_write(struct vfs_file *file, const void *buffer, size_t size,
+                                  vfs_off_t *offset)
+{
+    (void)offset;
+    uint32_t pid = (uint32_t)(uintptr_t)file->node->internal_info;
+    char word[2];
+    int err = procfs_written_word(buffer, size, word, sizeof(word));
+    if (err != 0) {
+        return err;
+    }
+    if (word[0] != '0' && word[0] != '1') {
+        return -EINVAL;
+    }
+
+    unsigned long flags = spin_lock_irqsave(&process_table_lock);
+    struct process *p = process_slot(pid);
+    if (p) {
+        __atomic_store_n(&p->trace_syscalls, word[0] == '1', __ATOMIC_RELAXED);
+    }
+    spin_unlock_irqrestore(&process_table_lock, flags);
+    return p ? (int)size : -ESRCH;
+}
+
 // Locks pid's cwd and fd table under process_table_lock too, so no reaper frees the PCB; else NULL.
 static struct process *pid_lock_fds(uint32_t pid, unsigned long *flags, unsigned long *fdflags)
 {
@@ -516,24 +601,94 @@ static int procfs_pid_fd_entry_read(struct vfs_file *file, void *buffer, size_t 
     return procfs_copy_out(offset, buffer, size, path_buf, len);
 }
 
+// A /proc/kmsg offset is a log position, a bit for KMSG_GAP going first, and the bytes already read.
+#define KMSG_USED_BITS 9
+#define KMSG_GAP_BIT   (1UL << KMSG_USED_BITS)
+#define KMSG_POS_SHIFT (KMSG_USED_BITS + 1)
+#define KMSG_GAP       "(records lost: overwritten before they were read)\n"
+
+_Static_assert(sizeof(KMSG_GAP) + KLOG_LINE_MAX <= KMSG_GAP_BIT,
+               "an offset must reach any byte of a line and the notice before it");
+
+// A reader that falls behind is told so, and goes on from the oldest record left.
+static int procfs_kmsg_read(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *offset)
+{
+    (void)file;
+    struct klog_record rec;
+    char payload[KLOG_PAYLOAD_MAX];
+    char text[sizeof(KMSG_GAP) + KLOG_LINE_MAX];
+
+    uint64_t want = (uint64_t)*offset >> KMSG_POS_SHIFT;
+    uint64_t gap = (uint64_t)*offset & KMSG_GAP_BIT;
+    size_t used = (size_t)*offset & (KMSG_GAP_BIT - 1);
+
+    uint64_t pos = klog_seek(want);
+    if (pos != want) {
+        used = 0;
+        gap = want != 0 && pos == klog_seek(0) ? KMSG_GAP_BIT : 0;
+    }
+
+    uint64_t next;
+    size_t done = 0;
+    while (done < size) {
+        want = pos;
+        if (!klog_read(&pos, &next, &rec, payload, sizeof(payload))) {
+            break;
+        }
+        if (pos != want) {
+            used = 0;
+            gap = KMSG_GAP_BIT;
+        }
+
+        size_t len = gap ? sizeof(KMSG_GAP) - 1 : 0;
+        memcpy(text, KMSG_GAP, len);
+        len += klog_format(&rec, payload, text + len);
+
+        // Only a buffer too small for one line splits it, as its rest may be overwritten meanwhile.
+        size_t left = used < len ? len - used : 0;
+        if (left > size - done && done > 0) {
+            break;
+        }
+        size_t n = left < size - done ? left : size - done;
+        memcpy((char *)buffer + done, text + used, n);
+        done += n;
+        if (n < left) {
+            used += n;
+            break;
+        }
+        pos = next;
+        used = 0;
+        gap = 0;
+    }
+
+    *offset = (vfs_off_t)(pos << KMSG_POS_SHIFT | gap | used);
+    return (int)done;
+}
+
 static struct vfs_vnode_ops procfs_generated_ops = {.read = procfs_generated_read};
+static struct vfs_vnode_ops procfs_kmsg_ops = {.read = procfs_kmsg_read};
+static struct vfs_vnode_ops procfs_loglevel_ops = {.read = procfs_generated_read,
+                                                   .write = procfs_loglevel_write};
 
 // The files directly under /proc: adding one is adding a row, generator and vnode share its index.
 static const struct procfs_static_file {
     const char *name;
-    procfs_generate_fn generate;
+    procfs_generate_fn generate; // NULL for kmsg, which is read from the log's records
+    struct vfs_vnode_ops *ops;
 } procfs_static_files[] = {
-    {"version", procfs_gen_version},
-    {"uptime", procfs_gen_uptime},
-    {"meminfo", procfs_gen_meminfo},
-    {"interrupts", procfs_gen_interrupts},
-    {"schedstat", procfs_gen_schedstat},
-    {"mounts", procfs_gen_mounts},
-    {"cpuinfo", procfs_gen_cpuinfo},
-    {"stat", procfs_gen_stat},
-    {"clock", procfs_gen_clock},
-    {"fb", procfs_gen_fb},
-    {"tty", procfs_gen_tty},
+    {"version", procfs_gen_version, &procfs_generated_ops},
+    {"uptime", procfs_gen_uptime, &procfs_generated_ops},
+    {"meminfo", procfs_gen_meminfo, &procfs_generated_ops},
+    {"interrupts", procfs_gen_interrupts, &procfs_generated_ops},
+    {"schedstat", procfs_gen_schedstat, &procfs_generated_ops},
+    {"mounts", procfs_gen_mounts, &procfs_generated_ops},
+    {"cpuinfo", procfs_gen_cpuinfo, &procfs_generated_ops},
+    {"stat", procfs_gen_stat, &procfs_generated_ops},
+    {"clock", procfs_gen_clock, &procfs_generated_ops},
+    {"fb", procfs_gen_fb, &procfs_generated_ops},
+    {"tty", procfs_gen_tty, &procfs_generated_ops},
+    {"kmsg", NULL, &procfs_kmsg_ops},
+    {"loglevel", procfs_gen_loglevel, &procfs_loglevel_ops},
 };
 
 #define PROCFS_STATIC_COUNT (sizeof(procfs_static_files) / sizeof(procfs_static_files[0]))
@@ -544,7 +699,8 @@ int procfs_test_generate(size_t index, char *buf, int size)
     if (index >= PROCFS_STATIC_COUNT) {
         return -ENOENT;
     }
-    return procfs_static_files[index].generate(buf, size);
+    procfs_generate_fn generate = procfs_static_files[index].generate;
+    return generate ? generate(buf, size) : 0;
 }
 #endif
 
@@ -554,6 +710,8 @@ static struct vfs_vnode_ops procfs_pid_status_ops = {.read = procfs_pid_status_r
 static struct vfs_vnode_ops procfs_pid_maps_ops = {.read = procfs_pid_maps_read};
 static struct vfs_vnode_ops procfs_pid_cmdline_ops = {.read = procfs_pid_cmdline_read};
 static struct vfs_vnode_ops procfs_pid_cwd_ops = {.read = procfs_pid_cwd_read};
+static struct vfs_vnode_ops procfs_pid_trace_ops = {.read = procfs_pid_trace_read,
+                                                    .write = procfs_pid_trace_write};
 static struct vfs_vnode_ops procfs_pid_fd_entry_ops = {.read = procfs_pid_fd_entry_read};
 
 static int procfs_pid_fd_readdir(struct vfs_file *file, void *buffer, size_t count)
@@ -648,16 +806,31 @@ static struct vfs_vnode *procfs_pid_fd_lookup(struct vfs_vnode *dir, const char 
 static struct vfs_vnode_ops procfs_pid_fd_dir_ops = {.lookup = procfs_pid_fd_lookup,
                                                      .readdir = procfs_pid_fd_readdir};
 
+// What every /proc/<pid> holds.
+static const struct procfs_pid_file {
+    const char *name;
+    struct vfs_vnode_ops *ops;
+    enum vfs_vnode_type type;
+} procfs_pid_files[] = {
+    {"status", &procfs_pid_status_ops, VFS_VNODE_TYPE_REGULAR},
+    {"maps", &procfs_pid_maps_ops, VFS_VNODE_TYPE_REGULAR},
+    {"cmdline", &procfs_pid_cmdline_ops, VFS_VNODE_TYPE_REGULAR},
+    {"cwd", &procfs_pid_cwd_ops, VFS_VNODE_TYPE_REGULAR},
+    {"trace", &procfs_pid_trace_ops, VFS_VNODE_TYPE_REGULAR},
+    {"fd", &procfs_pid_fd_dir_ops, VFS_VNODE_TYPE_DIR},
+};
+
+#define PROCFS_PID_COUNT (sizeof(procfs_pid_files) / sizeof(procfs_pid_files[0]))
+
 static int procfs_pid_readdir(struct vfs_file *file, void *buffer, size_t count)
 {
     struct dirent *vfs_buffer = (struct dirent *)buffer;
-    const char *static_entries[] = {"status", "maps", "cmdline", "cwd", "fd"};
     size_t max_entries = count / sizeof(struct dirent);
     int entries_written = 0;
 
-    while ((size_t)entries_written < max_entries && file->offset < 5) {
+    while ((size_t)entries_written < max_entries && file->offset < (vfs_off_t)PROCFS_PID_COUNT) {
         vfs_buffer[entries_written].d_ino = file->offset + 10;
-        strcpy(vfs_buffer[entries_written].d_name, static_entries[file->offset]);
+        strcpy(vfs_buffer[entries_written].d_name, procfs_pid_files[file->offset].name);
         file->offset++;
         entries_written++;
     }
@@ -666,28 +839,20 @@ static int procfs_pid_readdir(struct vfs_file *file, void *buffer, size_t count)
 
 static struct vfs_vnode *procfs_pid_lookup(struct vfs_vnode *dir, const char *filename)
 {
-    const char *names[] = {"status", "maps", "cmdline", "cwd", "fd"};
-    struct vfs_vnode_ops *ops[] = {&procfs_pid_status_ops, &procfs_pid_maps_ops,
-                                   &procfs_pid_cmdline_ops, &procfs_pid_cwd_ops,
-                                   &procfs_pid_fd_dir_ops};
-    enum vfs_vnode_type types[] = {VFS_VNODE_TYPE_REGULAR, VFS_VNODE_TYPE_REGULAR,
-                                   VFS_VNODE_TYPE_REGULAR, VFS_VNODE_TYPE_REGULAR,
-                                   VFS_VNODE_TYPE_DIR};
-
-    for (size_t i = 0; i < 5; i++) {
-        if (strcmp(filename, names[i]) == 0) {
+    for (size_t i = 0; i < PROCFS_PID_COUNT; i++) {
+        if (strcmp(filename, procfs_pid_files[i].name) == 0) {
             struct vfs_vnode *node = (struct vfs_vnode *)slab_alloc(sizeof(struct vfs_vnode));
             if (!node) {
                 return NULL;
             }
             memset(node, 0, sizeof(struct vfs_vnode));
-            node->type = types[i];
-            node->ops = ops[i];
+            node->type = procfs_pid_files[i].type;
+            node->ops = procfs_pid_files[i].ops;
             atomic_set(&node->refcount, 1);
             node->internal_info = dir->internal_info;
             node->parent = dir;
             atomic_inc(&dir->refcount);
-            strcpy(node->name, names[i]);
+            strcpy(node->name, procfs_pid_files[i].name);
             return node;
         }
     }
@@ -826,7 +991,7 @@ void procfs_init(void)
 
         memset(node, 0, sizeof(*node));
         node->type = VFS_VNODE_TYPE_REGULAR;
-        node->ops = &procfs_generated_ops;
+        node->ops = procfs_static_files[i].ops;
         node->internal_info = (void *)(uintptr_t)procfs_static_files[i].generate;
         atomic_set(&node->refcount, 1);
         node->parent = procfs_root_vnode;
