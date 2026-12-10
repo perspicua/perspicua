@@ -18,6 +18,7 @@
 #include "arch/irq.h"
 
 #include "build_info.h"
+#include "core/klog.h"
 #include "core/lock.h"
 #include "core/timer.h"
 #include "core/tty.h"
@@ -517,12 +518,58 @@ static int procfs_pid_fd_entry_read(struct vfs_file *file, void *buffer, size_t 
     return procfs_copy_out(offset, buffer, size, path_buf, len);
 }
 
+// A /proc/kmsg offset is a log position above the bytes of that record's line already read.
+#define KMSG_LINE_BITS 9
+
+_Static_assert(KLOG_LINE_MAX <= 1 << KMSG_LINE_BITS, "an offset must reach any byte of a line");
+
+// A reader that falls behind goes on from the oldest record left; one at the end sees new records.
+static int procfs_kmsg_read(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *offset)
+{
+    (void)file;
+    struct klog_record rec;
+    char payload[KLOG_PAYLOAD_MAX];
+    char line[KLOG_LINE_MAX];
+
+    uint64_t want = (uint64_t)*offset >> KMSG_LINE_BITS;
+    size_t used = (size_t)*offset & ((1UL << KMSG_LINE_BITS) - 1);
+    uint64_t pos = klog_seek(want);
+    uint64_t next;
+    size_t done = 0;
+
+    while (done < size) {
+        int found = klog_read(&pos, &next, &rec, payload, sizeof(payload));
+        if (pos != want) {
+            used = 0;
+        }
+        if (!found) {
+            break;
+        }
+
+        size_t len = klog_format(&rec, payload, line);
+        size_t left = used < len ? len - used : 0;
+        size_t n = left < size - done ? left : size - done;
+        memcpy((char *)buffer + done, line + used, n);
+        done += n;
+        if (n < left) {
+            used += n;
+            break;
+        }
+        pos = want = next;
+        used = 0;
+    }
+
+    *offset = (vfs_off_t)(pos << KMSG_LINE_BITS | used);
+    return (int)done;
+}
+
 static struct vfs_vnode_ops procfs_generated_ops = {.read = procfs_generated_read};
+static struct vfs_vnode_ops procfs_kmsg_ops = {.read = procfs_kmsg_read};
 
 // The files directly under /proc: adding one is adding a row, generator and vnode share its index.
 static const struct procfs_static_file {
     const char *name;
-    procfs_generate_fn generate;
+    procfs_generate_fn generate; // NULL for kmsg, which is read from the log's records
 } procfs_static_files[] = {
     {"version", procfs_gen_version},
     {"uptime", procfs_gen_uptime},
@@ -535,6 +582,7 @@ static const struct procfs_static_file {
     {"clock", procfs_gen_clock},
     {"fb", procfs_gen_fb},
     {"tty", procfs_gen_tty},
+    {"kmsg", NULL},
 };
 
 #define PROCFS_STATIC_COUNT (sizeof(procfs_static_files) / sizeof(procfs_static_files[0]))
@@ -545,7 +593,8 @@ int procfs_test_generate(size_t index, char *buf, int size)
     if (index >= PROCFS_STATIC_COUNT) {
         return -ENOENT;
     }
-    return procfs_static_files[index].generate(buf, size);
+    procfs_generate_fn generate = procfs_static_files[index].generate;
+    return generate ? generate(buf, size) : 0;
 }
 #endif
 
@@ -827,7 +876,7 @@ void procfs_init(void)
 
         memset(node, 0, sizeof(*node));
         node->type = VFS_VNODE_TYPE_REGULAR;
-        node->ops = &procfs_generated_ops;
+        node->ops = procfs_static_files[i].generate ? &procfs_generated_ops : &procfs_kmsg_ops;
         node->internal_info = (void *)(uintptr_t)procfs_static_files[i].generate;
         atomic_set(&node->refcount, 1);
         node->parent = procfs_root_vnode;

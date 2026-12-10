@@ -711,6 +711,49 @@ static void hammer_proc(int pid)
 }
 
 // The per-pid procfs files read a process's cwd and descriptors, even while it exits.
+static void test_kmsg(void)
+{
+    printf("[ TEST ] Running kernel log tests...\n");
+
+    int fd = open("/proc/kmsg", O_RDONLY);
+    CHECK(fd >= 0);
+
+    // The log starts at the kernel's first message, from before the console was up
+    static char block[4096];
+    int n = read(fd, block, sizeof(block) - 1);
+    CHECK(n > 0);
+    char *eol = strchr(block, '\n');
+    char *first = strstr(block, "dtb: initializing");
+    CHECK(block[0] == '[' && first != NULL && first < eol);
+
+    // Read a byte at a time, the text is the same
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    int same = 1;
+    for (int i = 0; i < 600 && i < n && same; i++) {
+        char c;
+        same = read(fd, &c, 1) == 1 && c == block[i];
+    }
+    CHECK(same);
+
+    // Any offset is safe: a read from one that names no record starts at the next record's line
+    char c = 0;
+    CHECK(lseek(fd, 3L << 9, SEEK_SET) >= 0);
+    CHECK(read(fd, &c, 1) == 1 && c == '[');
+    CHECK(lseek(fd, 1L << 62, SEEK_SET) >= 0);
+    CHECK(read(fd, &c, 1) == 0);
+
+    // The whole log reads through to its end, and ends on a whole line
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    char last = 0;
+    long total = 0;
+    while ((n = read(fd, block, sizeof(block))) > 0) {
+        last = block[n - 1];
+        total += n;
+    }
+    CHECK(n == 0 && last == '\n' && total > 1000);
+    close(fd);
+}
+
 static void test_procfs_pid_files(void)
 {
     printf("[ TEST ] Running /proc/<pid> cwd and fd tests...\n");
@@ -984,6 +1027,7 @@ int main(void)
     test_fstat();
     test_truncate();
     test_procfs();
+    test_kmsg();
     test_dispatch_and_reaping();
     test_exec_limits_and_fds();
     test_bad_arguments();

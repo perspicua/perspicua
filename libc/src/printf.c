@@ -16,6 +16,7 @@
 #ifdef __KERNEL__
     #include "arch/cpu.h"
     #include "arch/irq.h"
+    #include "core/klog.h"
     #include "core/lock.h"
     #include "core/timer.h"
     #include "panic.h"
@@ -575,9 +576,19 @@ int printf(const char *fmt, ...)
 #ifdef __KERNEL__
 int printk(const char *fmt, ...)
 {
+    va_list args;
+
+    // Logged before the wait for the console, which a stuck core may hold.
+    char text[KLOG_PAYLOAD_MAX + 1];
+    va_start(args, fmt);
+    int len = vsnprintf(text, sizeof(text), fmt, args);
+    va_end(args);
+    uint64_t ticks = klog_write(KLOG_TEXT, text, (size_t)len);
+
     int taken = printf_lock_take();
 
-    unsigned long ms = timer_get_system_time();
+    // The record's own time, so a console line and its copy in the log agree.
+    unsigned long ms = timer_ticks_to_ms(ticks);
     unsigned long sec = ms / 1000;
     unsigned long rem_ms = ms % 1000;
 
@@ -598,7 +609,6 @@ int printk(const char *fmt, ...)
     }
     size_t ts_len = fb.total;
 
-    va_list args;
     va_start(args, fmt);
     fmt_core(&fb, fmt, args);
     va_end(args);

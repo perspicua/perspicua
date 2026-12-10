@@ -102,9 +102,9 @@ Rationale: Phases 3+ (poll, demand paging, threads) all assume these exist. Doin
 them now avoids retrofitting correctness into ten call sites later. This is the
 single highest-leverage phase in the file.
 
-WORKING ORDER for what remains: 5 is in progress. 8 and 9 are small, touch
-other files, and make every item after them cheaper to debug, so they run
-alongside it. Then 13 and 14, which the rest of the file leans on; 17, ahead
+WORKING ORDER for what remains: 5 is in progress. 9 is small, touches other
+files, and makes every item after it cheaper to debug, so it runs alongside
+it. Then 13 and 14, which the rest of the file leans on; 17, ahead
 of the lifetime work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
 ================================================================================
 
@@ -264,22 +264,26 @@ of the lifetime work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
         and load-bearing later: once Phase 4 item 3 lands, a user copy can
         sleep for a page.
 
-   8. dmesg ring buffer                                               (V1 seed)
+   8. dmesg ring buffer [DONE]                                        (V1 seed)
       Effort: S-M | Unlocks: the boot log after the fact; the recorder's format
       Scope: an in-memory record ring exposed as /proc/kmsg or a dmesg syscall;
         symbolize the faulting PC (ELR) in the panic report.
       Done: the boot log reads back after boot, and a panic report names the
         function that faulted.
-      Note: panic.c and kdb's bt already walk frame records and resolve them
-        through gen_symtab.py's table; only ELR is printed raw. This ring is the
-        embryo of the flight recorder (vision.txt, V1): design
-        it as clock-stamped records from day one — a fixed header (timestamp,
-        cpu, event type, length) plus payload — not a bare char stream, so
-        upgrading it into the binary event ring of Phase 3 item 13 is a format
-        extension rather than a rewrite. Same rule for readers: kdb and
-        /proc/kmsg consume records, not newline scans. Keep pointers out of
-        the records and the ring header, offsets only: Phase 3 item 14 moves
-        the backing store into RAM that the next boot reads back.
+      Note: core/klog.h. This ring is the embryo of the flight recorder
+        (vision.txt, V1): each record is a fixed 16-byte header (timestamp in
+        timer ticks, cpu, event type, length) plus payload, so the binary
+        events of Phase 3 item 13 are new types rather than a rewrite. kdb's
+        dmesg and /proc/kmsg consume records, not newline scans. The ring
+        header is two byte counts, tail and head, and nothing in it is an
+        address, which a test checks by reading a ring copied elsewhere: Phase
+        3 item 14 moves the backing store into RAM that the next boot reads
+        back, and adds the magic and CRC that make it trustworthy.
+        The ring is static and 64 KB, so it holds what is printed before the
+        UART is up. It is one ring under a spinlock; the per-core rings are
+        item 13's. printk formats at the producer and cuts a record at 256
+        bytes, though the console gets the whole message. The panic report
+        itself is not recorded: panic.c writes to the UART alone.
 
    9. Hung-task / watchdog detector                                   (V1 seed)
       Effort: S-M | Unlocks: deadlocks surface instead of hanging silently; the

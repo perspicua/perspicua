@@ -14,6 +14,7 @@
 #include "arch/exception.h"
 #include "arch/irq.h"
 
+#include "core/klog.h"
 #include "core/lock.h"
 #include "core/timer.h"
 #include "driver/uart.h"
@@ -173,6 +174,7 @@ static void cmd_help(void)
              "  tasks             List processes and their tasks\n"
              "  mem               Show physical memory statistics\n"
              "  bt                Print a stack backtrace\n"
+             "  dmesg [n]         Print the kernel log, or its last n (hex) records\n"
              "  rd <addr> [n]     Hex-dump n 64-bit words at addr (default 8)\n"
              "  wr <addr> <val>   Write a 64-bit value to addr\n"
              "  continue          Exit KDB and resume (or halt if called from panic)\n"
@@ -355,6 +357,34 @@ static void cmd_bt(void)
     backtrace_print(fp, KDB_BT_FRAMES, kdb_printf);
 }
 
+static void cmd_dmesg(int argc, char **argv)
+{
+    struct klog_record rec;
+    uint64_t pos, next;
+
+    unsigned long skip = 0;
+    if (argc >= 2) {
+        unsigned long want = kdb_parse_hex(argv[1]);
+        unsigned long records = 0;
+        for (pos = klog_seek(0); klog_read(&pos, &next, &rec, NULL, 0); pos = next) {
+            records++;
+        }
+        skip = records > want ? records - want : 0;
+    }
+
+    char payload[KLOG_PAYLOAD_MAX];
+    char line[KLOG_LINE_MAX];
+    kdb_puts("\n");
+    for (pos = klog_seek(0); klog_read(&pos, &next, &rec, payload, sizeof(payload)); pos = next) {
+        if (skip > 0) {
+            skip--;
+            continue;
+        }
+        int len = (int)klog_format(&rec, payload, line);
+        kdb_printf("%.*s", len, line);
+    }
+}
+
 static void cmd_rd(int argc, char **argv)
 {
     if (argc < 2) {
@@ -428,6 +458,8 @@ static void kdb_repl(void)
             cmd_mem();
         } else if (!strcmp(argv[0], "bt")) {
             cmd_bt();
+        } else if (!strcmp(argv[0], "dmesg")) {
+            cmd_dmesg(argc, argv);
         } else if (!strcmp(argv[0], "rd")) {
             cmd_rd(argc, argv);
         } else if (!strcmp(argv[0], "wr")) {
