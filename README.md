@@ -42,6 +42,8 @@ This describes what exists today. For planned work see
 
 **Processes and scheduling**
 - Per-core runqueues, round-robin selection; sleep and wait queues
+- Per-core kernel timers that fire at their deadline, not the next tick, and
+  kernel threads that take an argument, can be pinned, stopped and joined
 - Preemptible kernel: a task can be switched out anywhere outside a spinlock
 - Sleeping locks: mutex, semaphore, completion, and reader-writer semaphore
 - `fork`, `exec` (ELF loader), `exit`, `waitpid`
