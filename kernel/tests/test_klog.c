@@ -10,6 +10,8 @@
 #include "arch/irq.h"
 
 #include "core/klog.h"
+#include "core/syscall.h"
+#include "core/syscall_trace.h"
 #include "core/timer.h"
 
 // A private ring, so that filling it does not push the boot log out of the kernel's own.
@@ -65,6 +67,137 @@ static uint32_t check_fill(const struct klog_ring *r)
         pos = next;
     }
     return expect == FILL_RECORDS ? good : 0;
+}
+
+// How many of the kernel log's records from pos on are text equal to want.
+static int count_text(uint64_t pos, const char *want)
+{
+    struct klog_record rec;
+    char payload[KLOG_PAYLOAD_MAX + 1];
+    uint64_t next;
+    int found = 0;
+    for (; klog_read(&pos, &next, &rec, payload, KLOG_PAYLOAD_MAX); pos = next) {
+        payload[rec.length] = '\0';
+        found += rec.type == KLOG_TEXT && strcmp(payload, want) == 0;
+    }
+    return found;
+}
+
+// The text of the first record of this type from pos on, after its stamp; empty if there is none.
+static const char *first_line(uint64_t pos, uint16_t type)
+{
+    static char line[KLOG_LINE_MAX + 1];
+    struct klog_record rec;
+    char payload[KLOG_PAYLOAD_MAX];
+    uint64_t next;
+    for (; klog_read(&pos, &next, &rec, payload, sizeof(payload)); pos = next) {
+        if (rec.type == type) {
+            line[klog_format(&rec, payload, line)] = '\0';
+            char *text = strstr(line, "] ");
+            return text ? text + 2 : "";
+        }
+    }
+    return "";
+}
+
+static void test_klog_levels(void)
+{
+    enum klog_level saved = klog_get_level();
+    TEST_ASSERT_EQ("level: info at boot", saved, KLOG_INFO);
+
+    uint64_t mark = klog_seek(~0UL);
+    TEST_ASSERT_EQ("level: debug is off the console at info", pr_debug("klog: level a\n"), 0);
+    TEST_ASSERT_EQ("level: debug is out of the log at info",
+                   count_text(mark, "DEBUG: klog: level a\n"), 0);
+
+    klog_set_level(KLOG_DEBUG);
+    int shown = pr_debug("klog: level b\n");
+    klog_set_level(KLOG_ERR);
+    int info = pr_info("klog: level c\n");
+    int warn = pr_warn("klog: level d\n");
+    int err = pr_err("klog: level e\n");
+    int plain = printk("klog: level f\n");
+    klog_set_level(saved);
+
+    TEST_ASSERT("level: debug shows at debug", shown > 0);
+    TEST_ASSERT_EQ("level: debug is logged at debug", count_text(mark, "DEBUG: klog: level b\n"),
+                   1);
+    TEST_ASSERT("level: err hides info and warnings", info == 0 && warn == 0);
+    TEST_ASSERT("level: err shows errors, and a plain printk", err > 0 && plain > 0);
+    TEST_ASSERT("level: what the console hid is still logged",
+                count_text(mark, "klog: level c\n") == 1
+                    && count_text(mark, "WARNING: klog: level d\n") == 1);
+}
+
+static void test_klog_syscalls(void)
+{
+    uint64_t args[6] = {1, 0x7fff0000, (uint64_t)-5, 4, 5, 6};
+
+    uint64_t mark = klog_seek(~0UL);
+    syscall_trace_enter(12, SYS_WRITE, args);
+    syscall_trace_exit(12, SYS_WRITE, 100);
+    TEST_ASSERT(
+        "trace: a call's own arguments, as numbers or addresses",
+        strcmp(first_line(mark, KLOG_SYSCALL_ENTER), "syscall: pid 12 write(1, 0x7fff0000, -5)\n")
+            == 0);
+    TEST_ASSERT("trace: a result",
+                strcmp(first_line(mark, KLOG_SYSCALL_EXIT), "syscall: pid 12 write = 100\n") == 0);
+
+    mark = klog_seek(~0UL);
+    syscall_trace_enter(12, 999, args);
+    syscall_trace_exit(12, 999, -38);
+    TEST_ASSERT("trace: a number no call has shows every register",
+                strcmp(first_line(mark, KLOG_SYSCALL_ENTER),
+                       "syscall: pid 12 syscall_999(1, 0x7fff0000, -5, 4, 5, 6)\n")
+                    == 0);
+    TEST_ASSERT("trace: an error by name",
+                strcmp(first_line(mark, KLOG_SYSCALL_EXIT), "syscall: pid 12 syscall_999 = -38 "
+                                                            "(Function not implemented)\n")
+                    == 0);
+
+    // A path pointer into the kernel, or to nothing, is shown and never followed
+    args[0] = (uint64_t)"secret";
+    args[1] = 0;
+    mark = klog_seek(~0UL);
+    syscall_trace_enter(12, SYS_RENAME, args);
+    const char *line = first_line(mark, KLOG_SYSCALL_ENTER);
+    TEST_ASSERT("trace: an unreadable path is an address",
+                strncmp(line, "syscall: pid 12 rename(", 23) == 0 && !strchr(line, '"')
+                    && strstr(line, ", 0)\n") != NULL);
+
+    // The bytes of a path come from a program: none may start a new line or an escape sequence
+    struct {
+        struct syscall_enter_record enter;
+        uint64_t args[2];
+        char paths[2 * SYSCALL_TRACE_PATH_MAX];
+    } p = {
+        .enter = {.nr = SYS_RENAME,
+                  .pid = 0xFFFFFFFF,
+                  .nargs = 2,
+                  .npaths = 2,
+                  .path_len = {SYSCALL_TRACE_PATH_MAX, SYSCALL_TRACE_PATH_MAX}},
+    };
+    memset(p.paths, '\n', sizeof(p.paths));
+    p.paths[1] = '\033';
+    struct klog_record rec = {
+        .ticks = ~0UL, .cpu = 0xFFFF, .type = KLOG_SYSCALL_ENTER, .length = sizeof(p)};
+    char out[KLOG_LINE_MAX + 1];
+    memset(out, 0x7F, sizeof(out));
+    size_t len = klog_format(&rec, &p, out);
+    TEST_ASSERT("trace: the longest call fits a line",
+                len <= KLOG_LINE_MAX && out[KLOG_LINE_MAX] == 0x7F
+                    && memcmp(out + len - 3, "\")\n", 3) == 0);
+    out[len] = '\0';
+    TEST_ASSERT("trace: control characters in a path are masked",
+                strchr(out, '\n') == out + len - 1 && strchr(out, '\033') == NULL);
+
+    // Every call the table knows has a name to print
+    int named = 1;
+    for (uint64_t nr = 0; nr <= SYS_MAX; nr++) {
+        const struct syscall_desc *desc = syscall_lookup(nr);
+        named &= !desc || (desc->name && desc->nargs <= 6 && desc->npaths <= SYSCALL_TRACE_PATHS);
+    }
+    TEST_ASSERT("trace: every call has a name", named && syscall_lookup(SYS_MAX + 1) == NULL);
 }
 
 void test_klog(void)
@@ -180,13 +313,12 @@ void test_klog(void)
     {
         uint64_t mark = klog_seek(~0UL);
         printk("klog: test message %d\n", 12345);
-        int found = 0;
-        for (pos = mark; klog_read(&pos, &next, &rec, payload, KLOG_PAYLOAD_MAX); pos = next) {
-            payload[rec.length] = '\0';
-            found += rec.type == KLOG_TEXT && strcmp(payload, "klog: test message 12345\n") == 0;
-        }
-        TEST_ASSERT_EQ("klog: printk writes one record", found, 1);
+        TEST_ASSERT_EQ("klog: printk writes one record",
+                       count_text(mark, "klog: test message 12345\n"), 1);
     }
+
+    test_klog_levels();
+    test_klog_syscalls();
 
     TEST_SUITE_END("Kernel Log");
 }

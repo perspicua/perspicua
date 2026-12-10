@@ -27,8 +27,8 @@ SOURCE TREE
                         tty (raw input; ^C, ^\ and ^Z raise SIGINT, SIGQUIT and
                         SIGTSTP), timer, ELF loader, spinlock; the
                         sleeping locks kmutex, ksem, completion and rwsem;
-                        lockdep; the kernel log (klog); and the in-kernel
-                        debugger (kdb).
+                        lockdep; the kernel log (klog) and the syscall
+                        trace in it; and the in-kernel debugger (kdb).
     mm/                 Memory management: pmm (physical page allocator), mmu
                         (page tables, map/unmap, CoW faults), heap and slab
                         (kernel allocators), asid (address-space ID pool).
@@ -171,6 +171,10 @@ Kernel log
   waits for the console. A record is a fixed header (timer ticks, core, type,
   length) and a payload. /proc/kmsg and kdb's dmesg render the records as text,
   from the first message of the boot until newer ones overwrite it.
+  /proc/loglevel sets the least important message the console shows: err, warn,
+  info or debug. /proc/<pid>/trace set to 1 records that process's system calls
+  in the same ring, as binary entry and exit records that are only turned into
+  text when read; `strace cmd` runs a command that way and prints its calls.
 
 Drivers and interrupts
   The GIC routes interrupts; drivers register handlers through a probe model

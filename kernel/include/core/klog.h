@@ -23,7 +23,17 @@
 
 // Stored in the ring, so a number is never reused; 0 is never written.
 enum klog_type {
-    KLOG_TEXT = 1, // a printk message, unterminated
+    KLOG_TEXT = 1,      // a printk message, unterminated
+    KLOG_SYSCALL_ENTER, // core/syscall_trace.h has both payloads
+    KLOG_SYSCALL_EXIT,
+};
+
+// How much a message matters, for the pr_ macros. A plain printk is always logged and shown.
+enum klog_level {
+    KLOG_ERR,
+    KLOG_WARN,
+    KLOG_INFO,
+    KLOG_DEBUG,
 };
 
 // What every record starts with; length payload bytes follow, then padding to 8 bytes.
@@ -65,5 +75,14 @@ int klog_read(uint64_t *pos, uint64_t *next, struct klog_record *rec, void *payl
 
 // Renders a record as text ending in a newline, and returns its length. line holds KLOG_LINE_MAX.
 size_t klog_format(const struct klog_record *rec, const void *payload, char *line);
+
+/*
+ * klog_set_level - Sets the least important level the console shows, KLOG_INFO at boot.
+ *
+ * The log keeps everything from KLOG_INFO up whatever the level, so a quiet console loses no
+ * history. A KLOG_DEBUG message is neither kept nor formatted until the level asks for it.
+ */
+void klog_set_level(enum klog_level level);
+enum klog_level klog_get_level(void);
 
 #endif // PERSPICUA_CORE_KLOG_H

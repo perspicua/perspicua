@@ -57,6 +57,7 @@ struct process {
     uint32_t pgid;
     uint32_t sid;
     int has_execed;
+    int trace_syscalls; // set through /proc/<pid>/trace, and inherited by fork
     int stop_reported;
     int stop_sig; // the signal behind the current stop, as waitpid reports it
     char name[64];

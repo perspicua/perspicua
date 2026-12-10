@@ -145,6 +145,21 @@ static void test_free_uptime(void)
                         && strstr(out, "process") != NULL);
 }
 
+static void test_strace(void)
+{
+    char out[OUT_MAX];
+    char *cmd[] = {"strace", "cat", "/no/such", NULL};
+    int status = utest_run(NULL, out, OUT_MAX, NULL, NULL, cmd, UTEST_MERGE_ERR);
+    check("strace shows why a command failed",
+          strstr(out, "exec(\"") != NULL && strstr(out, "open(\"/no/such\", 0)") != NULL
+              && strstr(out, "open = -2 (No such file or directory)") != NULL);
+    check("strace ends with the command's status", WEXITSTATUS(status) == 1);
+    cmd[1] = "no-such-command";
+    cmd[2] = NULL;
+    status = utest_run(NULL, out, OUT_MAX, NULL, NULL, cmd, UTEST_MERGE_ERR);
+    check("strace of a missing command", WEXITSTATUS(status) == 127);
+}
+
 static void test_clock(void)
 {
     char out[OUT_MAX];
@@ -767,6 +782,7 @@ int main(void)
     test_sort_uniq();
     test_seq_sleep_clear();
     test_free_uptime();
+    test_strace();
     test_clock();
     test_kfetch();
     test_mandel();
