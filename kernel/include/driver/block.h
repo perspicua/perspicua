@@ -27,6 +27,8 @@ struct block_device {
     void *private_data;
 };
 
+// Wraps the device's read_blocks and write_blocks: from then on a request that does not lie
+// wholly inside the device fails with -EIO before it reaches the driver.
 void block_device_register(struct block_device *dev);
 
 struct block_device *block_device_lookup(const char *name);

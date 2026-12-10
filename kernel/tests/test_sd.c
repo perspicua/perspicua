@@ -280,9 +280,22 @@ void test_sd(void)
         TEST_ASSERT("shared offset: blocks put back", restored);
     }
 
-    static uint8_t spill[1024];
-    TEST_ASSERT_EQ("a read running off the end is refused",
-                   dev->read_blocks(dev, spill, dev->block_count - 1, 2), -EINVAL);
+    // The block layer refuses any request that leaves the device, before the driver sees it.
+    {
+        static uint8_t spill[1024];
+        size_t end = dev->block_count;
+        TEST_ASSERT_EQ("a read running off the end is refused",
+                       dev->read_blocks(dev, spill, end - 1, 2), -EIO);
+        TEST_ASSERT_EQ("a read starting past the end is refused",
+                       dev->read_blocks(dev, spill, end, 1), -EIO);
+        TEST_ASSERT_EQ("a read whose end wraps around is refused",
+                       dev->read_blocks(dev, spill, (size_t)-1, 2), -EIO);
+        TEST_ASSERT_EQ("a write running off the end is refused",
+                       dev->write_blocks(dev, spill, end - 1, 2), -EIO);
+        TEST_ASSERT_EQ("the last block still reads", dev->read_blocks(dev, spill, end - 1, 1), 0);
+        TEST_ASSERT_EQ("an empty request at the end is fine", dev->read_blocks(dev, spill, end, 0),
+                       0);
+    }
 
     TEST_SUITE_END("SD Driver");
 }
