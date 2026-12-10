@@ -653,9 +653,11 @@ before Phase 5 item 1. The rest (1, 2, 3, 4, 7, 8) is independent of these.
       Depends: item 5 for the fuzzer.
       Note: vision.txt DESIGN RULE 5 calls on-disk data untrusted input.
         fat32.c is 2,800 lines that parse it, guarded today by the
-        hand-written cases of test_fat32_corrupt.c, and the toolchain file
-        turns on warnings but no sanitizer. Everything stays on the target,
-        as testing.txt has it: no host-side harness.
+        hand-written cases of test_fat32_corrupt.c. The UBSan half is done:
+        CONFIG_UBSAN, a CI entry that runs the suites under it, and
+        `just crash-test ubsan` to prove that a check panics. The fuzzer
+        remains. Everything stays on the target, as testing.txt has it: no
+        host-side harness.
 
   13. The unified trace ring ("the flight recorder")                        (V1)
       Effort: L | Unlocks: every later pillar; every future debugging session

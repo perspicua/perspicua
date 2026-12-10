@@ -76,14 +76,14 @@ cmake_args := ""
     cmake --build {{test_build_dir}} --target run
 
 # Build and run a crash test kernel headless in QEMU
-@crash-test kind="stack" type="RelWithDebInfo": (_cmake crash_build_dir type "OFF" ("-DCONFIG_KDB_ON_PANIC=OFF -DCONFIG_CRASH_TEST=" + kind))
+@crash-test kind="stack" type="RelWithDebInfo": (_cmake crash_build_dir type "OFF" ("-DCONFIG_KDB_ON_PANIC=OFF -DCONFIG_CRASH_TEST=" + kind + if kind == "ubsan" { " -DCONFIG_UBSAN=ON" } else { "" }))
     cmake --build {{crash_build_dir}} --target sdcard
     ./scripts/run_crash_test.sh \
         {{crash_build_dir}}/kernel/kernel8.img \
         pi4-boot/bcm2711-rpi-4-b.dtb \
         {{crash_build_dir}}/sdcard.img \
         {{crash_timeout}} \
-        "KERNEL PANIC" {{ if kind == "stack" { "'Kernel stack overflow' '<task_wrapper_asm+'" } else { "" } }}
+        "KERNEL PANIC" {{ if kind == "stack" { "'Kernel stack overflow' '<task_wrapper_asm+'" } else if kind == "ubsan" { "'UBSan: shift out of range' 'core/crash_test.c:' '<crash_test_ubsan_task+'" } else { "" } }}
 
 # Build the kernel that ships, with no test code, in its own tree and boot it headless to the shell
 @boot-test type="RelWithDebInfo": (_cmake boot_build_dir type "OFF")

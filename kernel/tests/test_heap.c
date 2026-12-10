@@ -877,7 +877,7 @@ void test_heap(void)
                     !heap_test_is_tagged_allocated(p));
 
         // a static buffer was never ours, so it must not look allocated
-        static unsigned char not_heap[64];
+        static unsigned char not_heap[64] __attribute__((aligned(16)));
         memset(not_heap, 0, sizeof(not_heap));
         TEST_ASSERT("foreign memory is not tagged",
                     !heap_test_is_tagged_allocated(not_heap + sizeof(not_heap) / 2));

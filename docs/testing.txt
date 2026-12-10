@@ -58,12 +58,21 @@ RUNNING THE TESTS
   just crash-test [kind] Build a crash-test kernel into build-crash/ with
                          deliberate crash injection (default kind: stack), boot
                          headless in QEMU, and assert expected panic output via
-                         scripts/run_crash_test.sh.
+                         scripts/run_crash_test.sh. The other kind, ubsan, shifts
+                         out of range in a CONFIG_UBSAN kernel.
 
 Override configuration the same way as a normal build, e.g.:
   just cmake_args="-DCONFIG_SMP=OFF -DCONFIG_LOCKDEP=OFF" test
 An override lasts for that one command; the next `just test` without it builds
 the defaults again. `just config build-test` shows what the tree last built.
+
+UNDEFINED BEHAVIOUR. -DCONFIG_UBSAN=ON builds the kernel and its C library with
+-fsanitize=undefined, and CI runs the suites that way too:
+  just cmake_args="-DCONFIG_UBSAN=ON" test
+A failed check panics with "UBSan: <what>" and the file and line it happened on
+(kernel/core/ubsan.c). Userspace is not instrumented. Before the UART is probed
+no panic report can be printed: a run that shows only KDB's help stopped there,
+and a breakpoint on panic_full has the location.
 
 --------------------------------------------------------------------------------
 WHAT A RUN LOOKS LIKE
