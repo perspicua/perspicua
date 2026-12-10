@@ -13,6 +13,7 @@
 #include "arch/irq.h"
 
 #include "core/lock.h"
+#include "core/percpu.h"
 #include "core/timer.h"
 
 struct ktimer_queue {
@@ -22,9 +23,7 @@ struct ktimer_queue {
     struct ktimer *running;
 };
 
-static struct ktimer_queue ktimer_queues[CPU_MAX_CORES] = {
-    [0 ... CPU_MAX_CORES - 1] = {SPINLOCK_INIT, NULL, NULL},
-};
+static DEFINE_PER_CPU(struct ktimer_queue, ktimer_queues);
 
 // Caller holds q->lock and t is on q.
 static void queue_unlink_locked(struct ktimer_queue *q, struct ktimer *t)
@@ -75,8 +74,9 @@ static int unlink_any(struct ktimer *t)
         if (owner == 0) {
             return 0;
         }
-        struct ktimer_queue *q = &ktimer_queues[owner - 1];
-        unsigned long flags = spin_lock_irqsave(&q->lock);
+        unsigned long flags = irq_save();
+        struct ktimer_queue *q = &per_cpu(ktimer_queues, owner - 1);
+        spin_lock(&q->lock);
         int found = t->queued_on == owner;
         if (found) {
             queue_unlink_locked(q, t);
@@ -88,21 +88,25 @@ static int unlink_any(struct ktimer *t)
     }
 }
 
-// Returns once no other core is running t's callback.
-static void wait_for_callback(struct ktimer *t)
+static int running_elsewhere(const struct ktimer *t)
 {
     // A callback on this core cannot be mid-run unless it is our caller: it runs with IRQs masked.
     unsigned long flags = irq_save();
     int self = cpu_id();
+    int running = 0;
+    for (int cpu = 0; cpu < CPU_MAX_CORES && !running; cpu++) {
+        running = cpu != self
+                  && __atomic_load_n(&per_cpu(ktimer_queues, cpu).running, __ATOMIC_ACQUIRE) == t;
+    }
     irq_restore(flags);
+    return running;
+}
 
-    for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
-        if (cpu == self) {
-            continue;
-        }
-        while (__atomic_load_n(&ktimer_queues[cpu].running, __ATOMIC_ACQUIRE) == t) {
-            asm volatile("yield");
-        }
+// Returns once no other core is running t's callback.
+static void wait_for_callback(const struct ktimer *t)
+{
+    while (running_elsewhere(t)) {
+        asm volatile("yield");
     }
 }
 
@@ -125,12 +129,11 @@ void ktimer_arm(struct ktimer *t, uint64_t deadline)
 
     ktimer_cancel(t);
 
-    int cpu = cpu_id();
-    struct ktimer_queue *q = &ktimer_queues[cpu];
+    struct ktimer_queue *q = &this_cpu(ktimer_queues);
 
     spin_lock(&q->lock);
     t->deadline = deadline;
-    queue_insert_locked(q, t, cpu);
+    queue_insert_locked(q, t, cpu_id());
     int now_first = q->head == t;
     spin_unlock(&q->lock);
 
@@ -143,7 +146,7 @@ void ktimer_arm(struct ktimer *t, uint64_t deadline)
 
 int ktimer_run_expired(uint64_t now)
 {
-    struct ktimer_queue *q = &ktimer_queues[cpu_id()];
+    struct ktimer_queue *q = &this_cpu(ktimer_queues);
     int ran = 0;
 
     spin_lock(&q->lock);
@@ -168,7 +171,7 @@ int ktimer_run_expired(uint64_t now)
 
 uint64_t ktimer_next_deadline(void)
 {
-    struct ktimer_queue *q = &ktimer_queues[cpu_id()];
+    struct ktimer_queue *q = &this_cpu(ktimer_queues);
 
     spin_lock(&q->lock);
     uint64_t next = q->head ? q->head->deadline : KTIMER_NEVER;

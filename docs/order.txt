@@ -323,12 +323,12 @@ work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
         since TPIDR_EL1 already holds the current task, with each core's copy on
         its own cache lines and its name prefixed so that bare indexing does not
         compile. The run queues and the other per-core state in sched.c,
-        irq_depth, the interrupt counts, cpu_asid_gen and lockdep's held locks
-        use it. per_cpu() asserts as this_cpu() does, so a reader of another
-        core's copy, such as /proc/schedstat, masks IRQs to take its snapshot.
-        Still bare arrays: exception_stacks, which vector.S indexes,
-        sched_boot_tasks, which is storage for the boot tasks, and the timer
-        queues and next tick of item 13, which was written alongside this.
+        irq_depth, the interrupt counts, cpu_asid_gen, lockdep's held locks and
+        item 13's timer queues use it. per_cpu() asserts as this_cpu() does, so
+        a reader of another core's copy, such as /proc/schedstat, masks IRQs to
+        take its snapshot.
+        Still bare arrays: exception_stacks, which vector.S indexes, and
+        sched_boot_tasks, which is storage for the boot tasks.
 
   11. Reference-counted task and process objects                       (IMP-004)
       Effort: M-L | Unlocks: closes a whole bug class instead of one site at a time

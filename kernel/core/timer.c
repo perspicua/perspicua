@@ -16,6 +16,7 @@
 #include "build_info.h"
 #include "core/ktimer.h"
 #include "core/lock.h"
+#include "core/percpu.h"
 #include "devicetree/fdt.h"
 #include "driver/device.h"
 #include "driver/gic.h"
@@ -119,16 +120,15 @@ static void qa7_timer_routing_init(void)
 static uint64_t timer_tick_period;
 
 // Absolute counter value of each core's next tick; 0 until that core's timer is running.
-static uint64_t timer_next_tick[CPU_MAX_CORES];
+static DEFINE_PER_CPU(uint64_t, timer_next_tick);
 
 void timer_reprogram(void)
 {
-    int cpu = cpu_id();
-    if (timer_next_tick[cpu] == 0) {
+    uint64_t next = this_cpu(timer_next_tick);
+    if (next == 0) {
         return;
     }
 
-    uint64_t next = timer_next_tick[cpu];
     uint64_t first_timer = ktimer_next_deadline();
     if (first_timer < next) {
         next = first_timer;
@@ -141,16 +141,16 @@ void timer_reprogram(void)
 static irq_result_t timer_irq_handler(void *ctx)
 {
     (void)ctx;
-    int cpu = cpu_id();
+    uint64_t *next_tick = &this_cpu(timer_next_tick);
     uint64_t now = read_cntpct();
     irq_result_t res = IRQ_HANDLED;
 
-    if (now >= timer_next_tick[cpu]) {
+    if (now >= *next_tick) {
         // Stepped from the last tick, not from now, so a late handler does not delay every tick
         // after it; ticks missed altogether are skipped rather than replayed.
         do {
-            timer_next_tick[cpu] += timer_tick_period;
-        } while (timer_next_tick[cpu] <= now);
+            *next_tick += timer_tick_period;
+        } while (*next_tick <= now);
         res = IRQ_HANDLED_RESCHED;
     }
 
@@ -174,7 +174,7 @@ void timer_interrupt_init(void)
     mmio_write(&qa7_timer_irq_ctrl[core], 1 << 1);
 
     unsigned long flags = irq_save();
-    timer_next_tick[core] = read_cntpct() + timer_tick_period;
+    this_cpu(timer_next_tick) = read_cntpct() + timer_tick_period;
     timer_reprogram();
     irq_restore(flags);
 

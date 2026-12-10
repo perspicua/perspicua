@@ -142,7 +142,7 @@ Scheduling and processes
   then is remembered in need_resched and served at the last unlock, the next
   interrupt exit, or the return to user mode. lockdep panics if sched_schedule
   is ever entered with a spinlock held.
-  Most per-core state is declared with DEFINE_PER_CPU (core/percpu.h) and
+  Per-core state is declared with DEFINE_PER_CPU (core/percpu.h) and
   reached through this_cpu() and per_cpu(), which lockdep refuses with
   preemption on.
   Wait queues (sched/wait.h) link an entry on the waiting task's stack, so a
