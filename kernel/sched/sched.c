@@ -50,6 +50,10 @@ static DEFINE_PER_CPU(struct sched_rq, sched_rq);
 static DEFINE_PER_CPU(struct task *, sched_idle);
 static DEFINE_PER_CPU(uint64_t, core_online_ticks);
 
+// Every task, for whoever needs to see them all; tasks join on creation, leave on cleanup.
+static struct task *sched_all_head;
+static spinlock_t sched_all_lock = SPINLOCK_INIT;
+
 // Per-core state tracking.
 static DEFINE_PER_CPU(struct task *, sched_cleanup);
 static DEFINE_PER_CPU(struct task *, sched_prev_task);
@@ -179,6 +183,35 @@ static void task_init_common(struct task *t)
     t->pinned_cpu = SCHED_ANY_CPU;
 }
 
+// Once the task is fully set up: a walker may look at it from then on.
+static void task_list_add(struct task *t)
+{
+    unsigned long flags = spin_lock_irqsave(&sched_all_lock);
+    t->all_prev = NULL;
+    t->all_next = sched_all_head;
+    if (sched_all_head) {
+        sched_all_head->all_prev = t;
+    }
+    sched_all_head = t;
+    spin_unlock_irqrestore(&sched_all_lock, flags);
+}
+
+static void task_list_remove(struct task *t)
+{
+    unsigned long flags = spin_lock_irqsave(&sched_all_lock);
+    if (t->all_prev) {
+        t->all_prev->all_next = t->all_next;
+    } else if (sched_all_head == t) {
+        sched_all_head = t->all_next;
+    }
+    if (t->all_next) {
+        t->all_next->all_prev = t->all_prev;
+    }
+    t->all_prev = NULL;
+    t->all_next = NULL;
+    spin_unlock_irqrestore(&sched_all_lock, flags);
+}
+
 // The caller has preemption off and must not hold the rq lock. A pinned task goes to its own core
 // whatever cpu says.
 static void rq_enqueue(int cpu, struct task *t)
@@ -287,6 +320,7 @@ static struct task *create_idle_task(int core_id)
     t->ttbr0 = mmu_kernel_ttbr0();
     t->on_core = -1;
 
+    task_list_add(t);
     return t;
 }
 
@@ -313,6 +347,7 @@ static void cleanup_dead_task(void)
 
     // Last line of defence: a timed wakeup must not outlive the task.
     sleep_dequeue(dead);
+    task_list_remove(dead);
 
 #ifdef CONFIG_TESTS
     if (sched_test_in_run_queue(dead)) {
@@ -351,6 +386,7 @@ void sched_init(void)
     boot->on_core = 0;
     boot->ran_since = timer_ticks();
     this_cpu(core_online_ticks) = boot->ran_since;
+    task_list_add(boot);
 
     asm volatile("msr tpidr_el1, %0" ::"r"(boot));
 
@@ -373,6 +409,7 @@ void sched_secondary_init(void)
     boot->on_core = core_id;
     boot->ran_since = timer_ticks();
     this_cpu(core_online_ticks) = boot->ran_since;
+    task_list_add(boot);
 
     asm volatile("msr tpidr_el1, %0" ::"r"(boot));
 
@@ -425,6 +462,7 @@ static struct task *create_kernel_task(unsigned long entry, void *arg, int cpu)
     t->on_core = -1;
     t->pinned_cpu = cpu;
 
+    task_list_add(t);
     return t;
 }
 
@@ -462,6 +500,7 @@ struct task *sched_create_user_task(unsigned long forged_sp, unsigned long forge
     t->on_core = -1;
     t->stack = (unsigned char *)kstack_base;
     t->ttbr0 = process_get_ttbr0(pid);
+    task_list_add(t);
 
     return t;
 }
@@ -495,6 +534,20 @@ int sched_task_is_idle(const struct task *t)
     }
     irq_restore(flags);
     return idle;
+}
+
+int sched_cpu_online(int cpu)
+{
+    return cpu_online(cpu);
+}
+
+void sched_for_each_task(void (*fn)(struct task *t, void *arg), void *arg)
+{
+    unsigned long flags = spin_lock_irqsave(&sched_all_lock);
+    for (struct task *t = sched_all_head; t; t = t->all_next) {
+        fn(t, arg);
+    }
+    spin_unlock_irqrestore(&sched_all_lock, flags);
 }
 
 void sched_timeout_arm(struct task *t, unsigned long deadline)

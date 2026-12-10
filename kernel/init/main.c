@@ -38,6 +38,7 @@
 #include "mm/pmm.h"
 #include "mm/slab.h"
 #include "panic.h"
+#include "sched/hung_task.h"
 #include "sched/process.h"
 #include "sched/sched.h"
 
@@ -193,6 +194,8 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
 
     vfs_mount("/dev", devfs_get_root());
     procfs_init();
+
+    hung_task_init();
 
     enable_interrupts();
     crash_test_start();

@@ -1,0 +1,159 @@
+/*
+ * hung_task.c - The hung-task and stalled-core detector.
+ *
+ * A task is stuck once it has spent the threshold in an uninterruptible wait with no
+ * timeout (see wq_uninterruptible_begin); a core is stalled once its tick count has not
+ * moved for as long. The detector cannot see a stall of its own core: the hardware
+ * watchdog it pets covers that.
+ */
+
+#include "sched/hung_task.h"
+
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "stdio.h"
+
+#include "core/lock.h"
+#include "core/timer.h"
+#include "debug/backtrace.h"
+#include "sched/kthread.h"
+#include "sched/process.h"
+#include "sched/sched.h"
+
+#define HUNG_TASK_BACKTRACE_FRAMES 12
+
+static unsigned long hung_threshold_ms = HUNG_TASK_THRESHOLD_MS;
+static unsigned long hung_report_count;
+
+// One check runs at a time: the thread's and a test's would otherwise share the core state.
+static spinlock_t hung_check_lock = SPINLOCK_INIT;
+
+// Per core: the tick count last seen, when it last moved (ms), and whether the current
+// silence has been reported.
+static uint64_t core_last_ticks[CPU_MAX_CORES];
+static unsigned long core_last_moved[CPU_MAX_CORES];
+static int core_stall_reported[CPU_MAX_CORES];
+
+// backtrace_print wants a void printf; printk returns a count.
+static void hung_print(const char *fmt, ...)
+{
+    char line[128];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(line, sizeof(line), fmt, args);
+    va_end(args);
+    printk("%s", line);
+}
+
+static void report_stuck_task(struct task *t, unsigned long stuck_ms)
+{
+    // A blocked task has not exited, so its process has not been reaped.
+    struct process *p = t->pid ? process_slot(t->pid) : NULL;
+    if (p) {
+        pr_warn("hung_task: pid %u (%s) stuck for %lu ms in an uninterruptible wait\n",
+                (unsigned)t->pid, p->name, stuck_ms);
+    } else {
+        pr_warn("hung_task: kernel task %lu stuck for %lu ms in an uninterruptible wait\n", t->id,
+                stuck_ms);
+    }
+    backtrace_print_task(t, HUNG_TASK_BACKTRACE_FRAMES, hung_print);
+}
+
+struct check_state {
+    unsigned long now;
+    int reported;
+};
+
+static void check_task(struct task *t, void *arg)
+{
+    struct check_state *state = (struct check_state *)arg;
+
+    unsigned long since = __atomic_load_n(&t->uninterruptible_since, __ATOMIC_ACQUIRE);
+    if (since == 0 || t->hung_reported) {
+        return;
+    }
+    // Woken but not yet back from the wait: it is about to clear the mark.
+    if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != SCHED_TASK_BLOCKED) {
+        return;
+    }
+    if (state->now - since < hung_threshold_ms) {
+        return;
+    }
+
+    t->hung_reported = 1;
+    report_stuck_task(t, state->now - since);
+    state->reported++;
+}
+
+static void check_core(int cpu, struct check_state *state)
+{
+    uint64_t ticks = timer_core_ticks(cpu);
+
+    if (ticks != core_last_ticks[cpu] || core_last_moved[cpu] == 0) {
+        core_last_ticks[cpu] = ticks;
+        core_last_moved[cpu] = state->now;
+        core_stall_reported[cpu] = 0;
+        return;
+    }
+
+    unsigned long silent_ms = state->now - core_last_moved[cpu];
+    if (core_stall_reported[cpu] || silent_ms < hung_threshold_ms) {
+        return;
+    }
+
+    core_stall_reported[cpu] = 1;
+    pr_warn("hung_task: cpu%d has taken no timer tick for %lu ms\n", cpu, silent_ms);
+    state->reported++;
+}
+
+int hung_task_check(unsigned long now)
+{
+    struct check_state state = {.now = now, .reported = 0};
+
+    unsigned long flags = spin_lock_irqsave(&hung_check_lock);
+
+    sched_for_each_task(check_task, &state);
+    for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
+        if (sched_cpu_online(cpu)) {
+            check_core(cpu, &state);
+        }
+    }
+    hung_report_count += (unsigned long)state.reported;
+
+    spin_unlock_irqrestore(&hung_check_lock, flags);
+    return state.reported;
+}
+
+unsigned long hung_task_set_threshold_ms(unsigned long ms)
+{
+    return __atomic_exchange_n(&hung_threshold_ms, ms, __ATOMIC_SEQ_CST);
+}
+
+unsigned long hung_task_reports(void)
+{
+    unsigned long flags = spin_lock_irqsave(&hung_check_lock);
+    unsigned long count = hung_report_count;
+    spin_unlock_irqrestore(&hung_check_lock, flags);
+    return count;
+}
+
+static int hung_task_thread(void *arg)
+{
+    (void)arg;
+    while (!kthread_should_stop()) {
+        hung_task_check(timer_get_system_time());
+        kthread_sleep_ms(HUNG_TASK_CHECK_MS);
+    }
+    return 0;
+}
+
+void hung_task_init(void)
+{
+    if (!kthread_create(hung_task_thread, NULL, KTHREAD_ANY_CPU)) {
+        pr_err("hung_task: cannot start the detector\n");
+        return;
+    }
+    pr_info("hung_task: reporting waits and tick silences over %lu ms\n", hung_threshold_ms);
+}

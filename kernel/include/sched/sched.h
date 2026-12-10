@@ -89,6 +89,14 @@ struct task {
     int pinned_cpu;
     // The kernel-thread handle the task runs for, or NULL.
     struct kthread *kthread;
+    // Links every task, from creation until cleanup frees it; see sched_for_each_task.
+    struct task *all_prev;
+    struct task *all_next;
+
+    // When an uninterruptible wait with no timeout began (ms); 0 outside one. The hung-task
+    // detector reads it, and sets hung_reported so a stuck task is reported once per wait.
+    unsigned long uninterruptible_since;
+    int hung_reported;
 
     int in_syscall;
     uint64_t syscall_arg0;
@@ -141,6 +149,13 @@ void sched_continue(struct task *t);
 int sched_task_set_blocked(struct task *t);
 int sched_task_set_stopped(struct task *t);
 int sched_task_is_idle(const struct task *t);
+
+// A core is online once it has its idle task.
+int sched_cpu_online(int cpu);
+
+// Calls fn on every task, with the task list locked and IRQs masked: fn must not sleep, and
+// must not create a task or take a scheduler lock.
+void sched_for_each_task(void (*fn)(struct task *t, void *arg), void *arg);
 
 // Wakes a BLOCKED task at deadline (ms) unless something wakes it first. Armed on this core.
 void sched_timeout_arm(struct task *t, unsigned long deadline);

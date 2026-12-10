@@ -31,6 +31,9 @@ void timer_sleep_ms(unsigned long ms);
 
 void timer_interrupt_init(void);
 
+// Ticks cpu has taken since its timer started: a core whose count stops is not taking interrupts.
+uint64_t timer_core_ticks(int cpu);
+
 // Sets this core's compare value to the earlier of its next tick and its first kernel timer.
 // IRQs masked.
 void timer_reprogram(void);

@@ -122,6 +122,13 @@ static uint64_t timer_tick_period;
 // Absolute counter value of each core's next tick; 0 until that core's timer is running.
 static DEFINE_PER_CPU(uint64_t, timer_next_tick);
 
+static DEFINE_PER_CPU(uint64_t, timer_tick_count);
+
+uint64_t timer_core_ticks(int cpu)
+{
+    return __atomic_load_n(&per_cpu(timer_tick_count, cpu), __ATOMIC_RELAXED);
+}
+
 void timer_reprogram(void)
 {
     uint64_t next = this_cpu(timer_next_tick);
@@ -151,6 +158,8 @@ static irq_result_t timer_irq_handler(void *ctx)
         do {
             *next_tick += timer_tick_period;
         } while (*next_tick <= now);
+        uint64_t *ticks = &this_cpu(timer_tick_count);
+        __atomic_store_n(ticks, *ticks + 1, __ATOMIC_RELAXED);
         res = IRQ_HANDLED_RESCHED;
     }
 
