@@ -63,7 +63,7 @@ KERNEL_SUITES=(
     "MMU Dynamic Mapping:46"
     "MMU Per-Process Page Tables:86"
     "VFS:100"
-    "FAT32:192"
+    "FAT32:195"
     "FAT32 Corrupt Media:15"
     "Pipe:45"
     "Procfs:31"

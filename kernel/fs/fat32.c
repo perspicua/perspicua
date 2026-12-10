@@ -53,6 +53,11 @@ struct fat32_open {
     uint32_t cluster;
     uint32_t count;
     int orphaned;
+    // Where the last page access found itself in the chain: cluster number cursor_index of
+    // the chain is cursor_cluster, 0 when unset. Growing the chain keeps it valid; truncate
+    // resets it. Saves walking the chain from its start for every page of a sequential read.
+    uint32_t cursor_index;
+    uint32_t cursor_cluster;
     struct fat32_open *next;
 };
 
@@ -83,6 +88,8 @@ static int open_track(uint32_t cluster)
         o->cluster = cluster;
         o->count = 0;
         o->orphaned = 0;
+        o->cursor_index = 0;
+        o->cursor_cluster = 0;
         o->next = fat32_opens;
         fat32_opens = o;
     }
@@ -279,12 +286,19 @@ static uint32_t cluster_to_lba(uint32_t cluster)
 // it, but a caller about to extend the chain must not: the link is still live.
 #define FAT32_CLUSTER_IOERR 0xFFFFFFFFU
 
+#ifdef CONFIG_TESTS
+static unsigned long fat_lookups;
+#endif
+
 static uint32_t get_next_cluster(uint32_t cluster)
 {
     // Terminate the chain rather than index the FAT with a corrupt value.
     if (!cluster_valid(cluster)) {
         return FAT32_CLUSTER_EOC;
     }
+#ifdef CONFIG_TESTS
+    fat_lookups++;
+#endif
 
     uint32_t fat_sector = current_fs.fat_lba_start + (cluster / 128);
     uint32_t fat_offset = cluster % 128;
@@ -720,6 +734,58 @@ struct sector_run {
 };
 
 /*
+ * chain_seek - Finds cluster number index of the chain that starts at start.
+ *
+ * Walks from the file's cursor when that is not past index, and leaves the cursor at the
+ * result. With grow set, a chain that ends early is extended; without it that is -EIO.
+ */
+static int chain_seek(uint32_t start, uint32_t index, int grow, uint32_t *out)
+{
+    struct fat32_open *open = open_find(start);
+    uint32_t cluster = start;
+    uint32_t at = 0;
+    if (open && open->cursor_cluster != 0 && open->cursor_index <= index) {
+        cluster = open->cursor_cluster;
+        at = open->cursor_index;
+    }
+
+    while (at < index) {
+        uint32_t next = get_next_cluster(cluster);
+        if (next == FAT32_CLUSTER_IOERR) {
+            return -EIO;
+        }
+        if (next >= FAT32_CLUSTER_EOC_MIN) {
+            if (!grow) {
+                return -EIO;
+            }
+            next = extend_cluster_chain(cluster);
+            if (next == 0) {
+                return -ENOSPC;
+            }
+        }
+        cluster = next;
+        at++;
+    }
+
+    if (open) {
+        open->cursor_index = at;
+        open->cursor_cluster = cluster;
+    }
+    *out = cluster;
+    return 0;
+}
+
+// Forgets where page accesses last were in a file's chain, for when the chain is cut.
+static void chain_cursor_reset(uint32_t start)
+{
+    struct fat32_open *open = open_find(start);
+    if (open) {
+        open->cursor_index = 0;
+        open->cursor_cluster = 0;
+    }
+}
+
+/*
  * page_runs - Maps a page's sectors to runs, starting at sector first of cluster.
  *
  * Clusters that follow each other on the disk share a run. With grow set, a
@@ -775,17 +841,15 @@ static int fat32_read_page(struct vfs_vnode *node, size_t page_index, void *page
         return 0;
     }
 
-    uint32_t cluster = (uint32_t)(uintptr_t)node->internal_info;
     uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
-    uint32_t clusters_to_skip = start_offset / bytes_per_cluster;
 
     // Below the recorded size every byte has to come off the disk: a chain that
     // ends early, or a sector that will not read, is an error and not zeros.
-    for (uint32_t i = 0; i < clusters_to_skip; i++) {
-        cluster = get_next_cluster(cluster);
-        if (cluster >= FAT32_CLUSTER_EOC_MIN) {
-            return -EIO;
-        }
+    uint32_t cluster;
+    int err = chain_seek((uint32_t)(uintptr_t)node->internal_info, start_offset / bytes_per_cluster,
+                         0, &cluster);
+    if (err != 0) {
+        return err;
     }
 
     uint32_t to_read = PAGE_SIZE;
@@ -826,8 +890,6 @@ static int fat32_write_page(struct vfs_vnode *node, size_t page_index, void *pag
     uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
 
     uint32_t cluster = (uint32_t)(uintptr_t)node->internal_info;
-    uint32_t cluster_index = 0;
-    uint32_t clusters_to_skip = start_offset / bytes_per_cluster;
 
     if (cluster == 0) {
         cluster = allocate_cluster();
@@ -846,19 +908,9 @@ static int fat32_write_page(struct vfs_vnode *node, size_t page_index, void *pag
         fat32_entry_gen++;
     }
 
-    while (cluster_index < clusters_to_skip) {
-        uint32_t next = get_next_cluster(cluster);
-        if (next == FAT32_CLUSTER_IOERR) {
-            return -EIO;
-        }
-        if (next >= FAT32_CLUSTER_EOC_MIN) {
-            next = extend_cluster_chain(cluster);
-            if (next == 0) {
-                return -ENOSPC;
-            }
-        }
-        cluster = next;
-        cluster_index++;
+    int err = chain_seek(cluster, start_offset / bytes_per_cluster, 1, &cluster);
+    if (err != 0) {
+        return err;
     }
 
     uint32_t full = valid_bytes / 512;
@@ -2519,6 +2571,7 @@ static int fat32_truncate(struct vfs_vnode *node, vfs_off_t length)
     }
 
     pagecache_invalidate(node);
+    chain_cursor_reset((uint32_t)(uintptr_t)node->internal_info);
 
     /*
      * Same ordering rule as fat32_remove_entry: shrink the entry before the
@@ -2795,6 +2848,16 @@ int fat32_test_dotdot(struct vfs_vnode *dir, uint32_t *out)
     }
     *out = ((uint32_t)sector[1].cluster_high << 16) | sector[1].cluster_low;
     return 0;
+}
+
+uint32_t fat32_test_cluster_bytes(void)
+{
+    return current_fs.sectors_per_cluster * FAT32_SECTOR_SIZE;
+}
+
+unsigned long fat32_test_fat_lookups(void)
+{
+    return fat_lookups;
 }
 
 int fat32_test_read_volume(struct block_device *dev)

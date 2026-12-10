@@ -27,6 +27,10 @@
 // Comfortably larger than any plausible cluster size for a 32 MB volume.
 #define BIG_SIZE 16384
 
+// Long enough that walking the chain from its start for every page would show.
+#define SEQ_FILE "/tfatseq.tmp"
+#define SEQ_SIZE (64 * 1024)
+
 static uint8_t big_pattern[BIG_SIZE];
 static uint8_t big_readback[BIG_SIZE];
 
@@ -338,6 +342,50 @@ void test_fat32(void)
         unsigned long second_reads = block_test_reads - reads_before;
         TEST_ASSERT("unified: a second directory scan reads nothing from the card",
                     first == -ENOENT && second == -ENOENT && first_reads > 0 && second_reads == 0);
+    }
+
+    // A sequential read walks each cluster link about once, not once per page from the start.
+    {
+        static uint8_t seq[SEQ_SIZE], seq_back[SEQ_SIZE];
+        for (size_t i = 0; i < SEQ_SIZE; i++) {
+            seq[i] = (uint8_t)(i * 13 + i / 4096);
+        }
+        int fd = vfs_open(SEQ_FILE, O_RDWR | O_CREAT | O_TRUNC);
+        int written = fd >= 0 && vfs_write(fd, seq, SEQ_SIZE) == SEQ_SIZE;
+        struct vfs_file *f = fd >= 0 ? vfs_test_file_at(fd) : NULL;
+
+        int read_ok = 0;
+        unsigned long lookups = 0;
+        if (written && f) {
+            pagecache_invalidate(f->node);
+            vfs_lseek(fd, 0, SEEK_SET);
+            unsigned long before = fat32_test_fat_lookups();
+            read_ok = vfs_read(fd, seq_back, SEQ_SIZE) == SEQ_SIZE
+                      && memcmp(seq, seq_back, SEQ_SIZE) == 0;
+            lookups = fat32_test_fat_lookups() - before;
+        }
+        unsigned long clusters = SEQ_SIZE / fat32_test_cluster_bytes();
+        TEST_ASSERT("cursor: a sequential read returns every byte", read_ok);
+        TEST_ASSERT("cursor: a sequential read looks up each link about once",
+                    read_ok && lookups <= 2 * clusters);
+
+        // Cut the chain under the cursor, regrow it, and read it all back from the card.
+        int regrown = 0;
+        if (written && f) {
+            memset(seq + 1000, 0x6B, SEQ_SIZE - 1000);
+            regrown = vfs_ftruncate(fd, 1000) == 0 && vfs_lseek(fd, 1000, SEEK_SET) == 1000
+                      && vfs_write(fd, seq + 1000, SEQ_SIZE - 1000) == SEQ_SIZE - 1000;
+            pagecache_invalidate(f->node);
+            vfs_lseek(fd, 0, SEEK_SET);
+            regrown = regrown && vfs_read(fd, seq_back, SEQ_SIZE) == SEQ_SIZE
+                      && memcmp(seq, seq_back, SEQ_SIZE) == 0;
+        }
+        TEST_ASSERT("cursor: a file cut and regrown reads back whole", regrown);
+
+        if (fd >= 0) {
+            vfs_close(fd);
+        }
+        vfs_unlink(SEQ_FILE);
     }
 
     // seeking into a later cluster must land on the right bytes
