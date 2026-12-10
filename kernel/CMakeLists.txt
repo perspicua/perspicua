@@ -19,6 +19,8 @@ endif()
 if(NOT CONFIG_UBSAN)
     list(FILTER KERNEL_SRCS EXCLUDE REGEX "/core/ubsan\\.c$")
 endif()
+# A check that failed inside a handler would call the handler again, without end.
+set_source_files_properties(core/ubsan.c PROPERTIES COMPILE_OPTIONS -fno-sanitize=undefined)
 
 file(GLOB_RECURSE KERNEL_ASMS CONFIGURE_DEPENDS
     "core/*.S"
