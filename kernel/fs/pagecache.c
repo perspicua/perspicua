@@ -4,7 +4,8 @@
  * Every entry is a 4 KB page owned either by a file or by a block device, keyed by
  * (owner ops, owner id, page index), on one hash and one LRU, under one capacity:
  *   - A file page holds 4 KB of a file's contents. The filesystem fills it, it may be dirty,
- *     and it is written back through the vnode's write_page.
+ *     and only pagecache_writeback, pagecache_sync and pagecache_invalidate write it back,
+ *     through the vnode's write_page. Eviction and truncation never do.
  *   - A device page holds PAGE_SIZE / block_size consecutive blocks of a device, for a
  *     filesystem's own structures (FAT, directories) and for raw /dev access. Writes go to
  *     the device first and then update the page, so a device page is never dirty and the
@@ -29,7 +30,6 @@
 #include "core/lock.h"
 
 #define PAGECACHE_HASH_SIZE 256
-#define PAGECACHE_MAX_PAGES 1024 // 4 MB, file and device pages together
 
 struct page_cache_entry {
     // Who owns the page. For a file page, vnode is the one that added it and is used to
@@ -138,34 +138,35 @@ static void free_entry(struct page_cache_entry *entry)
     slab_free(entry);
 }
 
+static void free_chain(struct page_cache_entry *doomed)
+{
+    while (doomed) {
+        struct page_cache_entry *next = doomed->next;
+        free_entry(doomed);
+        doomed = next;
+    }
+}
+
 /*
- * make_room_locked - Evicts least-recently-used unpinned pages until there is room for one.
+ * make_room_locked - Evicts least-recently-used clean, unpinned pages until there is room.
  *
- * A dirty victim is written back first with the lock dropped; it is detached by then, so no
- * one else can reach it. The cap is soft: when every page is pinned the cache grows past it,
- * and another inserter can take the room made here while the lock is dropped.
+ * Eviction never writes a page back: a dirty page stays until pagecache_writeback or
+ * pagecache_sync writes it. Eviction runs inside filesystem calls that hold the
+ * filesystem's lock, and starting writeback there would re-enter the filesystem under it.
+ * The cap is soft: when every page is pinned or dirty, the cache grows past it.
  */
-static void make_room_locked(unsigned long *flags)
+static void make_room_locked(void)
 {
     while (cache_count >= PAGECACHE_MAX_PAGES) {
         struct page_cache_entry *victim = lru_tail;
-        while (victim && victim->pincount != 0) {
+        while (victim && (victim->pincount != 0 || victim->dirty)) {
             victim = victim->lru_prev;
         }
         if (!victim) {
             return;
         }
-
         detach_locked(victim);
-        struct vfs_vnode *vnode = victim->vnode;
-        if (victim->dirty && vnode && vnode->ops && vnode->ops->write_page) {
-            spin_unlock_irqrestore(&pagecache_lock, *flags);
-            vnode->ops->write_page(vnode, victim->page_index, victim->data, PAGE_SIZE);
-            free_entry(victim);
-            *flags = spin_lock_irqsave(&pagecache_lock);
-        } else {
-            free_entry(victim);
-        }
+        free_entry(victim);
     }
 }
 
@@ -232,12 +233,9 @@ int pagecache_add_page(struct vfs_vnode *node, size_t page_index, void *data)
 
     int err = -EEXIST;
     if (!find_file_locked(node, page_index)) {
-        make_room_locked(&flags);
-        // Looked up again: making room may have dropped the lock.
-        if (!find_file_locked(node, page_index)) {
-            // The caller holds a pin until pagecache_put_page.
-            err = insert_locked(node->ops, node->internal_info, page_index, node, data, 1);
-        }
+        make_room_locked();
+        // The caller holds a pin until pagecache_put_page.
+        err = insert_locked(node->ops, node->internal_info, page_index, node, data, 1);
     }
 
     spin_unlock_irqrestore(&pagecache_lock, flags);
@@ -372,6 +370,42 @@ void pagecache_invalidate(struct vfs_vnode *node)
     }
 }
 
+void pagecache_truncate(struct vfs_vnode *node, size_t length)
+{
+    size_t keep_pages = (length + PAGE_SIZE - 1) / PAGE_SIZE;
+    size_t tail = length % PAGE_SIZE;
+    struct page_cache_entry *doomed = NULL;
+
+    unsigned long flags = spin_lock_irqsave(&pagecache_lock);
+    for (size_t h = 0; h < PAGECACHE_HASH_SIZE; h++) {
+        struct page_cache_entry **pp = &hash_table[h];
+        while (*pp) {
+            struct page_cache_entry *entry = *pp;
+            if (entry->owner_ops != node->ops || entry->owner_id != node->internal_info) {
+                pp = &entry->next;
+                continue;
+            }
+
+            if (tail != 0 && entry->page_index == keep_pages - 1) {
+                // The page the new end falls in: what lies past the end must read as zeros.
+                memset((uint8_t *)entry->data + tail, 0, PAGE_SIZE - tail);
+            } else if (entry->page_index >= keep_pages && entry->pincount == 0) {
+                *pp = entry->next;
+                lru_remove(entry);
+                cache_count--;
+                entry->next = doomed;
+                doomed = entry;
+                continue;
+            }
+            pp = &entry->next;
+        }
+    }
+    spin_unlock_irqrestore(&pagecache_lock, flags);
+
+    // No writeback: these pages lie wholly past the file's new end.
+    free_chain(doomed);
+}
+
 void pagecache_drop_page(struct vfs_vnode *node, size_t page_index)
 {
     unsigned long flags = spin_lock_irqsave(&pagecache_lock);
@@ -401,15 +435,6 @@ void pagecache_forget_vnode(struct vfs_vnode *node)
     }
 
     spin_unlock_irqrestore(&pagecache_lock, flags);
-}
-
-static void free_chain(struct page_cache_entry *doomed)
-{
-    while (doomed) {
-        struct page_cache_entry *next = doomed->next;
-        free_entry(doomed);
-        doomed = next;
-    }
 }
 
 void pagecache_discard(void *fs_ops, void *file_id)
@@ -474,11 +499,8 @@ static int fill_device_page(struct block_device *dev, size_t page_index, size_t 
     unsigned long flags = spin_lock_irqsave(&pagecache_lock);
     int cached = 0;
     if (gen == device_write_gen && !find_locked(DEVICE_OWNER, dev, page_index)) {
-        make_room_locked(&flags);
-        // Checked again: making room may have dropped the lock.
-        if (gen == device_write_gen && !find_locked(DEVICE_OWNER, dev, page_index)) {
-            cached = insert_locked(DEVICE_OWNER, dev, page_index, NULL, page, 0) == 0;
-        }
+        make_room_locked();
+        cached = insert_locked(DEVICE_OWNER, dev, page_index, NULL, page, 0) == 0;
     }
     spin_unlock_irqrestore(&pagecache_lock, flags);
 

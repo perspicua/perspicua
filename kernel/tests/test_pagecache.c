@@ -14,6 +14,8 @@
 
 #include "driver/block.h"
 #include "fs/pagecache.h"
+#include "fs/vfs.h"
+#include "mm/pmm.h"
 
 #define RAM_BLOCK_SIZE 512
 // Two whole pages of eight blocks and a partial third, so the device's end falls inside a page.
@@ -81,6 +83,100 @@ static void write_during_fill(struct block_device *dev, size_t first_block)
     (void)first_block;
     pagecache_test_before_fill = NULL;
     race_fired = pagecache_write_blocks(dev, race_data, 2, 1) == 0;
+}
+
+// A file nothing backs: write_page only counts, so a test sees any writeback the cache starts.
+static int file_writebacks;
+
+static int count_write_page(struct vfs_vnode *node, size_t page_index, void *data,
+                            size_t valid_bytes)
+{
+    (void)node;
+    (void)page_index;
+    (void)data;
+    (void)valid_bytes;
+    file_writebacks++;
+    return 0;
+}
+
+static struct vfs_vnode_ops counting_ops = {.write_page = count_write_page};
+
+// Adds a page of value to node at page_index and releases the pin; returns whether it took.
+static int add_filled_page(struct vfs_vnode *node, size_t page_index, uint8_t value)
+{
+    uint8_t *page = pmm_alloc_page();
+    if (!page) {
+        return 0;
+    }
+    memset(page, value, PAGE_SIZE);
+    if (pagecache_add_page(node, page_index, page) != 0) {
+        pmm_free_pages(page);
+        return 0;
+    }
+    pagecache_put_page(node, page_index);
+    return 1;
+}
+
+// Whether node's page page_index is cached and holds value in bytes [from, to).
+static int page_holds(struct vfs_vnode *node, size_t page_index, size_t from, size_t to,
+                      uint8_t value)
+{
+    uint8_t *data = pagecache_get_page(node, page_index);
+    if (!data) {
+        return 0;
+    }
+    int same = 1;
+    for (size_t i = from; same && i < to; i++) {
+        same = data[i] == value;
+    }
+    pagecache_put_page(node, page_index);
+    return same;
+}
+
+static void test_file_pages(void)
+{
+    static struct vfs_vnode dirty_file = {.ops = &counting_ops, .internal_info = (void *)0xd1};
+    static struct vfs_vnode filler = {.ops = &counting_ops, .internal_info = (void *)0xf1};
+    file_writebacks = 0;
+
+    // Eviction never writes back: a dirty page outlives a cache's worth of newer pages.
+    {
+        int added = add_filled_page(&dirty_file, 0, 0xD7);
+        pagecache_mark_dirty(&dirty_file, 0);
+        int filled = 1;
+        for (size_t i = 0; filled && i < PAGECACHE_MAX_PAGES + 8; i++) {
+            filled = add_filled_page(&filler, i, 0x11);
+        }
+        TEST_ASSERT("file: the pages went in", added && filled);
+        TEST_ASSERT("file: a dirty page is never evicted",
+                    page_holds(&dirty_file, 0, 0, PAGE_SIZE, 0xD7));
+        TEST_ASSERT_EQ("file: eviction writes nothing back", file_writebacks, 0);
+        TEST_ASSERT("file: clean pages are evicted to make room",
+                    pagecache_get_page(&filler, 0) == NULL);
+        pagecache_discard(&counting_ops, filler.internal_info);
+        TEST_ASSERT_EQ("file: sync writes the dirty page back", pagecache_sync(), 1);
+        pagecache_discard(&counting_ops, dirty_file.internal_info);
+    }
+
+    // Truncate fits the pages to the new end and writes nothing back.
+    {
+        file_writebacks = 0;
+        int added = add_filled_page(&dirty_file, 0, 0xA0) && add_filled_page(&dirty_file, 1, 0xA1)
+                    && add_filled_page(&dirty_file, 2, 0xA2);
+        pagecache_mark_dirty(&dirty_file, 0);
+        pagecache_truncate(&dirty_file, PAGE_SIZE + 100);
+        TEST_ASSERT("truncate: the pages went in", added);
+        TEST_ASSERT("truncate: a page before the end is untouched, dirty or not",
+                    page_holds(&dirty_file, 0, 0, PAGE_SIZE, 0xA0));
+        TEST_ASSERT("truncate: the last page keeps its bytes up to the end, zeros after",
+                    page_holds(&dirty_file, 1, 0, 100, 0xA1)
+                        && page_holds(&dirty_file, 1, 100, PAGE_SIZE, 0x00));
+        TEST_ASSERT("truncate: a page past the end is dropped",
+                    pagecache_get_page(&dirty_file, 2) == NULL);
+        TEST_ASSERT_EQ("truncate: writes nothing back", file_writebacks, 0);
+        pagecache_clear_dirty(&dirty_file, 0);
+        pagecache_discard(&counting_ops, dirty_file.internal_info);
+    }
 }
 
 void test_pagecache(void)
@@ -174,5 +270,6 @@ void test_pagecache(void)
     }
 
     pagecache_drop_device(&ram_dev);
+    test_file_pages();
     TEST_SUITE_END("Page Cache");
 }

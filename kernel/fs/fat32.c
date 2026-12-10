@@ -2570,7 +2570,6 @@ static int fat32_truncate(struct vfs_vnode *node, vfs_off_t length)
         return 0; // no-op
     }
 
-    pagecache_invalidate(node);
     chain_cursor_reset((uint32_t)(uintptr_t)node->internal_info);
 
     /*
@@ -2629,6 +2628,10 @@ static int fat32_truncate(struct vfs_vnode *node, vfs_off_t length)
         node->file_size = old_size;
         return err;
     }
+
+    // Only now that the cut stands. Under fat32_lock, so no writeback: pagecache_truncate
+    // drops what lies past the end and zeroes the rest of the last page in place.
+    pagecache_truncate(node, (size_t)length);
 
     if (new_tail) {
         set_fat_entry(new_tail, FAT32_CLUSTER_EOC);

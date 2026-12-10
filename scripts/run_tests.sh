@@ -58,7 +58,7 @@ KERNEL_SUITES=(
     "Timer:21"
     "Kernel Log:38"
     "SD Driver:43"
-    "Page Cache:14"
+    "Page Cache:24"
     "Mailbox:4"
     "MMU Dynamic Mapping:46"
     "MMU Per-Process Page Tables:86"

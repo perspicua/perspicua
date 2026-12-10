@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include "fs/vfs.h"
 
+// 4 MB, file and device pages together. Soft: pinned and dirty pages are never evicted.
+#define PAGECACHE_MAX_PAGES 1024
+
 void pagecache_init(void);
 
 /*
@@ -50,6 +53,15 @@ void pagecache_invalidate(struct vfs_vnode *node);
  * and the next file given that key would be served whatever stayed cached.
  */
 void pagecache_discard(void *fs_ops, void *file_id);
+
+/*
+ * pagecache_truncate - Fits a file's cached pages to a new length, without writing any back.
+ *
+ * Pages wholly past length are dropped, and the bytes past length in the page it falls in
+ * are zeroed. Pages before it keep their contents, dirty or not. Safe under the
+ * filesystem's lock, since it starts no writeback.
+ */
+void pagecache_truncate(struct vfs_vnode *node, size_t length);
 
 /*
  * pagecache_drop_page - Removes one page without writing it back, if nothing
