@@ -144,10 +144,14 @@ void test_hung_task(void)
         TEST_ASSERT("hung: the stuck task is the one marked reported",
                     waiter_task && waiter_task->hung_reported);
 
-        unsigned long after = hung_task_reports();
+        // Still the same wait, and still marked, so no later check reports it again. Looks at
+        // the waiter only: the report count also counts any other task that blocks meanwhile.
+        unsigned long since = waiter_task ? waiter_task->uninterruptible_since : 0;
         sched_sleep_ms(2 * TEST_THRESHOLD_MS);
         hung_task_check(timer_get_system_time());
-        TEST_ASSERT_EQ("hung: a stuck task is reported once per wait", hung_task_reports(), after);
+        TEST_ASSERT("hung: a stuck task is reported once per wait",
+                    waiter_task && waiter_task->hung_reported
+                        && waiter_task->uninterruptible_since == since);
 
         kmutex_unlock(&held_mutex);
         if (k) {

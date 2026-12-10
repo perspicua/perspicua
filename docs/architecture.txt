@@ -197,9 +197,10 @@ Drivers and interrupts
   The BCM2711 PM block's watchdog (driver/watchdog.h) is armed only when the
   boot command line (cmdline.txt, or QEMU's -append) contains watchdog=on.
   Before a deliberate reset the kernel writes why into a record at physical
-  0x7f000 (core/reboot.h), and the next boot prints it. With
+  0x7f000 (core/reboot.h), and the next boot prints it. With watchdog=on and
   CONFIG_KDB_ON_PANIC off, a panic resets through the watchdog instead of
-  halting.
+  halting; without watchdog=on it halts, so a panic that recurs on every boot
+  stays on screen instead of resetting forever.
 
 The user/kernel boundary
   Userspace talks to the kernel only through the syscall numbers and struct

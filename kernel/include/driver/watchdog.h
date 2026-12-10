@@ -13,6 +13,11 @@
 // False until the driver has probed; every call below is then a no-op.
 int watchdog_available(void);
 
+// Whether the kernel may use the watchdog on its own: to back up the hung-task detector, and
+// to reset after a panic. Needs watchdog=on on the boot command line, because QEMU resets the
+// moment the watchdog is armed instead of counting down.
+int watchdog_enabled(void);
+
 // Arms the watchdog: the board resets unless it is petted within timeout_s.
 void watchdog_start(unsigned int timeout_s);
 

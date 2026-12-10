@@ -16,6 +16,7 @@
 
 #include "arch/irq.h"
 
+#include "core/cmdline.h"
 #include "driver/device.h"
 
 #define PM_RSTC 0x1c
@@ -37,6 +38,7 @@
 static uintptr_t pm_base;
 static uint32_t armed_ticks;
 static uint32_t boot_reset_status;
+static int opted_in;
 
 static volatile uint32_t *pm_reg(uint32_t offset)
 {
@@ -55,6 +57,11 @@ static void arm_countdown(uint32_t ticks)
 int watchdog_available(void)
 {
     return pm_base != 0;
+}
+
+int watchdog_enabled(void)
+{
+    return watchdog_available() && opted_in;
 }
 
 void watchdog_start(unsigned int timeout_s)
@@ -124,7 +131,9 @@ static int bcm2711_watchdog_probe(struct device *dev)
     }
     pm_base = base;
     boot_reset_status = mmio_read(pm_reg(PM_RSTS));
-    pr_info("watchdog: PM block found, reset status 0x%08x\n", boot_reset_status);
+    opted_in = cmdline_has("watchdog=on");
+    pr_info("watchdog: PM block found, reset status 0x%08x, %s\n", boot_reset_status,
+            opted_in ? "enabled" : "off without watchdog=on");
     return 0;
 }
 

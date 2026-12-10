@@ -15,7 +15,6 @@
 
 #include "stdio.h"
 
-#include "core/cmdline.h"
 #include "core/lock.h"
 #include "core/timer.h"
 #include "debug/backtrace.h"
@@ -25,6 +24,10 @@
 #include "sched/sched.h"
 
 #define HUNG_TASK_BACKTRACE_FRAMES 12
+
+// Reports print with IRQs masked and the task list locked, so a pile-up of stuck tasks gets
+// a line each but only the first few backtraces.
+#define HUNG_TASK_BACKTRACES_PER_CHECK 2
 
 // The detector pets the watchdog on every check, so only a detector that stopped running
 // for this long, with its core, resets the board.
@@ -53,7 +56,23 @@ static void hung_print(const char *fmt, ...)
     printk("%s", line);
 }
 
-static void report_stuck_task(struct task *t, unsigned long stuck_ms)
+// Time from mark to now. A mark set after now was sampled, by a check that waited for the
+// lock, counts as no time rather than wrapping to a huge one.
+static unsigned long ms_since(unsigned long mark, unsigned long now)
+{
+    return now > mark ? now - mark : 0;
+}
+
+struct check_state {
+    unsigned long now;
+    int reported;
+    int backtraces_left;
+    int backtraces_skipped;
+};
+
+// The task was BLOCKED when checked, but may wake while its stack is walked: the walk stays
+// inside that stack, so the worst case is a garbled backtrace.
+static void report_stuck_task(struct task *t, unsigned long stuck_ms, struct check_state *state)
 {
     // A blocked task has not exited, so its process has not been reaped.
     struct process *p = t->pid ? process_slot(t->pid) : NULL;
@@ -64,13 +83,13 @@ static void report_stuck_task(struct task *t, unsigned long stuck_ms)
         pr_warn("hung_task: kernel task %lu stuck for %lu ms in an uninterruptible wait\n", t->id,
                 stuck_ms);
     }
-    backtrace_print_task(t, HUNG_TASK_BACKTRACE_FRAMES, hung_print);
+    if (state->backtraces_left > 0) {
+        state->backtraces_left--;
+        backtrace_print_task(t, HUNG_TASK_BACKTRACE_FRAMES, hung_print);
+    } else {
+        state->backtraces_skipped++;
+    }
 }
-
-struct check_state {
-    unsigned long now;
-    int reported;
-};
 
 static void check_task(struct task *t, void *arg)
 {
@@ -84,12 +103,13 @@ static void check_task(struct task *t, void *arg)
     if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != SCHED_TASK_BLOCKED) {
         return;
     }
-    if (state->now - since < hung_threshold_ms) {
+    unsigned long stuck_ms = ms_since(since, state->now);
+    if (stuck_ms < hung_threshold_ms) {
         return;
     }
 
     t->hung_reported = 1;
-    report_stuck_task(t, state->now - since);
+    report_stuck_task(t, stuck_ms, state);
     state->reported++;
 }
 
@@ -104,7 +124,7 @@ static void check_core(int cpu, struct check_state *state)
         return;
     }
 
-    unsigned long silent_ms = state->now - core_last_moved[cpu];
+    unsigned long silent_ms = ms_since(core_last_moved[cpu], state->now);
     if (core_stall_reported[cpu] || silent_ms < hung_threshold_ms) {
         return;
     }
@@ -116,7 +136,12 @@ static void check_core(int cpu, struct check_state *state)
 
 int hung_task_check(unsigned long now)
 {
-    struct check_state state = {.now = now, .reported = 0};
+    struct check_state state = {
+        .now = now,
+        .reported = 0,
+        .backtraces_left = HUNG_TASK_BACKTRACES_PER_CHECK,
+        .backtraces_skipped = 0,
+    };
 
     unsigned long flags = spin_lock_irqsave(&hung_check_lock);
 
@@ -127,6 +152,10 @@ int hung_task_check(unsigned long now)
         }
     }
     hung_report_count += (unsigned long)state.reported;
+    if (state.backtraces_skipped > 0) {
+        pr_warn("hung_task: %d of those stuck tasks shown without a backtrace\n",
+                state.backtraces_skipped);
+    }
 
     spin_unlock_irqrestore(&hung_check_lock, flags);
     return state.reported;
@@ -164,8 +193,7 @@ void hung_task_init(void)
     }
     pr_info("hung_task: reporting waits and tick silences over %lu ms\n", hung_threshold_ms);
 
-    // Opt-in: QEMU resets the moment the watchdog is armed instead of counting down.
-    if (cmdline_has("watchdog=on") && watchdog_available()) {
+    if (watchdog_enabled()) {
         watchdog_start(HUNG_TASK_WATCHDOG_TIMEOUT_S);
         pr_info("hung_task: watchdog armed, %d s without a check resets the board\n",
                 HUNG_TASK_WATCHDOG_TIMEOUT_S);

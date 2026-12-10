@@ -32,7 +32,7 @@ static volatile struct reboot_record *record(void)
 static int record_valid(const volatile struct reboot_record *r)
 {
     return r->magic == REBOOT_RECORD_MAGIC && r->reason_check == ~r->reason
-           && r->reason <= REBOOT_REASON_REQUESTED;
+           && r->reason <= REBOOT_REASON_PANIC;
 }
 
 // A reset drops whatever is still in the data cache, so the record is pushed out to RAM.
@@ -54,8 +54,6 @@ const char *reboot_reason_name(enum reboot_reason reason)
             return "the watchdog fired, or the board was reset from outside";
         case REBOOT_REASON_PANIC:
             return "kernel panic";
-        case REBOOT_REASON_REQUESTED:
-            return "requested reset";
         case REBOOT_REASON_UNKNOWN:
         default:
             return "power-on, or no record survived";

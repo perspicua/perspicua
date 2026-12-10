@@ -326,8 +326,8 @@ work it helps debug; 11; 6; 16 (on top of 5); 15; 7.
         Whether that page survives on a Pi is what the probe measures; if it
         does not, the record moves to a page the table shows does. QEMU's PM
         block resets the moment the watchdog is armed instead of counting
-        down, so the backstop is off unless cmdline.txt says watchdog=on
-        (pi4-boot/cmdline.txt does). `just crash-test watchdog` boots the
+        down, so the backstop, and the reset after a panic, are off unless
+        cmdline.txt says watchdog=on (pi4-boot/cmdline.txt does). `just crash-test watchdog` boots the
         probe and checks the second boot's report.
 
   10. Per-CPU data API [DONE]

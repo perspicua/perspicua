@@ -17,7 +17,6 @@ enum reboot_reason {
     // deliberate reset: the watchdog fired, or something outside the kernel reset the board.
     REBOOT_REASON_RUNNING,
     REBOOT_REASON_PANIC,
-    REBOOT_REASON_REQUESTED,
 };
 
 // Reads and reports why the previous boot ended, then marks this boot as running. Once the

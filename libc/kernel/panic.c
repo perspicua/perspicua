@@ -203,11 +203,12 @@ void panic_full(const char *msg, const char *file, int line, unsigned long fp,
     }
 #else
     // Unattended: reboot, so the board comes back on its own and the next boot says why.
-    if (watchdog_available()) {
+    // Only when asked for: a panic that recurs on every boot would otherwise reset forever.
+    if (watchdog_enabled()) {
         panic_printf("\n--- Resetting through the watchdog ---\n\n");
         reboot_with_reason(REBOOT_REASON_PANIC);
     }
-    panic_printf("\n--- CONFIG_KDB_ON_PANIC is off and there is no watchdog; halting ---\n\n");
+    panic_printf("\n--- CONFIG_KDB_ON_PANIC is off and watchdog=on is not set; halting ---\n\n");
 #endif
 
     panic_printf("\n--- All CPU cores halted ---\n\n");

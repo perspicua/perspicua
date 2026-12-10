@@ -257,8 +257,9 @@ BOOTING
 THE WATCHDOG AND WHAT SURVIVES A RESET
 --------------------------------------------------------------------------------
 cmdline.txt holds the kernel's command line. With watchdog=on in it the kernel
-arms the PM block's watchdog, and a kernel that stops for 10 s resets the
-board. Each boot prints why the last one ended:
+arms the PM block's watchdog: a kernel that stops for 10 s resets the board,
+and so does a panic once its report is printed. Each boot prints why the last
+one ended:
 
     reboot: boot 2; the last one ended in: kernel panic
 
