@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 
+#include "signal.h"
 #include "stdio.h"
 #include "string.h"
 #include "sys/wait.h"
@@ -74,7 +75,10 @@ static inline int utest_run(const char *input, char *out, int size, int *len, vo
     if (flags & UTEST_STDIN) {
         close(in[0]);
         if (input) {
+            // A child may exit without reading its input; that must not kill the test.
+            sighandler_t old = signal(SIGPIPE, SIG_IGN);
             write(in[1], input, strlen(input));
+            signal(SIGPIPE, old);
         }
         close(in[1]);
     }
