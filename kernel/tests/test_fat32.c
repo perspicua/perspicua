@@ -27,6 +27,10 @@
 // Comfortably larger than any plausible cluster size for a 32 MB volume.
 #define BIG_SIZE 16384
 
+// Long enough that walking the chain from its start for every page would show.
+#define SEQ_FILE "/tfatseq.tmp"
+#define SEQ_SIZE (64 * 1024)
+
 static uint8_t big_pattern[BIG_SIZE];
 static uint8_t big_readback[BIG_SIZE];
 
@@ -294,7 +298,7 @@ void test_fat32(void)
         if (f) {
             pagecache_invalidate(f->node);
         }
-        block_cache_invalidate();
+        pagecache_drop_device(block_device_lookup("sd0"));
 
         memset(big_readback, 0, BIG_SIZE);
         int got = vfs_read(fd, big_readback, BIG_SIZE);
@@ -302,6 +306,86 @@ void test_fat32(void)
         TEST_ASSERT("chain data intact", memcmp(big_readback, big_pattern, BIG_SIZE) == 0);
 
         vfs_close(fd);
+    }
+
+    // One cache: a file's bytes live in its own pages only, and reading it again from the card
+    // fills no device page. The FAT sectors its chain needs were cached by the read above.
+    {
+        int fd = vfs_open(BIG_FILE, O_RDONLY);
+        struct vfs_file *f = fd >= 0 ? vfs_test_file_at(fd) : NULL;
+        int read_ok = 0;
+        unsigned long fills = 0, card_reads = 0;
+        if (f) {
+            pagecache_invalidate(f->node);
+            unsigned long fills_before = pagecache_test_device_fills;
+            unsigned long reads_before = block_test_reads;
+            read_ok = vfs_read(fd, big_readback, BIG_SIZE) == BIG_SIZE;
+            fills = pagecache_test_device_fills - fills_before;
+            card_reads = block_test_reads - reads_before;
+        }
+        if (fd >= 0) {
+            vfs_close(fd);
+        }
+        TEST_ASSERT("unified: a file read reaches the card but fills no device page",
+                    read_ok && card_reads > 0 && fills == 0);
+    }
+
+    // A directory scan the cache already holds reads nothing from the card the second time.
+    {
+        struct stat st;
+        pagecache_drop_device(block_device_lookup("sd0"));
+        unsigned long reads_before = block_test_reads;
+        int first = vfs_stat("/tfatnone.tmp", &st);
+        unsigned long first_reads = block_test_reads - reads_before;
+        reads_before = block_test_reads;
+        int second = vfs_stat("/tfatnone.tmp", &st);
+        unsigned long second_reads = block_test_reads - reads_before;
+        TEST_ASSERT("unified: a second directory scan reads nothing from the card",
+                    first == -ENOENT && second == -ENOENT && first_reads > 0 && second_reads == 0);
+    }
+
+    // A sequential read walks each cluster link about once, not once per page from the start.
+    {
+        static uint8_t seq[SEQ_SIZE], seq_back[SEQ_SIZE];
+        for (size_t i = 0; i < SEQ_SIZE; i++) {
+            seq[i] = (uint8_t)(i * 13 + i / 4096);
+        }
+        int fd = vfs_open(SEQ_FILE, O_RDWR | O_CREAT | O_TRUNC);
+        int written = fd >= 0 && vfs_write(fd, seq, SEQ_SIZE) == SEQ_SIZE;
+        struct vfs_file *f = fd >= 0 ? vfs_test_file_at(fd) : NULL;
+
+        int read_ok = 0;
+        unsigned long lookups = 0;
+        if (written && f) {
+            pagecache_invalidate(f->node);
+            vfs_lseek(fd, 0, SEEK_SET);
+            unsigned long before = fat32_test_fat_lookups();
+            read_ok = vfs_read(fd, seq_back, SEQ_SIZE) == SEQ_SIZE
+                      && memcmp(seq, seq_back, SEQ_SIZE) == 0;
+            lookups = fat32_test_fat_lookups() - before;
+        }
+        unsigned long clusters = SEQ_SIZE / fat32_test_cluster_bytes();
+        TEST_ASSERT("cursor: a sequential read returns every byte", read_ok);
+        TEST_ASSERT("cursor: a sequential read looks up each link about once",
+                    read_ok && lookups <= 2 * clusters);
+
+        // Cut the chain under the cursor, regrow it, and read it all back from the card.
+        int regrown = 0;
+        if (written && f) {
+            memset(seq + 1000, 0x6B, SEQ_SIZE - 1000);
+            regrown = vfs_ftruncate(fd, 1000) == 0 && vfs_lseek(fd, 1000, SEEK_SET) == 1000
+                      && vfs_write(fd, seq + 1000, SEQ_SIZE - 1000) == SEQ_SIZE - 1000;
+            pagecache_invalidate(f->node);
+            vfs_lseek(fd, 0, SEEK_SET);
+            regrown = regrown && vfs_read(fd, seq_back, SEQ_SIZE) == SEQ_SIZE
+                      && memcmp(seq, seq_back, SEQ_SIZE) == 0;
+        }
+        TEST_ASSERT("cursor: a file cut and regrown reads back whole", regrown);
+
+        if (fd >= 0) {
+            vfs_close(fd);
+        }
+        vfs_unlink(SEQ_FILE);
     }
 
     // seeking into a later cluster must land on the right bytes
@@ -314,7 +398,7 @@ void test_fat32(void)
         if (f) {
             pagecache_invalidate(f->node);
         }
-        block_cache_invalidate();
+        pagecache_drop_device(block_device_lookup("sd0"));
 
         const int offset = 8192;
         vfs_off_t pos = vfs_lseek(fd, offset, SEEK_SET);
@@ -351,7 +435,7 @@ void test_fat32(void)
         struct vfs_file *f = vfs_test_file_at(fd);
         TEST_ASSERT("run file has an open-file object", f != NULL);
         pagecache_invalidate(f->node);
-        block_cache_invalidate();
+        pagecache_drop_device(block_device_lookup("sd0"));
 
         memset(back, 0, sizeof(back));
         TEST_ASSERT_EQ("rewind run file", (int)vfs_lseek(fd, 0, SEEK_SET), 0);
@@ -905,7 +989,7 @@ void test_fat32(void)
         struct vfs_file *f = fd >= 0 ? vfs_test_file_at(fd) : NULL;
         if (f) {
             pagecache_invalidate(f->node);
-            block_cache_invalidate();
+            pagecache_drop_device(block_device_lookup("sd0"));
             vfs_lseek(fd, 0, SEEK_SET);
             zeros = vfs_read(fd, back, sizeof(back)) == (int)sizeof(back);
             for (size_t i = 0; zeros && i < sizeof(back); i++) {
@@ -921,7 +1005,7 @@ void test_fat32(void)
         TEST_ASSERT("tail: write, shrink and extend", tails);
         if (f) {
             pagecache_invalidate(f->node);
-            block_cache_invalidate();
+            pagecache_drop_device(block_device_lookup("sd0"));
             vfs_lseek(fd, 0, SEEK_SET);
             tails = vfs_read(fd, back, 5001) == 5001 && back[5000] == 'y';
             for (size_t i = 10; tails && i < 5000; i++) {

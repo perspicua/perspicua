@@ -36,11 +36,11 @@ SOURCE TREE
                         process model (address space, fd table, exec/exit).
     fs/                 VFS core plus the concrete filesystems and helpers:
                         fat32, devfs, procfs, the pipe implementation, and the
-                        page cache.
+                        page cache, the one cache of disk contents.
     driver/             Device drivers: uart, gic (interrupt controller), gpio,
                         mailbox, framebuffer (fb) + fb_console + graphics, sd
-                        (card) + block (block cache), and the device/probe
-                        model.
+                        (card) + block (registry and range checks), and the
+                        device/probe model.
     devicetree/         The flattened-devicetree (FDT) parser used at boot.
     init/               main.c — the kernel entry point and init sequence.
     tests/              In-kernel test suites (compiled in only under
@@ -172,10 +172,18 @@ Filesystems
   resolve through mounts. FAT32 is the on-disk root and is serialized under a
   sleeping mutex (recursive because page-cache eviction re-enters write_page).
   devfs exposes device nodes (console, fb0, block devices); procfs exposes
-  kernel state as text; pipes round out the set. File data flows through a page
-  cache; block I/O flows through a block cache in the sd/block drivers. The page
-  cache pins a page while a caller holds it; the block cache is write-through
-  and copies blocks in and out under its lock.
+  kernel state as text; pipes round out the set. One page cache (fs/pagecache.h)
+  holds every cached byte of disk: a file's pages, and a block device's pages for
+  the FAT, directories and raw /dev access, on one LRU under one 4 MB cap. File
+  data is read straight from the card into the file's page, so it is cached once.
+  Device-page writes go through to the card before they return, so the card is
+  never behind the cache. A page is pinned while a caller holds it; eviction
+  takes only clean, unpinned pages and never writes back, so it is safe under a
+  filesystem's lock. The block layer (driver/block.h) refuses any request that
+  leaves its device with -EIO, before the driver sees it, since block numbers
+  are often worked out from untrusted disk contents. FAT32 keeps a cursor into
+  each open file's cluster chain, so reading a file in order walks each link
+  once.
 
 Kernel log
   printk writes each message to a 64 KB ring of records (core/klog.h) before it
