@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #include "fcntl.h"
+#include "limits.h"
 #include "signal.h"
 #include "stdio.h"
 #include "stdlib.h"
@@ -101,6 +102,12 @@ static void test_head_tail(void)
     check("head defaults to 10",
           outputs(fifteen, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n", (char *[]){"head", NULL}));
     check("head -n0", outputs(fifteen, "", (char *[]){"head", "-n0", NULL}));
+
+    // More than the pipe holds, so the write is still under way when head exits unread.
+    static char flood[4 * PIPE_BUF + 1];
+    memset(flood, 'x', sizeof(flood) - 1);
+    check("a tool that leaves its input unread",
+          outputs(flood, "", (char *[]){"head", "-n0", NULL}));
     check("tail -n 2", outputs(fifteen, "14\n15\n", (char *[]){"tail", "-n", "2", NULL}));
     check("tail keeps a missing final newline missing",
           outputs("a\nb", "b", (char *[]){"tail", "-n", "1", NULL}));
