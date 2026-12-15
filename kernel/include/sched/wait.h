@@ -44,11 +44,20 @@ int wq_timed_out(unsigned long deadline);
 void wq_timeout_arm(unsigned long deadline);
 void wq_timeout_cancel(void);
 
+// Brackets a wait that is uninterruptible and has no timeout: the one kind the hung-task
+// detector watches, as only a missed wakeup or a deadlock can keep it blocked for good.
+void wq_uninterruptible_begin(void);
+void wq_uninterruptible_end(void);
+
 #define __wq_wait_event(wq, cond, interruptible, has_lock, lock, timeout_ms) \
     ({                                                                       \
         int __ret = 0;                                                       \
         unsigned long __deadline = wq_deadline(timeout_ms);                  \
+        int __watched = !(interruptible) && !__deadline;                     \
         struct wait_entry __e = {0};                                         \
+        if (__watched) {                                                     \
+            wq_uninterruptible_begin();                                      \
+        }                                                                    \
         for (;;) {                                                           \
             unsigned long __flags = 0;                                       \
             if (!(has_lock)) {                                               \
@@ -87,6 +96,9 @@ void wq_timeout_cancel(void);
                 wq_wake_one(wq);                                             \
             }                                                                \
             break;                                                           \
+        }                                                                    \
+        if (__watched) {                                                     \
+            wq_uninterruptible_end();                                        \
         }                                                                    \
         __ret;                                                               \
     })

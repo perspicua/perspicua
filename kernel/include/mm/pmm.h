@@ -30,6 +30,9 @@ int pmm_get_ram_ranges(const struct pmm_range **ranges);
 
 void pmm_reserve_range(unsigned long phys_start, unsigned long size, const char *tag);
 
+// Whether any of [phys_start, phys_start + size) is already reserved.
+int pmm_range_is_reserved(unsigned long phys_start, unsigned long size);
+
 // A zeroed 4 KB page.
 void *pmm_alloc_page(void);
 

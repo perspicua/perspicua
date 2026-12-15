@@ -163,3 +163,17 @@ void wq_timeout_cancel(void)
 {
     sched_timeout_cancel(sched_current_task());
 }
+
+void wq_uninterruptible_begin(void)
+{
+    struct task *t = sched_current_task();
+    t->hung_reported = 0;
+    // Never 0, which means "not in such a wait", even in the first millisecond after boot.
+    unsigned long now = timer_get_system_time();
+    __atomic_store_n(&t->uninterruptible_since, now ? now : 1, __ATOMIC_RELEASE);
+}
+
+void wq_uninterruptible_end(void)
+{
+    __atomic_store_n(&sched_current_task()->uninterruptible_since, 0, __ATOMIC_RELEASE);
+}
