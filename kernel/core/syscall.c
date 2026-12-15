@@ -1175,7 +1175,6 @@ static int64_t sync_handler(struct exception_trap_frame *tf)
 {
     (void)tf;
     pagecache_sync();
-    block_cache_sync();
     return 0;
 }
 

@@ -143,6 +143,12 @@ int fat32_test_geometry_from_bpb(const struct fat32_bpb *bpb, uint32_t partition
 // The cluster a directory's ".." entry records.
 int fat32_test_dotdot(struct vfs_vnode *dir, uint32_t *out);
 
+// The mounted volume's cluster size in bytes.
+uint32_t fat32_test_cluster_bytes(void);
+
+// FAT entries looked up since boot.
+unsigned long fat32_test_fat_lookups(void);
+
 // The mount path up to the point it would replace the mounted volume.
 int fat32_test_read_volume(struct block_device *dev);
 
