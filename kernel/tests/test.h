@@ -176,6 +176,7 @@ void test_tty_scheduler(void);
 void test_ktimer(void);
 void test_kthread(void);
 void test_hung_task(void);
+void test_ipi(void);
 #ifdef CONFIG_LOCKDEP
 void test_lockdep_scheduler(void);
 void test_lockdep_spin(void);

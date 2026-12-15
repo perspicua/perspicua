@@ -116,7 +116,7 @@ static int core_other_than_mine(void)
     irq_restore(flags);
 
     for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
-        if (cpu != mine && sched_cpu_online(cpu)) {
+        if (cpu != mine && sched_core_online(cpu)) {
             return cpu;
         }
     }

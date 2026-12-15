@@ -147,7 +147,7 @@ int hung_task_check(unsigned long now)
 
     sched_for_each_task(check_task, &state);
     for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
-        if (sched_cpu_online(cpu)) {
+        if (sched_core_online(cpu)) {
             check_core(cpu, &state);
         }
     }

@@ -46,6 +46,7 @@ This describes what exists today. For planned work see
   kernel threads that take an argument, can be pinned, stopped and joined
 - A hung-task detector that names a task stuck in an uninterruptible wait, and
   a core that stopped ticking
+- Reschedule IPIs: a woken task runs on an idle core at once, not at its next tick
 - Preemptible kernel: a task can be switched out anywhere outside a spinlock
 - Sleeping locks: mutex, semaphore, completion, and reader-writer semaphore
 - `fork`, `exec` (ELF loader), `exit`, `waitpid`

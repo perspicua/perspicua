@@ -79,6 +79,7 @@ void run_scheduler_tests(void)
     test_ktimer();
     test_kthread();
     test_hung_task();
+    test_ipi();
     test_lockdep_scheduler();
     test_lockdep_spin();
 

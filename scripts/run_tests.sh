@@ -88,6 +88,7 @@ KERNEL_SUITES=(
     "Kernel Timers:23"
     "Kernel Threads:17"
     "Hung Task:8"
+    "IPI:22"
     "Signals:54"
 )
 

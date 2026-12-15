@@ -124,7 +124,8 @@ struct sched_stats {
     uint64_t idle_count;
 };
 
-// Puts t on the calling core's run queue; the caller may be preemptible.
+// Puts t on the calling core's run queue, or on the one it is pinned to, and wakes an idle core
+// that can run it. The caller may be preemptible.
 void sched_enqueue(struct task *t);
 void sched_init(void);
 void sched_secondary_init(void);
@@ -150,12 +151,12 @@ int sched_task_set_blocked(struct task *t);
 int sched_task_set_stopped(struct task *t);
 int sched_task_is_idle(const struct task *t);
 
-// A core is online once it has its idle task.
-int sched_cpu_online(int cpu);
-
 // Calls fn on every task, with the task list locked and IRQs masked: fn must not sleep, and
 // must not create a task or take a scheduler lock.
 void sched_for_each_task(void (*fn)(struct task *t, void *arg), void *arg);
+
+// True once cpu has its idle task; false for a number no core has.
+int sched_core_online(int cpu);
 
 // Wakes a BLOCKED task at deadline (ms) unless something wakes it first. Armed on this core.
 void sched_timeout_arm(struct task *t, unsigned long deadline);

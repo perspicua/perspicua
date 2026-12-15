@@ -15,11 +15,11 @@
 #include "arch/exception.h"
 
 #include "arch/irq.h"
+#include "core/ipi.h"
 #include "core/reboot.h"
 #include "core/timer.h"
 #include "debug/backtrace.h"
 #include "debug/kdb.h"
-#include "driver/gic.h"
 #include "driver/watchdog.h"
 #include "sched/sched.h"
 
@@ -172,7 +172,7 @@ void panic_full(const char *msg, const char *file, int line, unsigned long fp,
 
     asm volatile("dsb ish" ::: "memory");
 
-    gic_send_panic_ipi();
+    ipi_send_others(IPI_PANIC);
 
     unsigned long uptime_ms = timer_get_system_time();
 
