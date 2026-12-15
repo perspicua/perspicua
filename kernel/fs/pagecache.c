@@ -486,7 +486,8 @@ static int fill_device_page(struct block_device *dev, size_t page_index, size_t 
     int res = dev->read_blocks(dev, page, first, present);
     if (res != 0) {
         pmm_free_pages(page);
-        return res;
+        // A bad block elsewhere in the page must not fail a read that does not include it.
+        return dev->read_blocks(dev, out, first + offset, count);
     }
 #ifdef CONFIG_TESTS
     __atomic_fetch_add(&pagecache_test_device_fills, 1, __ATOMIC_RELAXED);

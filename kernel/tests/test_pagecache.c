@@ -24,6 +24,8 @@
 static uint8_t ram[RAM_BLOCKS * RAM_BLOCK_SIZE];
 static int ram_reads;
 static int ram_writes_fail;
+// A block whose reads fail, as a bad sector on a card does; -1 for none.
+static long ram_bad_block = -1;
 
 static int ram_read_blocks(struct block_device *dev, void *buffer, size_t start_block,
                            size_t num_blocks)
@@ -31,6 +33,10 @@ static int ram_read_blocks(struct block_device *dev, void *buffer, size_t start_
     (void)dev;
     if (start_block + num_blocks > RAM_BLOCKS) {
         return -EINVAL; // The cache must never ask for blocks past the end.
+    }
+    if (ram_bad_block >= 0 && (size_t)ram_bad_block >= start_block
+        && (size_t)ram_bad_block < start_block + num_blocks) {
+        return -EIO;
     }
     ram_reads++;
     memcpy(buffer, ram + start_block * RAM_BLOCK_SIZE, num_blocks * RAM_BLOCK_SIZE);
@@ -267,6 +273,19 @@ void test_pagecache(void)
         int second = pagecache_read_blocks(&ram_dev, buf, 2, 1);
         TEST_ASSERT("race: the write landed inside the read", first == 0 && race_fired);
         TEST_ASSERT("race: the next read sees the write", second == 0 && block_is(buf, 0xE7));
+    }
+
+    // A bad block fails only the reads that include it, not its neighbours in the page.
+    {
+        fill_ram();
+        pagecache_drop_device(&ram_dev);
+        ram_bad_block = 3;
+        int good = pagecache_read_blocks(&ram_dev, buf, 5, 1);
+        int bad = pagecache_read_blocks(&ram_dev, buf + RAM_BLOCK_SIZE, 3, 1);
+        ram_bad_block = -1;
+        TEST_ASSERT("bad block: a neighbour in its page still reads",
+                    good == 0 && block_is(buf, 6));
+        TEST_ASSERT_EQ("bad block: the bad block itself fails", bad, -EIO);
     }
 
     pagecache_drop_device(&ram_dev);
