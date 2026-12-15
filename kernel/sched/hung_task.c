@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include "stdio.h"
+#include "string.h"
 
 #include "core/lock.h"
 #include "core/timer.h"
@@ -70,15 +71,36 @@ struct check_state {
     int backtraces_skipped;
 };
 
+// Copied under the table lock, since the task may wake, exit and be reaped once checked.
+static int task_process_name(const struct task *t, char *out, size_t len)
+{
+    int found = 0;
+    unsigned long flags = spin_lock_irqsave(&process_table_lock);
+    struct process *p = t->pid ? process_slot(t->pid) : NULL;
+    if (p && p->main_task == t) {
+        strncpy(out, p->name, len - 1);
+        out[len - 1] = '\0';
+        found = 1;
+    }
+    spin_unlock_irqrestore(&process_table_lock, flags);
+    return found;
+}
+
+#ifdef CONFIG_TESTS
+int hung_task_test_process_name(const struct task *t, char *out, size_t len)
+{
+    return task_process_name(t, out, len);
+}
+#endif
+
 // The task was BLOCKED when checked, but may wake while its stack is walked: the walk stays
 // inside that stack, so the worst case is a garbled backtrace.
 static void report_stuck_task(struct task *t, unsigned long stuck_ms, struct check_state *state)
 {
-    // A blocked task has not exited, so its process has not been reaped.
-    struct process *p = t->pid ? process_slot(t->pid) : NULL;
-    if (p) {
+    char name[sizeof(((struct process *)0)->name)];
+    if (task_process_name(t, name, sizeof(name))) {
         pr_warn("hung_task: pid %u (%s) stuck for %lu ms in an uninterruptible wait\n",
-                (unsigned)t->pid, p->name, stuck_ms);
+                (unsigned)t->pid, name, stuck_ms);
     } else {
         pr_warn("hung_task: kernel task %lu stuck for %lu ms in an uninterruptible wait\n", t->id,
                 stuck_ms);

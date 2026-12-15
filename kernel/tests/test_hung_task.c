@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "string.h"
+
 #include "arch/cpu.h"
 #include "arch/irq.h"
 
@@ -14,6 +16,7 @@
 #include "core/timer.h"
 #include "sched/hung_task.h"
 #include "sched/kthread.h"
+#include "sched/process.h"
 #include "sched/sched.h"
 #include "sched/wait.h"
 
@@ -185,6 +188,26 @@ void test_hung_task(void)
         hung_task_set_threshold_ms(saved_threshold);
         if (k) {
             kthread_join(k);
+        }
+    }
+
+    // A report names a process only through its own task, not a pid slot reused since.
+    {
+        static struct task fake;
+        char name[64];
+        int pid = process_test_claim_slot();
+        TEST_ASSERT("setup: a process slot", pid > 0);
+        if (pid > 0) {
+            fake.pid = (uint32_t)pid;
+            strcpy(process_table[pid]->name, "probe");
+            TEST_ASSERT("hung: a pid whose process has another task is not named",
+                        !hung_task_test_process_name(&fake, name, sizeof(name)));
+            process_table[pid]->main_task = &fake;
+            TEST_ASSERT("hung: the process's own task is named after it",
+                        hung_task_test_process_name(&fake, name, sizeof(name))
+                            && strcmp(name, "probe") == 0);
+            process_table[pid]->main_task = NULL;
+            process_test_release_slot((uint32_t)pid);
         }
     }
 

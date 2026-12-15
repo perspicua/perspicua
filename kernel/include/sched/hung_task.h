@@ -5,6 +5,8 @@
 #ifndef PERSPICUA_SCHED_HUNG_TASK_H
 #define PERSPICUA_SCHED_HUNG_TASK_H
 
+#include <stddef.h>
+
 #define HUNG_TASK_THRESHOLD_MS 10000
 #define HUNG_TASK_CHECK_MS     1000
 
@@ -22,5 +24,12 @@ unsigned long hung_task_set_threshold_ms(unsigned long ms);
 
 // Reports made since boot, by the thread and by direct checks alike.
 unsigned long hung_task_reports(void);
+
+#ifdef CONFIG_TESTS
+struct task;
+
+// The name a report gives t's process, copied to out; 0 if t is no process's main task.
+int hung_task_test_process_name(const struct task *t, char *out, size_t len);
+#endif
 
 #endif // PERSPICUA_SCHED_HUNG_TASK_H
