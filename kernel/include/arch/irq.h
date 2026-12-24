@@ -44,7 +44,8 @@ static inline int irqs_enabled(void)
 // ctx is passed back to the handler, name shows in /proc/interrupts; -errno if taken or invalid.
 int request_irq(unsigned int irq, irq_handler_t handler, void *ctx, const char *name);
 
-// The caller masks the line at the GIC first, so nothing fires against a cleared entry.
+// The caller masks the line at the GIC first, so nothing fires against a cleared entry. On return
+// the handler is not running on any core, so never call it from the handler itself.
 int free_irq(unsigned int irq);
 
 // An unclaimed line still reports IRQ_HANDLED, so the GIC closes it rather than leave it pending.

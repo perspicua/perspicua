@@ -115,6 +115,7 @@ int block_write(struct block_device *dev, const void *buffer, size_t first, size
 
 static struct block_device *devices[BLOCK_MAX_DEVICES];
 static size_t nr_devices = 0;
+static spinlock_t devices_lock = SPINLOCK_INIT;
 
 static int block_device_vfs_read(struct vfs_file *file, void *buffer, size_t size,
                                  vfs_off_t *offset)
@@ -170,12 +171,16 @@ void block_device_register(struct block_device *dev)
         return;
     }
 
-    if (nr_devices >= BLOCK_MAX_DEVICES) {
+    unsigned long flags = spin_lock_irqsave(&devices_lock);
+    int full = nr_devices >= BLOCK_MAX_DEVICES;
+    if (!full) {
+        devices[nr_devices++] = dev;
+    }
+    spin_unlock_irqrestore(&devices_lock, flags);
+    if (full) {
         pr_err("block: registration failed: table full\n");
         return;
     }
-
-    devices[nr_devices++] = dev;
 
     if (devfs_register_device(dev->name, &block_device_vfs_ops, dev) != 0) {
         pr_err("block: failed to register /dev/%s\n", dev->name);
@@ -185,27 +190,47 @@ void block_device_register(struct block_device *dev)
             dev->block_size);
 }
 
+void block_device_unregister(struct block_device *dev)
+{
+    unsigned long flags = spin_lock_irqsave(&devices_lock);
+    size_t i = 0;
+    while (i < nr_devices && devices[i] != dev) {
+        i++;
+    }
+    int found = i < nr_devices;
+    for (; i + 1 < nr_devices; i++) {
+        devices[i] = devices[i + 1];
+    }
+    nr_devices -= (size_t)found;
+    spin_unlock_irqrestore(&devices_lock, flags);
+
+    if (found) {
+        devfs_unregister_device(dev->name);
+        pagecache_drop_device(dev);
+    }
+}
+
 struct block_device *block_device_lookup(const char *name)
 {
-    if (!name) {
-        return NULL;
-    }
-
-    for (size_t i = 0; i < nr_devices; i++) {
-        if (devices[i] && strcmp(name, devices[i]->name) == 0) {
-            return devices[i];
+    struct block_device *found = NULL;
+    unsigned long flags = spin_lock_irqsave(&devices_lock);
+    for (size_t i = 0; name && !found && i < nr_devices; i++) {
+        if (strcmp(name, devices[i]->name) == 0) {
+            found = devices[i];
         }
     }
-
-    return NULL;
+    spin_unlock_irqrestore(&devices_lock, flags);
+    return found;
 }
 
 int block_in_flight(size_t index, const char **name, struct block_flight *out, size_t max)
 {
-    if (index >= nr_devices) {
+    unsigned long table_flags = spin_lock_irqsave(&devices_lock);
+    struct block_device *dev = index < nr_devices ? devices[index] : NULL;
+    spin_unlock_irqrestore(&devices_lock, table_flags);
+    if (!dev) {
         return -ENOENT;
     }
-    struct block_device *dev = devices[index];
     *name = dev->name;
 
     int n = 0;

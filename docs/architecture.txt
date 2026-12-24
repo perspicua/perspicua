@@ -204,8 +204,11 @@ Kernel log
   text when read; `strace cmd` runs a command that way and prints its calls.
 
 Drivers and interrupts
-  The GIC routes interrupts; drivers register handlers through a probe model
-  driven by the devicetree. The UART is the serial console and is decoupled from
+  The GIC routes interrupts. Each enabled devicetree node a driver matches is a
+  struct device (driver/device.h), which records the registers, IRQ lines,
+  memory and timers the driver takes for it. A driver with a remove hook can be
+  unbound while the kernel runs, which gives all of them back, and bound again.
+  The UART is the serial console and is decoupled from
   the tty (the tty registers callbacks with it). The framebuffer
   stack is fb (mailbox-allocated surface) -> graphics (primitives) -> fb_console
   (an 8x8-font text console).

@@ -39,6 +39,7 @@ void run_all_tests(void)
     test_fat32_corrupt();
     test_pipe();
     test_procfs();
+    test_device();
     test_mutex();
     test_semaphore();
     test_completion();

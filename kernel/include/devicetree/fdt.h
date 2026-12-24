@@ -68,6 +68,9 @@ const uint32_t *fdt_find_node_by_path(const char *path);
 
 const uint32_t *fdt_find_node_by_compatible(const char *compatible);
 
+// The next such node after one that a call returned; NULL starts from the first.
+const uint32_t *fdt_next_node_by_compatible(const uint32_t *after, const char *compatible);
+
 const uint32_t *fdt_get_parent_node(const uint32_t *target_node);
 
 void fdt_parse_memory_reservations(void);

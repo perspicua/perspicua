@@ -12,6 +12,9 @@ extern volatile unsigned int *gic_c_iar;
 extern volatile unsigned int *gic_c_eoir;
 
 // Enables an SPI and routes it to CPU0; drivers call it from probe, after gic_probe().
+// Whether the distributor is mapped; before that no line can be enabled or masked.
+int gic_ready(void);
+
 void gic_enable_irq(unsigned int irq);
 
 // Masks an SPI at the distributor; called before free_irq(), so nothing fires at a cleared entry.

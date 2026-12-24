@@ -131,11 +131,33 @@ int devfs_register_device(const char *name, struct vfs_vnode_ops *ops, void *int
     dev_node->vnode = node;
 
     unsigned long fdflags = spin_lock_irqsave(&devfs_lock);
+    if (node->parent) {
+        atomic_inc(&node->parent->refcount);
+    }
     dev_node->next = devfs_devices;
     devfs_devices = dev_node;
     spin_unlock_irqrestore(&devfs_lock, fdflags);
 
     return 0;
+}
+
+void devfs_unregister_device(const char *name)
+{
+    unsigned long flags = spin_lock_irqsave(&devfs_lock);
+    struct devfs_node **pp = &devfs_devices;
+    while (*pp && strcmp((*pp)->name, name) != 0) {
+        pp = &(*pp)->next;
+    }
+    struct devfs_node *gone = *pp;
+    if (gone) {
+        *pp = gone->next;
+    }
+    spin_unlock_irqrestore(&devfs_lock, flags);
+
+    if (gone) {
+        vfs_vnode_put(gone->vnode);
+        slab_free(gone);
+    }
 }
 
 struct vfs_vnode *devfs_get_root(void)

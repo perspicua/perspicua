@@ -93,10 +93,9 @@ void test_timer(void)
 
     // the devicetree's timer PPIs come back as GIC IDs: the non-secure physical one is the driver's
     {
-        struct device dev = {.name = "timer",
-                             .fdt_node = fdt_find_node_by_compatible("arm,armv8-timer")};
-        TEST_ASSERT("timer node found", dev.fdt_node != NULL);
-        TEST_ASSERT_EQ("timer PPI is its GIC ID", devm_get_irq(&dev, 1), GIC_TIMER_IRQ);
+        const uint32_t *node = fdt_find_node_by_compatible("arm,armv8-timer");
+        TEST_ASSERT("timer node found", node != NULL);
+        TEST_ASSERT_EQ("timer PPI is its GIC ID", device_irq(node, 1), GIC_TIMER_IRQ);
     }
 
     // irq_save / irq_restore

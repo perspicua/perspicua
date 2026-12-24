@@ -89,7 +89,10 @@ struct block_flight {
 // Returns how many there are, or -ENOENT past the last device.
 int block_in_flight(size_t index, const char **name, struct block_flight *out, size_t max);
 
+// dev and its name must stay in place for good: a mounted filesystem or an open file may go on
+// submitting requests after block_device_unregister, for the driver to refuse.
 void block_device_register(struct block_device *dev);
+void block_device_unregister(struct block_device *dev);
 
 struct block_device *block_device_lookup(const char *name);
 
