@@ -885,7 +885,7 @@ struct sched_stats sched_core_stats(int cpu)
 
 void sched_schedule(void)
 {
-    lockdep_assert_preemptible();
+    lockdep_assert_preemptible("sched_schedule");
 
     unsigned long flags = irq_save();
     int cpu = cpu_id();

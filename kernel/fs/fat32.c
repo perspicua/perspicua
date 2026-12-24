@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include "uapi/errno.h"
 
+#include "arch/uaccess.h"
 #include "core/lock.h"
 #include "core/mutex.h"
 #include "mm/slab.h"
@@ -892,7 +893,9 @@ static int fat32_write_page(struct vfs_vnode *node, size_t page_index, void *pag
     return (int)valid_bytes;
 }
 
-static int fat32_vfs_read(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *pos)
+// user says that buffer is user memory.
+static int fat32_vfs_read(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *pos,
+                          int user)
 {
     if (!file || !file->node || !buffer) {
         return -EINVAL;
@@ -950,15 +953,25 @@ static int fat32_vfs_read(struct vfs_file *file, void *buffer, size_t size, vfs_
             }
         }
 
-        if (page_data) {
-            memcpy(out_buf + bytes_read, (uint8_t *)page_data + offset_in_page, to_copy);
-            pagecache_put_page(file->node, page_index);
-        } else {
+        if (!page_data) {
             err = -ENOMEM;
             break;
         }
 
-        bytes_read += to_copy;
+        const uint8_t *from = (const uint8_t *)page_data + offset_in_page;
+        size_t left = 0;
+        if (user) {
+            left = copy_to_user(out_buf + bytes_read, from, to_copy);
+        } else {
+            memcpy(out_buf + bytes_read, from, to_copy);
+        }
+        pagecache_put_page(file->node, page_index);
+
+        bytes_read += (uint32_t)(to_copy - left);
+        if (left != 0) {
+            err = -EFAULT;
+            break;
+        }
     }
 
     if (bytes_read == 0 && err != 0) {
@@ -2407,7 +2420,15 @@ static int fat32_op_stat(struct vfs_vnode *node, struct stat *buf)
 static int fat32_op_read(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *pos)
 {
     kmutex_lock(&fat32_lock);
-    int r = fat32_vfs_read(file, buffer, size, pos);
+    int r = fat32_vfs_read(file, buffer, size, pos, 0);
+    kmutex_unlock(&fat32_lock);
+    return r;
+}
+
+static int fat32_op_read_user(struct vfs_file *file, void *ubuf, size_t size, vfs_off_t *pos)
+{
+    kmutex_lock(&fat32_lock);
+    int r = fat32_vfs_read(file, ubuf, size, pos, 1);
     kmutex_unlock(&fat32_lock);
     return r;
 }
@@ -2593,6 +2614,7 @@ static void fat32_op_release(struct vfs_vnode *node)
 
 static struct vfs_vnode_ops fat32_vnode_ops = {
     .read = fat32_op_read,
+    .read_user = fat32_op_read_user,
     .write = fat32_op_write,
     .names_cached = 1,
     .release = fat32_op_release,

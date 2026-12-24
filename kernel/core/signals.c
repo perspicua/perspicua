@@ -219,8 +219,7 @@ static enum signal_progress signal_deliver_one(struct exception_trap_frame *tf, 
     memcpy(&frame.saved_tf, tf, sizeof(struct exception_trap_frame));
     frame.saved_mask = frame_mask;
 
-    if (!syscall_validate_user_buffer((void *)new_sp, sizeof(struct signal_frame), 1)
-        || copy_to_user((void *)new_sp, &frame, sizeof(struct signal_frame)) != 0) {
+    if (copy_to_user((void *)new_sp, &frame, sizeof(struct signal_frame)) != 0) {
         p->blocked_signals = old_mask;
         process_exit(pid, PROCESS_KILLED_BY(SIGSEGV));
     }
