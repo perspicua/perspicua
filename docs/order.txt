@@ -217,7 +217,7 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         writeback. pagecache_writeback, pagecache_sync and pagecache_invalidate
         still write back, and must not be called under fat32_lock.
 
-   6. VFS inode / dentry cache with refcounted vnodes, and a mount object
+   6. VFS inode / dentry cache with refcounted vnodes, and a mount object [DONE]
       Effort: M-L | Unlocks: hardlinks, safe rename, stable inode identity, perf
       Scope: cache vnodes by stable identity (they are already refcounted
         through vfs_vnode_put) and add a name cache. Give each mount an
@@ -227,18 +227,18 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
       Done: opening the same file twice yields the same vnode; a directory scan
         isn't re-read from disk on every lookup; a filesystem mounted below a
         subdirectory is reached by a relative path as well as an absolute one.
-      Note: fat32_vfs_lookup() and the per-pid procfs lookups slab_alloc a BRAND
-        NEW vnode on every path resolution. This is also why the page cache keys
-        on the start cluster. A real inode identity fixes that class of problem
-        at the root.
-        A mount today is a path string and a root vnode (vfs_mount_table in
-        fs/vfs.c). An absolute path finds its mount by longest string prefix;
-        a relative walk crosses one only where root->parent is the very vnode
-        object in hand, so with a fresh vnode per FAT32 lookup a mount below a
-        subdirectory would be found by absolute path only (untested: nothing
-        mounts there today). The mount object is the "superblock" Phase 4
-        item 9 hangs per-volume state on, and the handle a filesystem cell is
-        named by (vision.txt, V2).
+      As built: a file has one vnode for as long as anything refers to it.
+        FAT32 finds it again by start cluster, or by the place of its directory
+        entry while it is empty, and keeps that place, so a size change or a
+        stat goes straight to the entry and follows a rename. procfs vnodes are
+        matched by directory and name in the VFS. The name cache holds 256
+        answers, missing names included, for a filesystem that sets
+        names_cached; one mutex, vfs_tree_mutex, serialises every change to a
+        directory. struct vfs_mount is the mount object. A walk crosses a mount
+        when it reaches the covered vnode; a name the filesystem does not have
+        (/dev and /proc on the card) gets a vnode of the VFS's own to cover.
+        There is still one FAT32 volume (current_fs): Phase 4 item 9 moves it
+        to the mount's fs_private.
 
    7. Robust and fast user-memory access                              (IMP-005)
       Effort: M | Unlocks: safety once threads share an address space; every

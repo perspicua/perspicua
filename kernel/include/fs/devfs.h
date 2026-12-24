@@ -9,7 +9,7 @@
 
 void devfs_init(void);
 
-struct vfs_vnode *devfs_get_root(void);
+int devfs_mount(const char *path);
 
 int devfs_register_device(const char *name, struct vfs_vnode_ops *ops, void *internal_info);
 

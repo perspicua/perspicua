@@ -44,103 +44,141 @@ static struct vfs_vnode_ops fat32_vnode_ops;
 static int fat32_free_cluster_chain(uint32_t start_cluster);
 
 /*
- * Files some vnode still has open, by start cluster. The start cluster is a
- * file's identity for its whole life: create allocates it and truncate keeps
- * it. Unlinking or replacing an open file leaves its chain to the last
- * release, as on any Unix filesystem. Under fat32_lock.
+ * fat32_dir_slot - Where one 32-byte directory entry lives on disk.
  */
-struct fat32_open {
-    uint32_t cluster;
-    uint32_t count;
-    int orphaned;
+struct fat32_dir_slot {
+    uint32_t lba; // absolute sector LBA
+    int index;    // entry within that sector, 0..15
+};
+
+/*
+ * struct fat32_node - What the driver keeps for each vnode it has handed out, at node->fs_data.
+ *
+ * A file has one vnode at a time, found again by its start cluster, or by its slot while it has
+ * no cluster. The vnode's size and cluster are the newest there are, and its entry is written
+ * from them. Unlinking or replacing a file with a vnode leaves its chain to the vnode's release.
+ * Under fat32_lock.
+ */
+struct fat32_node {
+    struct vfs_vnode *vnode;
+    struct fat32_dir_slot slot; // lba 0 for the root, and once no entry names the file
     // Where the last page access found itself in the chain: cluster number cursor_index of
     // the chain is cursor_cluster, 0 when unset. Growing the chain keeps it valid; truncate
     // resets it. Saves walking the chain from its start for every page of a sequential read.
     uint32_t cursor_index;
     uint32_t cursor_cluster;
-    struct fat32_open *next;
+    struct fat32_node *next;
 };
 
-static struct fat32_open *fat32_opens;
+static struct fat32_node *fat32_nodes;
 
-static struct fat32_open *open_find(uint32_t cluster)
+static uint32_t node_cluster(const struct vfs_vnode *node)
 {
-    for (struct fat32_open *o = fat32_opens; o; o = o->next) {
-        if (o->cluster == cluster) {
-            return o;
+    return (uint32_t)(uintptr_t)node->internal_info;
+}
+
+static struct fat32_node *node_data(const struct vfs_vnode *node)
+{
+    return (struct fat32_node *)node->fs_data;
+}
+
+static int same_slot(const struct fat32_dir_slot *a, const struct fat32_dir_slot *b)
+{
+    return a->lba == b->lba && a->index == b->index;
+}
+
+static struct fat32_node *node_with_cluster(uint32_t cluster)
+{
+    for (struct fat32_node *n = fat32_nodes; n; n = n->next) {
+        if (cluster >= 2 && node_cluster(n->vnode) == cluster) {
+            return n;
         }
     }
     return NULL;
 }
 
-static int open_track(uint32_t cluster)
+// Moves every vnode of the file at from to slot to, NULL for nowhere. Returns how many there were.
+static int nodes_move(const struct fat32_dir_slot *from, const struct fat32_dir_slot *to)
 {
-    if (cluster < 2) {
-        return 0;
-    }
-
-    struct fat32_open *o = open_find(cluster);
-    if (!o) {
-        o = slab_alloc(sizeof(*o));
-        if (!o) {
-            return -ENOMEM;
+    int moved = 0;
+    for (struct fat32_node *n = from->lba ? fat32_nodes : NULL; n; n = n->next) {
+        if (same_slot(&n->slot, from)) {
+            n->slot = to ? *to : (struct fat32_dir_slot){0};
+            moved++;
         }
-        o->cluster = cluster;
-        o->count = 0;
-        o->orphaned = 0;
-        o->cursor_index = 0;
-        o->cursor_cluster = 0;
-        o->next = fat32_opens;
-        fat32_opens = o;
     }
-    o->count++;
-    return 0;
+    return moved;
 }
 
-static void open_untrack(uint32_t cluster)
+// Whether dir has been removed: nothing may be added to a directory no entry names.
+static int dir_removed(const struct vfs_vnode *dir)
 {
-    struct fat32_open **pp = &fat32_opens;
-    while (*pp && (*pp)->cluster != cluster) {
+    return node_data(dir)->slot.lba == 0 && node_cluster(dir) != current_fs.root_cluster;
+}
+
+// The file's vnode with a reference, made if it has none. NULL when out of memory.
+static struct vfs_vnode *node_get(enum vfs_vnode_type type, uint32_t cluster,
+                                  const struct fat32_dir_slot *slot)
+{
+    for (struct fat32_node *n = fat32_nodes; n; n = n->next) {
+        int same = cluster >= 2 ? node_cluster(n->vnode) == cluster : same_slot(&n->slot, slot);
+        // One whose last reference is gone is waiting for the lock to be released.
+        if (same && atomic_inc_not_zero(&n->vnode->refcount)) {
+            return n->vnode;
+        }
+    }
+
+    struct vfs_vnode *node = slab_alloc(sizeof(*node));
+    struct fat32_node *data = slab_alloc(sizeof(*data));
+    if (!node || !data) {
+        slab_free(node);
+        slab_free(data);
+        return NULL;
+    }
+    memset(node, 0, sizeof(*node));
+    node->type = type;
+    node->ops = &fat32_vnode_ops;
+    node->internal_info = (void *)(uintptr_t)cluster;
+    node->fs_data = data;
+    atomic_set(&node->refcount, 1);
+
+    memset(data, 0, sizeof(*data));
+    data->vnode = node;
+    data->slot = *slot;
+    data->next = fat32_nodes;
+    fat32_nodes = data;
+    return node;
+}
+
+// Drops the vnode's record, and the file's chain with it if no entry names the file any more.
+static void node_release(struct vfs_vnode *node)
+{
+    struct fat32_node *data = node_data(node);
+    uint32_t cluster = node_cluster(node);
+    int unnamed = dir_removed(node);
+
+    struct fat32_node **pp = &fat32_nodes;
+    while (*pp != data) {
         pp = &(*pp)->next;
     }
+    *pp = data->next;
+    slab_free(data);
 
-    struct fat32_open *o = *pp;
-    if (!o || --o->count > 0) {
-        return;
-    }
-
-    *pp = o->next;
-    int orphaned = o->orphaned;
-    slab_free(o);
-
-    if (orphaned) {
+    if (unnamed && cluster >= 2 && !node_with_cluster(cluster)) {
         pagecache_discard(&fat32_vnode_ops, (void *)(uintptr_t)cluster);
         fat32_free_cluster_chain(cluster);
     }
 }
 
-// Frees a chain no entry names any more, or leaves it to the last release.
-static int fat32_release_chain(uint32_t cluster)
+// Frees the chain of the file whose entry at slot is gone, or leaves it to its vnode's release.
+static int fat32_release_chain(uint32_t cluster, const struct fat32_dir_slot *slot)
 {
-    struct fat32_open *o = open_find(cluster);
-    if (o) {
-        o->orphaned = 1;
+    if (nodes_move(slot, NULL) > 0 || cluster < 2 || node_with_cluster(cluster)) {
         return 0;
     }
 
     pagecache_discard(&fat32_vnode_ops, (void *)(uintptr_t)cluster);
     return fat32_free_cluster_chain(cluster);
-}
-
-// A vnode's start cluster only ever goes from none to its first.
-static int node_take_cluster(struct vfs_vnode *node, uint32_t cluster)
-{
-    if (open_track(cluster) != 0) {
-        return -ENOMEM;
-    }
-    open_untrack((uint32_t)(uintptr_t)node->internal_info);
-    node->internal_info = (void *)(uintptr_t)cluster;
-    return 0;
 }
 
 // Every read and write path in this driver assumes 512-byte sectors.
@@ -182,14 +220,6 @@ enum fat32_walk_action {
     FAT32_WALK_CONTINUE = 0, // not it -- keep scanning
     FAT32_WALK_STOP = 1,     // found what I wanted, stop the whole walk
     FAT32_WALK_ERROR = 2,    // cb hit its own failure; error is left in *out_err
-};
-
-/*
- * fat32_dir_slot - Where one 32-byte directory entry lives on disk.
- */
-struct fat32_dir_slot {
-    uint32_t lba; // absolute sector LBA
-    int index;    // entry within that sector, 0..15
 };
 
 // A long name is at most 255 characters, 13 per LFN entry.
@@ -618,17 +648,6 @@ int fat32_test_extract_lfn_part(const struct fat32_lfn_entry *lfn, char *name_bu
 }
 #endif
 
-/*
- * fat32_update_dir_entry - Persists a vnode's size and start cluster.
- *
- * The entry is found by start cluster, so a vnode whose name was since
- * unlinked, renamed or reused updates its own file or nothing. Only an entry
- * still without a cluster is found by name: the one getting its first.
- */
-struct update_entry_ctx {
-    struct vfs_vnode *node;
-};
-
 static void fat32_stamp_entry(struct fat32_dir_entry *entry, int created);
 
 static uint32_t entry_cluster(const struct fat32_dir_entry *entry)
@@ -636,93 +655,24 @@ static uint32_t entry_cluster(const struct fat32_dir_entry *entry)
     return ((uint32_t)entry->cluster_high << 16) | entry->cluster_low;
 }
 
-static enum fat32_walk_action update_entry_cb(struct fat32_dir_entry *entry,
-                                              const struct fat32_dir_pos *pos, void *ctx_,
-                                              int *out_err, int *dirty)
-{
-    struct update_entry_ctx *ctx = ctx_;
-    (void)out_err;
-
-    if (entry->name[0] == 0x00 || entry->name[0] == 0xE5) {
-        return FAT32_WALK_CONTINUE;
-    }
-    uint32_t have = entry_cluster(entry);
-    if (have != 0 ? have != (uint32_t)(uintptr_t)ctx->node->internal_info
-                  : !entry_named(ctx->node->name, entry, pos)) {
-        return FAT32_WALK_CONTINUE;
-    }
-
-    uint32_t target_cluster = (uint32_t)(uintptr_t)ctx->node->internal_info;
-    entry->size = (uint32_t)ctx->node->file_size;
-    entry->cluster_high = (uint16_t)(target_cluster >> 16);
-    entry->cluster_low = (uint16_t)(target_cluster & 0xFFFF);
-    fat32_stamp_entry(entry, 0);
-    *dirty = 1;
-    return FAT32_WALK_STOP;
-}
-
+// Writes a vnode's size and start cluster to its entry; one no entry names has nothing to write.
 static int fat32_update_dir_entry(struct vfs_vnode *node)
 {
-    if (!node->parent) {
-        return -EINVAL;
-    }
-
-    uint32_t cluster = (uint32_t)(uintptr_t)node->parent->internal_info;
-    struct update_entry_ctx ctx = {.node = node};
-    return fat32_dir_walk(cluster, 0, update_entry_cb, &ctx);
-}
-
-// Reads the entry back. A vnode still without a cluster finds it by name and
-// adopts the cluster another vnode gave the file.
-static enum fat32_walk_action revalidate_cb(struct fat32_dir_entry *entry,
-                                            const struct fat32_dir_pos *pos, void *ctx_,
-                                            int *out_err, int *dirty)
-{
-    struct update_entry_ctx *ctx = ctx_;
-    (void)dirty;
-
-    if (entry->name[0] == 0x00 || entry->name[0] == 0xE5) {
-        return FAT32_WALK_CONTINUE;
-    }
-    uint32_t mine = (uint32_t)(uintptr_t)ctx->node->internal_info;
-    if (mine != 0 ? entry_cluster(entry) != mine : !entry_named(ctx->node->name, entry, pos)) {
-        return FAT32_WALK_CONTINUE;
-    }
-
-    ctx->node->file_size = entry->size;
-    if (entry_cluster(entry) != mine && node_take_cluster(ctx->node, entry_cluster(entry)) != 0) {
-        *out_err = -ENOMEM;
-        return FAT32_WALK_ERROR;
-    }
-    return FAT32_WALK_STOP;
-}
-
-/*
- * Bumped by every operation that can change a directory entry. A vnode stamped
- * with the current value holds what its entry says, so revalidating it can
- * skip the walk.
- */
-static unsigned long fat32_entry_gen = 1;
-
-static int fat32_revalidate(struct vfs_vnode *node)
-{
-    if (!node || node->type != VFS_VNODE_TYPE_REGULAR || !node->parent) {
-        return 0;
-    }
-    if (node->revalidated == fat32_entry_gen) {
+    const struct fat32_dir_slot *slot = &node_data(node)->slot;
+    if (slot->lba == 0) {
         return 0;
     }
 
-    uint32_t cluster = (uint32_t)(uintptr_t)node->parent->internal_info;
-    struct update_entry_ctx ctx = {.node = node};
-    int r = fat32_dir_walk(cluster, 0, revalidate_cb, &ctx);
-
-    // No entry is not an error: an unlinked file stays open through its fd.
-    if (r != 0 && r != -ENOENT) {
-        return r;
+    struct fat32_dir_entry sector[16];
+    if (meta_read(sector, slot->lba, 1) != 0) {
+        return -EIO;
     }
-    node->revalidated = fat32_entry_gen;
-    return 0;
+    struct fat32_dir_entry *entry = &sector[slot->index];
+    entry->size = (uint32_t)node->file_size;
+    entry->cluster_high = (uint16_t)(node_cluster(node) >> 16);
+    entry->cluster_low = (uint16_t)(node_cluster(node) & 0xFFFF);
+    fat32_stamp_entry(entry, 0);
+    return disk_write(sector, slot->lba, 1) != 0 ? -EIO : 0;
 }
 
 #define PAGE_SECTORS (PAGE_SIZE / 512)
@@ -734,19 +684,19 @@ struct sector_run {
 };
 
 /*
- * chain_seek - Finds cluster number index of the chain that starts at start.
+ * chain_seek - Finds cluster number index of the file's chain.
  *
  * Walks from the file's cursor when that is not past index, and leaves the cursor at the
  * result. With grow set, a chain that ends early is extended; without it that is -EIO.
  */
-static int chain_seek(uint32_t start, uint32_t index, int grow, uint32_t *out)
+static int chain_seek(struct vfs_vnode *node, uint32_t index, int grow, uint32_t *out)
 {
-    struct fat32_open *open = open_find(start);
-    uint32_t cluster = start;
+    struct fat32_node *data = node_data(node);
+    uint32_t cluster = node_cluster(node);
     uint32_t at = 0;
-    if (open && open->cursor_cluster != 0 && open->cursor_index <= index) {
-        cluster = open->cursor_cluster;
-        at = open->cursor_index;
+    if (data->cursor_cluster != 0 && data->cursor_index <= index) {
+        cluster = data->cursor_cluster;
+        at = data->cursor_index;
     }
 
     while (at < index) {
@@ -767,22 +717,10 @@ static int chain_seek(uint32_t start, uint32_t index, int grow, uint32_t *out)
         at++;
     }
 
-    if (open) {
-        open->cursor_index = at;
-        open->cursor_cluster = cluster;
-    }
+    data->cursor_index = at;
+    data->cursor_cluster = cluster;
     *out = cluster;
     return 0;
-}
-
-// Forgets where page accesses last were in a file's chain, for when the chain is cut.
-static void chain_cursor_reset(uint32_t start)
-{
-    struct fat32_open *open = open_find(start);
-    if (open) {
-        open->cursor_index = 0;
-        open->cursor_cluster = 0;
-    }
 }
 
 /*
@@ -846,8 +784,7 @@ static int fat32_read_page(struct vfs_vnode *node, size_t page_index, void *page
     // Below the recorded size every byte has to come off the disk: a chain that
     // ends early, or a sector that will not read, is an error and not zeros.
     uint32_t cluster;
-    int err = chain_seek((uint32_t)(uintptr_t)node->internal_info, start_offset / bytes_per_cluster,
-                         0, &cluster);
+    int err = chain_seek(node, start_offset / bytes_per_cluster, 0, &cluster);
     if (err != 0) {
         return err;
     }
@@ -878,6 +815,27 @@ static int fat32_read_page(struct vfs_vnode *node, size_t page_index, void *page
     return 0;
 }
 
+// Assigns a start cluster to a file that has none, recording it on disk.
+static int fat32_ensure_start_cluster(struct vfs_vnode *node)
+{
+    if (node_cluster(node) != 0) {
+        return 0;
+    }
+
+    uint32_t cluster = allocate_cluster();
+    if (cluster == 0) {
+        return -ENOSPC;
+    }
+    if (zero_cluster(cluster) != 0) {
+        set_fat_entry(cluster, 0);
+        return -EIO;
+    }
+
+    node->internal_info = (void *)(uintptr_t)cluster;
+    fat32_update_dir_entry(node);
+    return 0;
+}
+
 /*
  * fat32_write_page - Writes a 4KB page to the file's data clusters.
  *
@@ -889,26 +847,13 @@ static int fat32_write_page(struct vfs_vnode *node, size_t page_index, void *pag
     uint32_t start_offset = page_index * PAGE_SIZE;
     uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
 
-    uint32_t cluster = (uint32_t)(uintptr_t)node->internal_info;
-
-    if (cluster == 0) {
-        cluster = allocate_cluster();
-        if (cluster == 0) {
-            return -ENOSPC;
-        }
-        if (zero_cluster(cluster) != 0) {
-            set_fat_entry(cluster, 0);
-            return -EIO;
-        }
-        if (node_take_cluster(node, cluster) != 0) {
-            set_fat_entry(cluster, 0);
-            return -ENOMEM;
-        }
-        fat32_update_dir_entry(node);
-        fat32_entry_gen++;
+    int err = fat32_ensure_start_cluster(node);
+    if (err != 0) {
+        return err;
     }
 
-    int err = chain_seek(cluster, start_offset / bytes_per_cluster, 1, &cluster);
+    uint32_t cluster;
+    err = chain_seek(node, start_offset / bytes_per_cluster, 1, &cluster);
     if (err != 0) {
         return err;
     }
@@ -1022,27 +967,6 @@ static int fat32_vfs_read(struct vfs_file *file, void *buffer, size_t size, vfs_
 
     *pos += (vfs_off_t)bytes_read;
     return (int)bytes_read;
-}
-
-// Assigns a start cluster to a file that has none, recording it on disk.
-static int fat32_ensure_start_cluster(struct vfs_vnode *node)
-{
-    if ((uint32_t)(uintptr_t)node->internal_info != 0) {
-        return 0;
-    }
-
-    uint32_t cluster = allocate_cluster();
-    if (cluster == 0) {
-        return -ENOSPC;
-    }
-    if (node_take_cluster(node, cluster) != 0) {
-        set_fat_entry(cluster, 0);
-        return -ENOMEM;
-    }
-
-    fat32_update_dir_entry(node);
-    fat32_entry_gen++;
-    return 0;
 }
 
 static int fat32_vfs_write(struct vfs_file *file, const void *buffer, size_t size, vfs_off_t *pos)
@@ -1612,10 +1536,11 @@ static enum fat32_walk_action find_slots_cb(struct fat32_dir_entry *entry,
  * lowercase, or carrying characters 8.3 has no room for -- is stored as LFN
  * entries followed by a generated 8.3 alias. The LFN entries go on disk in
  * reverse order, last fragment first, which is what lets a reader assemble the
- * name having seen only the entries preceding the one it matched.
+ * name having seen only the entries preceding the one it matched. The slot the
+ * 8.3 entry went to is left in *at.
  */
 static int fat32_write_dir_entries(uint32_t dir_cluster, const char *filename,
-                                   struct fat32_dir_entry *short_entry)
+                                   struct fat32_dir_entry *short_entry, struct fat32_dir_slot *at)
 {
     size_t len = strlen(filename);
     if (len > FAT32_LFN_MAX_NAME) {
@@ -1680,7 +1605,8 @@ static int fat32_write_dir_entries(uint32_t dir_cluster, const char *filename,
         }
     }
 
-    return fat32_put_slot(&slots[n_lfn], short_entry);
+    *at = slots[n_lfn];
+    return fat32_put_slot(at, short_entry);
 }
 
 static int fat32_free_cluster_chain(uint32_t start_cluster)
@@ -1698,12 +1624,20 @@ static int fat32_free_cluster_chain(uint32_t start_cluster)
 
 struct lookup_ctx {
     const char *filename;
-    struct vfs_vnode *dir;
-    struct vfs_vnode *result;
+    struct fat32_dir_entry entry;
+    struct fat32_dir_slot slot;
+    char name[FAT32_LFN_BUF_SIZE];
 };
+
+#ifdef CONFIG_TESTS
+static unsigned long dir_walks;
+#endif
 
 static int fat32_dir_walk(uint32_t parent_cluster, int grow_chain, fat32_dir_walk_cb cb, void *ctx_)
 {
+#ifdef CONFIG_TESTS
+    dir_walks++;
+#endif
     uint32_t cluster = parent_cluster;
     struct fat32_dir_entry dirs[16];
 
@@ -1815,12 +1749,41 @@ static int fat32_dir_walk(uint32_t parent_cluster, int grow_chain, fat32_dir_wal
     return -ENOENT;
 }
 
+static size_t append_lower(char *out, size_t len, const uint8_t *chars, int count)
+{
+    for (int i = 0; i < count; i++) {
+        uint8_t c = chars[i];
+        if (c != ' ' && c != 0) {
+            out[len++] = (char)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+        }
+    }
+    return len;
+}
+
+// The name an entry is shown under: its long name, or its short one in lower case.
+static void entry_name(const struct fat32_dir_entry *entry, const char *lfn,
+                       char out[FAT32_LFN_BUF_SIZE])
+{
+    if (lfn) {
+        strncpy(out, lfn, FAT32_LFN_BUF_SIZE - 1);
+        out[FAT32_LFN_BUF_SIZE - 1] = '\0';
+        return;
+    }
+
+    size_t len = append_lower(out, 0, entry->name, 8);
+    if (entry->ext[0] != ' ' && entry->ext[0] != 0) {
+        out[len++] = '.';
+        len = append_lower(out, len, entry->ext, 3);
+    }
+    out[len] = '\0';
+}
+
 static enum fat32_walk_action lookup_cb(struct fat32_dir_entry *entry,
                                         const struct fat32_dir_pos *pos, void *ctx_, int *out_err,
                                         int *dirty)
 {
     struct lookup_ctx *ctx = ctx_;
-    (void)pos;
+    (void)out_err;
     (void)dirty;
 
     if (entry->name[0] == 0x00 || entry->name[0] == 0xE5) {
@@ -1830,35 +1793,53 @@ static enum fat32_walk_action lookup_cb(struct fat32_dir_entry *entry,
         return FAT32_WALK_CONTINUE;
     }
 
-    struct vfs_vnode *node = (struct vfs_vnode *)slab_alloc(sizeof(struct vfs_vnode));
-    if (!node) {
-        *out_err = -ENOMEM;
-        return FAT32_WALK_ERROR;
-    }
-    if (open_track(entry_cluster(entry)) != 0) {
-        slab_free(node);
-        *out_err = -ENOMEM;
-        return FAT32_WALK_ERROR;
-    }
-    memset(node, 0, sizeof(struct vfs_vnode));
-    node->type = (entry->attributes & 0x10) ? VFS_VNODE_TYPE_DIR : VFS_VNODE_TYPE_REGULAR;
-    node->ops = &fat32_vnode_ops;
-    node->internal_info = (void *)(uintptr_t)entry_cluster(entry);
-    node->file_size = entry->size;
-    node->revalidated = fat32_entry_gen;
-    node->parent = (struct vfs_vnode *)ctx->dir;
-    atomic_inc(&ctx->dir->refcount);
-    atomic_set(&node->refcount, 1);
-    ctx->result = node;
+    ctx->entry = *entry;
+    ctx->slot.lba = pos->lba;
+    ctx->slot.index = pos->entry_index;
+    entry_name(entry, pos->has_lfn ? pos->lfn_name : NULL, ctx->name);
     return FAT32_WALK_STOP;
 }
 
-static struct vfs_vnode *fat32_vfs_lookup(struct vfs_vnode *dir, const char *filename)
+// Returns 0 with *out holding a reference, -ENOENT when dir has no such name, or another error.
+static int fat32_find(struct vfs_vnode *dir, const char *filename, struct vfs_vnode **out)
 {
-    struct lookup_ctx ctx = {.filename = filename, .dir = dir, .result = NULL};
-    uint32_t cluster = (uint32_t)(uintptr_t)dir->internal_info;
-    fat32_dir_walk(cluster, 0, lookup_cb, &ctx);
-    return ctx.result;
+    if (dir_removed(dir)) {
+        return -ENOENT;
+    }
+
+    struct lookup_ctx ctx = {.filename = filename};
+    int ret = fat32_dir_walk(node_cluster(dir), 0, lookup_cb, &ctx);
+    if (ret != 0) {
+        return ret;
+    }
+
+    enum vfs_vnode_type type =
+        (ctx.entry.attributes & 0x10) ? VFS_VNODE_TYPE_DIR : VFS_VNODE_TYPE_REGULAR;
+    struct vfs_vnode *node = node_get(type, entry_cluster(&ctx.entry), &ctx.slot);
+    if (!node) {
+        return -ENOMEM;
+    }
+    // A vnode just made, and not the root, which a corrupt entry can name.
+    if (!node->parent && node_data(node)->slot.lba != 0) {
+        node->file_size = ctx.entry.size;
+        strcpy(node->name, ctx.name);
+        atomic_inc(&dir->refcount);
+        node->parent = dir;
+    }
+    *out = node;
+    return 0;
+}
+
+// Whether dir has the name, as 1 or 0, or an error.
+static int fat32_name_exists(struct vfs_vnode *dir, const char *name)
+{
+    struct vfs_vnode *existing;
+    int ret = fat32_find(dir, name, &existing);
+    if (ret == 0) {
+        vfs_vnode_put(existing);
+        return 1;
+    }
+    return ret == -ENOENT ? 0 : ret;
 }
 
 static int fat32_vfs_readdir(struct vfs_file *file, void *buffer, size_t count)
@@ -1871,7 +1852,7 @@ static int fat32_vfs_readdir(struct vfs_file *file, void *buffer, size_t count)
     size_t max_entries = count / sizeof(struct dirent);
     int entries_read = 0;
 
-    uint32_t cluster = (uint32_t)(uintptr_t)file->node->internal_info;
+    uint32_t cluster = node_cluster(file->node);
     uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
 
     if (file->offset / bytes_per_cluster > FAT32_MAX_DIR_CLUSTERS) {
@@ -1895,7 +1876,7 @@ static int fat32_vfs_readdir(struct vfs_file *file, void *buffer, size_t count)
     while (cluster_valid(cluster) && entries_read < (int)max_entries) {
         if (++visited > FAT32_MAX_DIR_CLUSTERS) {
             pr_err("fat32: directory chain at cluster %u does not terminate\n",
-                   (uint32_t)(uintptr_t)file->node->internal_info);
+                   node_cluster(file->node));
             return -EIO;
         }
 
@@ -1932,36 +1913,7 @@ static int fat32_vfs_readdir(struct vfs_file *file, void *buffer, size_t count)
                 }
 
                 struct dirent *ent = &dirent_buf[entries_read];
-                if (lfn_names(&run, &dirs[i])) {
-                    strncpy(ent->d_name, run.name, 255);
-                    ent->d_name[255] = '\0';
-                } else {
-                    int idx = 0;
-                    for (int k = 0; k < 8; k++) {
-                        uint8_t c = dirs[i].name[k];
-                        if (c == ' ' || c == 0) {
-                            continue;
-                        }
-                        if (c >= 'A' && c <= 'Z') {
-                            c = c - 'A' + 'a';
-                        }
-                        ent->d_name[idx++] = (char)c;
-                    }
-                    if (dirs[i].ext[0] != ' ' && dirs[i].ext[0] != 0) {
-                        ent->d_name[idx++] = '.';
-                        for (int k = 0; k < 3; k++) {
-                            uint8_t c = dirs[i].ext[k];
-                            if (c == ' ' || c == 0) {
-                                continue;
-                            }
-                            if (c >= 'A' && c <= 'Z') {
-                                c = c - 'A' + 'a';
-                            }
-                            ent->d_name[idx++] = (char)c;
-                        }
-                    }
-                    ent->d_name[idx] = '\0';
-                }
+                entry_name(&dirs[i], lfn_names(&run, &dirs[i]) ? run.name : NULL, ent->d_name);
 
                 lfn_reset(&run);
                 ent->d_ino = (uint32_t)((dirs[i].cluster_high << 16) | dirs[i].cluster_low);
@@ -2024,6 +1976,7 @@ struct remove_entry_ctx {
     const char *name;
     int want_dir;           // rmdir refuses a file, unlink refuses a directory
     uint32_t freed_cluster; // chain to release once the entry is on disk
+    struct fat32_dir_slot slot;
 };
 
 static enum fat32_walk_action remove_entry_cb(struct fat32_dir_entry *entry,
@@ -2073,6 +2026,8 @@ static enum fat32_walk_action remove_entry_cb(struct fat32_dir_entry *entry,
     entry->name[0] = 0xE5;
     *dirty = 1;
     ctx->freed_cluster = target_cluster;
+    ctx->slot.lba = pos->lba;
+    ctx->slot.index = pos->entry_index;
     return FAT32_WALK_STOP;
 }
 
@@ -2085,20 +2040,17 @@ static int fat32_remove_entry(uint32_t parent_cluster, const char *name, int wan
         return ret;
     }
 
-    if (ctx.freed_cluster >= 2) {
-        return fat32_release_chain(ctx.freed_cluster);
-    }
-    return 0;
+    return fat32_release_chain(ctx.freed_cluster, &ctx.slot);
 }
 
 static int fat32_unlink(struct vfs_vnode *parent, const char *name)
 {
-    return fat32_remove_entry((uint32_t)(uintptr_t)parent->internal_info, name, 0);
+    return fat32_remove_entry(node_cluster(parent), name, 0);
 }
 
 static int fat32_rmdir(struct vfs_vnode *parent, const char *name)
 {
-    return fat32_remove_entry((uint32_t)(uintptr_t)parent->internal_info, name, 1);
+    return fat32_remove_entry(node_cluster(parent), name, 1);
 }
 
 static int fat32_mkdir(struct vfs_vnode *parent, const char *name)
@@ -2107,10 +2059,12 @@ static int fat32_mkdir(struct vfs_vnode *parent, const char *name)
         return -EINVAL;
     }
 
-    struct vfs_vnode *existing = fat32_vfs_lookup(parent, name);
-    if (existing) {
-        vfs_vnode_put(existing);
-        return -EEXIST;
+    if (dir_removed(parent)) {
+        return -ENOENT;
+    }
+    int exists = fat32_name_exists(parent, name);
+    if (exists != 0) {
+        return exists < 0 ? exists : -EEXIST;
     }
 
     uint32_t new_cluster = allocate_cluster();
@@ -2140,7 +2094,7 @@ static int fat32_mkdir(struct vfs_vnode *parent, const char *name)
     sector[1].name[1] = '.';
     memset(sector[1].ext, ' ', 3);
     sector[1].attributes = 0x10;
-    uint32_t parent_cluster = (uint32_t)(uintptr_t)parent->internal_info;
+    uint32_t parent_cluster = node_cluster(parent);
     uint32_t dotdot = dotdot_cluster(parent_cluster);
     sector[1].cluster_high = dotdot >> 16;
     sector[1].cluster_low = dotdot & 0xFFFF;
@@ -2158,7 +2112,8 @@ static int fat32_mkdir(struct vfs_vnode *parent, const char *name)
     new_entry.size = 0;
     fat32_stamp_entry(&new_entry, /*created=*/1);
 
-    int err = fat32_write_dir_entries(parent_cluster, name, &new_entry);
+    struct fat32_dir_slot at;
+    int err = fat32_write_dir_entries(parent_cluster, name, &new_entry, &at);
     if (err != 0) {
         fat32_free_cluster_chain(new_cluster);
     }
@@ -2221,20 +2176,24 @@ static int fat32_set_dotdot(uint32_t dir_cluster, uint32_t parent_cluster)
 }
 
 static int fat32_rename(struct vfs_vnode *old_parent, const char *old_name,
-                        struct vfs_vnode *new_parent, const char *new_name)
+                        struct vfs_vnode *new_parent, const char *new_name,
+                        char stored[VFS_NAME_SIZE])
 {
     if (old_parent->ops != &fat32_vnode_ops || new_parent->ops != &fat32_vnode_ops) {
         return -EXDEV;
     }
+    if (dir_removed(new_parent)) {
+        return -ENOENT;
+    }
 
-    uint32_t old_cluster = (uint32_t)(uintptr_t)old_parent->internal_info;
+    uint32_t old_cluster = node_cluster(old_parent);
     struct rename_find_ctx ctx = {.name = old_name};
     int found = fat32_dir_walk(old_cluster, 0, rename_find_cb, &ctx);
     if (found != 0) {
         return found;
     }
 
-    uint32_t new_parent_cluster = (uint32_t)(uintptr_t)new_parent->internal_info;
+    uint32_t new_parent_cluster = node_cluster(new_parent);
     int is_dir = (ctx.entry.attributes & 0x10) != 0;
 
     // An existing target is replaced once the kinds agree. Finding the entry
@@ -2246,6 +2205,7 @@ static int fat32_rename(struct vfs_vnode *old_parent, const char *old_name,
     }
 
     uint32_t replaced = 0; // the target's chain, freed once no entry names it
+    int has_vnode = 0;     // or by the release of the target's vnode
 
     if (t == 0 && (target.slot.lba != ctx.slot.lba || target.slot.index != ctx.slot.index)) {
         int target_is_dir = (target.entry.attributes & 0x10) != 0;
@@ -2278,14 +2238,22 @@ static int fat32_rename(struct vfs_vnode *old_parent, const char *old_name,
 
         uint32_t source_cluster =
             ((uint32_t)ctx.entry.cluster_high << 16) | (uint32_t)ctx.entry.cluster_low;
-        if (target_cluster != source_cluster) {
+        // A corrupt volume can have both entries name one chain, which is then still in use.
+        if (target_cluster != source_cluster || target_cluster < 2) {
             replaced = target_cluster;
+            has_vnode = nodes_move(&target.slot, NULL) > 0;
         }
+        nodes_move(&ctx.slot, &target.slot);
     } else {
         struct fat32_dir_entry new_entry = ctx.entry;
-        int res = fat32_write_dir_entries(new_parent_cluster, new_name, &new_entry);
+        struct fat32_dir_slot at;
+        int res = fat32_write_dir_entries(new_parent_cluster, new_name, &new_entry, &at);
         if (res != 0) {
             return res;
+        }
+        nodes_move(&ctx.slot, &at);
+        if (name_fits_83(new_name)) {
+            entry_name(&new_entry, NULL, stored);
         }
     }
 
@@ -2320,8 +2288,8 @@ static int fat32_rename(struct vfs_vnode *old_parent, const char *old_name,
     }
 
     // Last, so a crash before this leaks the chain rather than cross-links it.
-    if (replaced >= 2) {
-        fat32_release_chain(replaced);
+    if (!has_vnode) {
+        fat32_release_chain(replaced, &(struct fat32_dir_slot){0});
     }
 
     // The rename has happened by now; a stale ".." is for fsck, not the caller.
@@ -2335,10 +2303,12 @@ static int fat32_rename(struct vfs_vnode *old_parent, const char *old_name,
 static int fat32_create(struct vfs_vnode *parent, const char *name)
 {
     // Checked under fat32_lock, so a create racing another on one name loses instead of doubling it.
-    struct vfs_vnode *existing = fat32_vfs_lookup(parent, name);
-    if (existing) {
-        vfs_vnode_put(existing);
-        return -EEXIST;
+    if (dir_removed(parent)) {
+        return -ENOENT;
+    }
+    int exists = fat32_name_exists(parent, name);
+    if (exists != 0) {
+        return exists < 0 ? exists : -EEXIST;
     }
 
     /*
@@ -2366,47 +2336,13 @@ static int fat32_create(struct vfs_vnode *parent, const char *name)
     new_entry.size = 0;
     fat32_stamp_entry(&new_entry, /*created=*/1);
 
-    uint32_t parent_cluster = (uint32_t)(uintptr_t)parent->internal_info;
-    int res = fat32_write_dir_entries(parent_cluster, name, &new_entry);
+    uint32_t parent_cluster = node_cluster(parent);
+    struct fat32_dir_slot at;
+    int res = fat32_write_dir_entries(parent_cluster, name, &new_entry, &at);
     if (res != 0) {
         fat32_free_cluster_chain(new_cluster);
     }
     return res;
-}
-
-struct stat_ctx {
-    const char *name;
-    uint16_t mod_date;
-    uint16_t mod_time;
-    uint16_t create_date;
-    uint16_t create_time;
-    int found;
-};
-
-static enum fat32_walk_action stat_cb(struct fat32_dir_entry *entry,
-                                      const struct fat32_dir_pos *pos, void *ctx_, int *out_err,
-                                      int *dirty)
-{
-    struct stat_ctx *ctx = ctx_;
-    (void)out_err;
-    (void)dirty;
-
-    if (entry->name[0] == 0x00) {
-        return FAT32_WALK_STOP;
-    }
-    if (entry->name[0] == 0xE5) {
-        return FAT32_WALK_CONTINUE;
-    }
-    if (!entry_named(ctx->name, entry, pos)) {
-        return FAT32_WALK_CONTINUE;
-    }
-
-    ctx->mod_date = entry->last_mod_date;
-    ctx->mod_time = entry->last_mod_time;
-    ctx->create_date = entry->create_date;
-    ctx->create_time = entry->create_time;
-    ctx->found = 1;
-    return FAT32_WALK_STOP;
 }
 
 // Unpacks a FAT date/time pair into seconds since the Unix epoch.
@@ -2432,29 +2368,24 @@ static time_t fat32_decode_time(uint16_t date, uint16_t time)
 /*
  * fat32_stat - Adds the times to what the VFS already filled in.
  *
- * They live in the directory entry rather than on the vnode, so this re-reads
- * the parent. FAT has no change-time, so st_ctime reports creation, which is
- * what the field means on the systems this format came from.
+ * They live in the directory entry rather than on the vnode. FAT has no change-time, so st_ctime
+ * reports creation, which is what the field means on the systems this format came from.
  */
 static int fat32_stat(struct vfs_vnode *node, struct stat *buf)
 {
-    if (!node->parent) {
-        return 0; // the root has no entry naming it
+    const struct fat32_dir_slot *slot = &node_data(node)->slot;
+    if (slot->lba == 0) {
+        return 0; // no entry names it
     }
 
-    uint32_t parent_cluster = (uint32_t)(uintptr_t)node->parent->internal_info;
-    struct stat_ctx ctx = {.name = node->name, .found = 0};
-
-    int ret = fat32_dir_walk(parent_cluster, /*grow_chain=*/0, stat_cb, &ctx);
-    if (ret != 0 && ret != -ENOENT) {
-        return ret;
+    struct fat32_dir_entry sector[16];
+    if (meta_read(sector, slot->lba, 1) != 0) {
+        return -EIO;
     }
-    if (!ctx.found) {
-        return 0;
-    }
+    const struct fat32_dir_entry *entry = &sector[slot->index];
 
-    buf->st_mtime = (uint32_t)fat32_decode_time(ctx.mod_date, ctx.mod_time);
-    buf->st_ctime = (uint32_t)fat32_decode_time(ctx.create_date, ctx.create_time);
+    buf->st_mtime = (uint32_t)fat32_decode_time(entry->last_mod_date, entry->last_mod_time);
+    buf->st_ctime = (uint32_t)fat32_decode_time(entry->create_date, entry->create_time);
     buf->st_atime = buf->st_mtime;
     return 0;
 }
@@ -2485,7 +2416,6 @@ static int fat32_op_write(struct vfs_file *file, const void *buffer, size_t size
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_vfs_write(file, buffer, size, pos);
-    file->node->revalidated = ++fat32_entry_gen;
     kmutex_unlock(&fat32_lock);
     return r;
 }
@@ -2493,9 +2423,10 @@ static int fat32_op_write(struct vfs_file *file, const void *buffer, size_t size
 static struct vfs_vnode *fat32_op_lookup(struct vfs_vnode *dir, const char *name)
 {
     kmutex_lock(&fat32_lock);
-    struct vfs_vnode *n = fat32_vfs_lookup(dir, name);
+    struct vfs_vnode *n = NULL;
+    int err = fat32_find(dir, name, &n);
     kmutex_unlock(&fat32_lock);
-    return n;
+    return err == 0 || err == -ENOENT ? n : VFS_LOOKUP_ERROR(err);
 }
 
 static int fat32_op_readdir(struct vfs_file *file, void *buffer, size_t count)
@@ -2519,7 +2450,6 @@ static int fat32_op_mkdir(struct vfs_vnode *parent, const char *name)
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_mkdir(parent, name);
-    fat32_entry_gen++;
     kmutex_unlock(&fat32_lock);
     return r;
 }
@@ -2528,7 +2458,6 @@ static int fat32_op_create(struct vfs_vnode *parent, const char *name)
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_create(parent, name);
-    fat32_entry_gen++;
     kmutex_unlock(&fat32_lock);
     return r;
 }
@@ -2537,7 +2466,6 @@ static int fat32_op_rmdir(struct vfs_vnode *parent, const char *name)
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_rmdir(parent, name);
-    fat32_entry_gen++;
     kmutex_unlock(&fat32_lock);
     return r;
 }
@@ -2546,17 +2474,16 @@ static int fat32_op_unlink(struct vfs_vnode *parent, const char *name)
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_unlink(parent, name);
-    fat32_entry_gen++;
     kmutex_unlock(&fat32_lock);
     return r;
 }
 
 static int fat32_op_rename(struct vfs_vnode *old_parent, const char *old_name,
-                           struct vfs_vnode *new_parent, const char *new_name)
+                           struct vfs_vnode *new_parent, const char *new_name,
+                           char stored[VFS_NAME_SIZE])
 {
     kmutex_lock(&fat32_lock);
-    int r = fat32_rename(old_parent, old_name, new_parent, new_name);
-    fat32_entry_gen++;
+    int r = fat32_rename(old_parent, old_name, new_parent, new_name, stored);
     kmutex_unlock(&fat32_lock);
     return r;
 }
@@ -2570,13 +2497,14 @@ static int fat32_truncate(struct vfs_vnode *node, vfs_off_t length)
         return 0; // no-op
     }
 
-    chain_cursor_reset((uint32_t)(uintptr_t)node->internal_info);
+    node_data(node)->cursor_index = 0;
+    node_data(node)->cursor_cluster = 0;
 
     /*
      * Same ordering rule as fat32_remove_entry: shrink the entry before the
      * chain, never the reverse.
      */
-    uint32_t start_cluster = (uint32_t)(uintptr_t)node->internal_info;
+    uint32_t start_cluster = node_cluster(node);
     uint32_t new_tail = 0; // cluster to cap with an end-of-chain marker
     uint32_t doomed = 0;   // first cluster of the chain to release
 
@@ -2652,7 +2580,6 @@ static int fat32_op_truncate(struct vfs_vnode *node, vfs_off_t length)
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_truncate(node, length);
-    node->revalidated = ++fat32_entry_gen;
     kmutex_unlock(&fat32_lock);
     return r;
 }
@@ -2660,22 +2587,14 @@ static int fat32_op_truncate(struct vfs_vnode *node, vfs_off_t length)
 static void fat32_op_release(struct vfs_vnode *node)
 {
     kmutex_lock(&fat32_lock);
-    open_untrack((uint32_t)(uintptr_t)node->internal_info);
+    node_release(node);
     kmutex_unlock(&fat32_lock);
-}
-
-static int fat32_op_revalidate(struct vfs_vnode *node)
-{
-    kmutex_lock(&fat32_lock);
-    int r = fat32_revalidate(node);
-    kmutex_unlock(&fat32_lock);
-    return r;
 }
 
 static struct vfs_vnode_ops fat32_vnode_ops = {
     .read = fat32_op_read,
     .write = fat32_op_write,
-    .revalidate = fat32_op_revalidate,
+    .names_cached = 1,
     .release = fat32_op_release,
     .truncate = fat32_op_truncate,
     .stat = fat32_op_stat,
@@ -2691,16 +2610,24 @@ static struct vfs_vnode_ops fat32_vnode_ops = {
 
 struct vfs_vnode *fat32_get_root_node(void)
 {
-    struct vfs_vnode *node = slab_alloc(sizeof(struct vfs_vnode));
-    if (!node) {
-        return NULL;
-    }
-    memset(node, 0, sizeof(*node));
-    node->type = VFS_VNODE_TYPE_DIR;
-    node->ops = &fat32_vnode_ops;
-    node->internal_info = (void *)(uintptr_t)current_fs.root_cluster;
-    atomic_set(&node->refcount, 1);
+    kmutex_lock(&fat32_lock);
+    struct vfs_vnode *node =
+        node_get(VFS_VNODE_TYPE_DIR, current_fs.root_cluster, &(struct fat32_dir_slot){0});
+    kmutex_unlock(&fat32_lock);
     return node;
+}
+
+static const struct vfs_fs fat32_fs_type = {.name = "fat32"};
+
+int fat32_mount(const char *path)
+{
+    struct vfs_vnode *root = fat32_get_root_node();
+    if (!root) {
+        return -ENOMEM;
+    }
+    int err = vfs_mount(path, &fat32_fs_type, &current_fs, root);
+    vfs_vnode_put(root);
+    return err;
 }
 
 /*
@@ -2842,7 +2769,7 @@ int fat32_test_dotdot(struct vfs_vnode *dir, uint32_t *out)
     struct fat32_dir_entry sector[16];
 
     kmutex_lock(&fat32_lock);
-    uint32_t lba = cluster_to_lba((uint32_t)(uintptr_t)dir->internal_info);
+    uint32_t lba = cluster_to_lba(node_cluster(dir));
     int r = meta_read(sector, lba, 1);
     kmutex_unlock(&fat32_lock);
 
@@ -2863,6 +2790,11 @@ unsigned long fat32_test_fat_lookups(void)
     return fat_lookups;
 }
 
+unsigned long fat32_test_dir_walks(void)
+{
+    return dir_walks;
+}
+
 int fat32_test_read_volume(struct block_device *dev)
 {
     struct fat32_fs fs = {0};
@@ -2879,12 +2811,14 @@ int fat32_test_scan_root(struct block_device *dev, const char *name, int *found,
 
     kmutex_lock(&fat32_lock);
     struct fat32_fs live = current_fs;
+    struct fat32_node *live_nodes = fat32_nodes;
     current_fs = fs;
+    fat32_nodes = NULL;
 
     struct vfs_vnode *root = fat32_get_root_node();
     if (root) {
-        struct vfs_vnode *node = fat32_vfs_lookup(root, name);
-        *found = node != NULL;
+        struct vfs_vnode *node = NULL;
+        *found = fat32_find(root, name, &node) == 0;
         if (node) {
             vfs_vnode_put(node);
         }
@@ -2898,6 +2832,7 @@ int fat32_test_scan_root(struct block_device *dev, const char *name, int *found,
     }
 
     current_fs = live;
+    fat32_nodes = live_nodes;
     kmutex_unlock(&fat32_lock);
     return err;
 }

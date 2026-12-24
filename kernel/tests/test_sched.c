@@ -986,14 +986,16 @@ void test_scheduler(void)
     // with nothing to run, the cores spend a sleep in their idle tasks
     {
         int cores;
+        uint64_t start = timer_ticks();
         uint64_t before = total_idle_ticks(&cores);
         sched_sleep_ms(100);
         uint64_t idle_ms = timer_ticks_to_ms(total_idle_ticks(&cores) - before);
+        uint64_t passed_ms = timer_ticks_to_ms(timer_ticks() - start);
         TEST_ASSERT("cpu time: every online core reports", cores >= 1);
         TEST_ASSERT("cpu time: an idle 100 ms is mostly idle on every core",
                     idle_ms >= (uint64_t)cores * 50);
         TEST_ASSERT("cpu time: idle never exceeds the time that passed",
-                    idle_ms <= (uint64_t)cores * 120);
+                    idle_ms <= (uint64_t)cores * (passed_ms + 1));
     }
 
     // kstack_guard_contains detects addresses in the unmapped guard page

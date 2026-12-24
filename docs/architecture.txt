@@ -182,8 +182,12 @@ Scheduling and processes
   from a counter, and one is not reused while anything still refers to it.
 
 Filesystems
-  A VFS sits in front of every filesystem: nodes expose an ops table, and paths
-  resolve through mounts. FAT32 is the on-disk root and is serialized under a
+  A VFS sits in front of every filesystem: nodes expose an ops table, and a file
+  has one node (struct vfs_vnode) however many times it is opened. A path walk
+  goes on from a mounted filesystem's root when it reaches the directory the
+  mount covers. What lookups found, missing names included, is kept in a small
+  name cache, and every change to a directory goes through vfs_tree_mutex and
+  drops what it made stale. FAT32 is the on-disk root and is serialized under a
   sleeping mutex (recursive because page-cache eviction re-enters write_page).
   devfs exposes device nodes (console, fb0, block devices); procfs exposes
   kernel state as text; pipes round out the set. One page cache (fs/pagecache.h)

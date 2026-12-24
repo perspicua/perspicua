@@ -121,7 +121,10 @@ struct fat32_fs {
 
 int fat32_init(const char *device_name);
 
+// The volume's root directory, with a reference.
 struct vfs_vnode *fat32_get_root_node(void);
+
+int fat32_mount(const char *path);
 
 #ifdef CONFIG_TESTS
 /*
@@ -148,6 +151,9 @@ uint32_t fat32_test_cluster_bytes(void);
 
 // FAT entries looked up since boot.
 unsigned long fat32_test_fat_lookups(void);
+
+// Directories walked since boot, whole or in part.
+unsigned long fat32_test_dir_walks(void);
 
 // The mount path up to the point it would replace the mounted volume.
 int fat32_test_read_volume(struct block_device *dev);
