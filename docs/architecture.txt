@@ -126,7 +126,11 @@ Memory
   Physical memory is handed out in 4KB pages by the pmm. The mmu builds 39-bit
   virtual address spaces (kernel high-half + per-process user map) and handles
   copy-on-write faults. Kernel dynamic allocation goes through the slab (for
-  fixed-size objects) and the heap (general purpose). Each address space carries
+  fixed-size objects) and the heap (general purpose). About one allocation in
+  1024 comes from the guard pool (mm/guard_pool.h) instead: it ends at an
+  unmapped page and its own page is unmapped when it is freed, so an overflow or
+  a use after free faults at once, and the report names who allocated and who
+  freed the object. Each address space carries
   an ASID from a small pool so TLB entries don't have to be flushed wholesale on
   every switch.
   Kernel allocations at runtime unwind on failure and return -ENOMEM rather than
@@ -193,11 +197,12 @@ Filesystems
   Device-page writes go through to the card before they return, so the card is
   never behind the cache. A page is pinned while a caller holds it; eviction
   takes only clean, unpinned pages and never writes back, so it is safe under a
-  filesystem's lock. The block layer (driver/block.h) refuses any request that
-  leaves its device with -EIO, before the driver sees it, since block numbers
-  are often worked out from untrusted disk contents. FAT32 keeps a cursor into
-  each open file's cluster chain, so reading a file in order walks each link
-  once.
+  filesystem's lock. All disk I/O is a struct block_request handed to the block
+  layer (driver/block.h), which keeps it on its device's in-flight list, shown in
+  /proc/block, until the driver completes it. A request that leaves its device
+  fails with -EIO before the driver sees it, since block numbers are often worked
+  out from untrusted disk contents. FAT32 keeps a cursor into each open file's
+  cluster chain, so reading a file in order walks each link once.
 
 Kernel log
   printk writes each message to a 64 KB ring of records (core/klog.h) before it

@@ -5,15 +5,6 @@
 #ifndef PERSPICUA_DRIVER_SD_H
 #define PERSPICUA_DRIVER_SD_H
 
-#include <stddef.h>
-
-#include "driver/block.h"
-
-int sd_read_blocks(struct block_device *dev, void *buffer, size_t start_block, size_t num_blocks);
-
-int sd_write_blocks(struct block_device *dev, const void *buffer, size_t start_block,
-                    size_t num_blocks);
-
 unsigned int sd_get_irq(void);
 
 /*

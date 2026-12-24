@@ -254,7 +254,7 @@ struct fat32_dir_pos {
 /*
  * cb sets *dirty to persist any change it made to *entry: fat32_dir_walk
  * writes the whole sector back itself, so cb never needs to reconstruct the
- * sector buffer or call write_blocks on its own.
+ * sector buffer or call block_write on its own.
  */
 typedef enum fat32_walk_action (*fat32_dir_walk_cb)(struct fat32_dir_entry *entry,
                                                     const struct fat32_dir_pos *pos, void *ctx,
@@ -276,7 +276,7 @@ static int meta_read(void *buffer, uint32_t lba, uint32_t count)
 
 static int data_read(void *buffer, uint32_t lba, uint32_t count)
 {
-    return current_fs.dev->read_blocks(current_fs.dev, buffer, lba, count);
+    return block_read(current_fs.dev, buffer, lba, count);
 }
 
 static int disk_write(const void *buffer, uint32_t lba, uint32_t count)
@@ -2740,7 +2740,7 @@ static int fat32_read_volume(struct block_device *dev, struct fat32_fs *out)
     pagecache_drop_device(dev);
 
     uint8_t sector0[512];
-    if (dev->read_blocks(dev, sector0, 0, 1) != 0) {
+    if (block_read(dev, sector0, 0, 1) != 0) {
         return -EIO;
     }
 
@@ -2765,7 +2765,7 @@ static int fat32_read_volume(struct block_device *dev, struct fat32_fs *out)
     }
 
     struct fat32_bpb bpb;
-    if (dev->read_blocks(dev, &bpb, partition_lba, 1) != 0) {
+    if (block_read(dev, &bpb, partition_lba, 1) != 0) {
         return -EIO;
     }
 

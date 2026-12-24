@@ -21,6 +21,7 @@
 #include "core/timer.h"
 #include "core/signals.h"
 #include "core/syscall.h"
+#include "mm/guard_pool.h"
 #include "mm/mmu.h"
 #include "mm/addr.h"
 #include "sched/sched.h"
@@ -148,6 +149,11 @@ static void handle_abort(struct exception_trap_frame *tf, uint32_t ec, uintptr_t
                 }
             }
         }
+    }
+
+    // Before the fixup, which would turn an overflowed copy into a plain -EFAULT.
+    if (!is_user_fault && guard_pool_owns((void *)far)) {
+        guard_pool_fault(tf, far, is_write);
     }
 
     if (exception_fixup(tf)) {

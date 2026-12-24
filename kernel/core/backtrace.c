@@ -142,3 +142,29 @@ void backtrace_print_task(const struct task *t, int max_lines, backtrace_printf_
 {
     walk_frames(t->context.fp, t, max_lines, print_fn);
 }
+
+__attribute__((noinline)) void backtrace_save(unsigned long *pcs, int max)
+{
+    const struct task *t = sched_current_task();
+    unsigned long fp = (unsigned long)__builtin_frame_address(0);
+    int n = 0;
+
+    while (n < max && frame_in_known_stack(fp, t)) {
+        const unsigned long *frame = (const unsigned long *)fp;
+        pcs[n++] = frame[1];
+        if (frame[0] <= fp) {
+            break;
+        }
+        fp = frame[0];
+    }
+    while (n < max) {
+        pcs[n++] = 0;
+    }
+}
+
+void backtrace_print_saved(const unsigned long *pcs, int max, backtrace_printf_fn print_fn)
+{
+    for (int i = 0; i < max && pcs[i]; i++) {
+        emit_frame_line(print_fn, i, pcs[i], 1);
+    }
+}

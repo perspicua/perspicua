@@ -472,7 +472,7 @@ static void task_sd_contender(void)
 
     for (int i = 0; i < SD_CONTEND_READS; i++) {
         memset(sd_contend_buf[id], 0, 512);
-        int res = sd_read_blocks(dev, sd_contend_buf[id], 0, 1);
+        int res = block_read(dev, sd_contend_buf[id], 0, 1);
         if (res != 0) {
             sd_contend_fail[id] = 1;
             break;
