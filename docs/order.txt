@@ -491,7 +491,7 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         built once here instead of inside the first cell. Phase 7 item 1
         needs the device lifetime regardless.
 
-  16. Block requests as objects                                       (V2 seed)
+  16. Block requests as objects [DONE]                                (V2 seed)
       Effort: S-M | Unlocks: requests that can be counted, timed out, failed
         and replayed; read-ahead and asynchronous writeback later
       Scope: a struct block_request (device, operation, first block, count,
@@ -502,11 +502,14 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         failure of one request returns -EIO to its caller and leaves the list
         empty.
       Depends: item 5 (the cache is the main submitter).
-      Note: block I/O is a direct call, dev->read_blocks(dev, buffer, start,
-        count), serialized inside the SD driver by sd_op_mutex. No object
-        stands for a request, so nothing can list what is in flight. Phase 6
-        item 4 needs exactly that list twice: to drain a cell on quiesce, and
-        as the intent journal it replays after a restart.
+      As built: block_submit is the one way to a driver, whose submit calls
+        block_complete when it is done, before returning or later. block_read
+        and block_write submit and wait. The SD driver still does one transfer
+        at a time, in the submitter's own context, under sd_op_mutex; requests
+        waiting for that are on the list too. /proc/block shows the list, with
+        each request's age. Phase 6 item 4 needs exactly that list twice: to
+        drain a cell on quiesce, and as the intent journal it replays after a
+        restart.
 
   17. Sampled guard-page allocator                                    (V3 seed)
       Effort: M | Unlocks: overflows and use-after-free caught at the access,

@@ -1,5 +1,5 @@
 /*
- * block.c - The block-device registry, the range check on every request, and /dev access.
+ * block.c - The block-device registry, requests and their in-flight lists, and /dev access.
  */
 
 #include "driver/block.h"
@@ -12,20 +12,14 @@
 
 #include "uapi/errno.h"
 
+#include "core/lockdep.h"
+#include "core/timer.h"
 #include "fs/vfs.h"
 #include "fs/devfs.h"
 #include "fs/pagecache.h"
-#include "mm/slab.h"
+#include "mm/failinject.h"
 
 #define BLOCK_MAX_DEVICES 8
-
-// The driver's own transfer calls, which block_device_register puts behind the range check.
-struct block_driver_ops {
-    int (*read_blocks)(struct block_device *dev, void *buffer, size_t start_block,
-                       size_t num_blocks);
-    int (*write_blocks)(struct block_device *dev, const void *buffer, size_t start_block,
-                        size_t num_blocks);
-};
 
 int block_request_in_range(const struct block_device *dev, size_t start_block, size_t num_blocks)
 {
@@ -34,29 +28,89 @@ int block_request_in_range(const struct block_device *dev, size_t start_block, s
 
 #ifdef CONFIG_TESTS
 unsigned long block_test_reads;
+static struct fail_arming block_fail;
+
+unsigned long block_test_fail_nth(unsigned long n)
+{
+    return fail_arm(&block_fail, n);
+}
 #endif
 
-static int checked_read_blocks(struct block_device *dev, void *buffer, size_t start_block,
-                               size_t num_blocks)
+void block_submit(struct block_request *req)
 {
-    if (!block_request_in_range(dev, start_block, num_blocks)) {
-        return -EIO;
+    struct block_device *dev = req->dev;
+    req->done = 0;
+    req->submitted = timer_ticks();
+    req->next = NULL;
+
+    unsigned long flags = spin_lock_irqsave(&dev->lock);
+    struct block_request *last = dev->in_flight;
+    while (last && last->next) {
+        last = last->next;
+    }
+    req->prev = last;
+    *(last ? &last->next : &dev->in_flight) = req;
+    spin_unlock_irqrestore(&dev->lock, flags);
+
+    if (!block_request_in_range(dev, req->first, req->count)) {
+        block_complete(req, -EIO);
+        return;
     }
 #ifdef CONFIG_TESTS
-    __atomic_fetch_add(&block_test_reads, 1, __ATOMIC_RELAXED);
+    if (fail_fire(&block_fail)) {
+        block_complete(req, -EIO);
+        return;
+    }
+    if (req->op == BLOCK_READ) {
+        __atomic_fetch_add(&block_test_reads, 1, __ATOMIC_RELAXED);
+    }
 #endif
-    struct block_driver_ops *ops = (struct block_driver_ops *)dev->private_data;
-    return ops->read_blocks(dev, buffer, start_block, num_blocks);
+    dev->submit(req);
 }
 
-static int checked_write_blocks(struct block_device *dev, const void *buffer, size_t start_block,
-                                size_t num_blocks)
+void block_complete(struct block_request *req, int status)
 {
-    if (!block_request_in_range(dev, start_block, num_blocks)) {
-        return -EIO;
+    struct block_device *dev = req->dev;
+
+    unsigned long flags = spin_lock_irqsave(&dev->lock);
+    *(req->prev ? &req->prev->next : &dev->in_flight) = req->next;
+    if (req->next) {
+        req->next->prev = req->prev;
     }
-    struct block_driver_ops *ops = (struct block_driver_ops *)dev->private_data;
-    return ops->write_blocks(dev, buffer, start_block, num_blocks);
+    spin_unlock_irqrestore(&dev->lock, flags);
+
+    req->status = status;
+    __atomic_store_n(&req->done, 1, __ATOMIC_RELEASE);
+    // req may be gone by now: its owner is free to return.
+    wq_wake_all(&dev->completed);
+}
+
+int block_wait(struct block_request *req)
+{
+    lockdep_might_sleep();
+    if (!__atomic_load_n(&req->done, __ATOMIC_ACQUIRE)) {
+        wq_wait_event(&req->dev->completed, __atomic_load_n(&req->done, __ATOMIC_ACQUIRE));
+    }
+    return req->status;
+}
+
+static int submit_and_wait(struct block_device *dev, enum block_op op, void *buffer, size_t first,
+                           size_t count)
+{
+    struct block_request req = {
+        .dev = dev, .op = op, .first = first, .count = count, .buffer = buffer};
+    block_submit(&req);
+    return block_wait(&req);
+}
+
+int block_read(struct block_device *dev, void *buffer, size_t first, size_t count)
+{
+    return submit_and_wait(dev, BLOCK_READ, buffer, first, count);
+}
+
+int block_write(struct block_device *dev, const void *buffer, size_t first, size_t count)
+{
+    return submit_and_wait(dev, BLOCK_WRITE, (void *)(uintptr_t)buffer, first, count);
 }
 
 static struct block_device *devices[BLOCK_MAX_DEVICES];
@@ -121,18 +175,6 @@ void block_device_register(struct block_device *dev)
         return;
     }
 
-    struct block_driver_ops *ops = slab_alloc(sizeof(*ops));
-    if (!ops) {
-        pr_err("block: OOM registering /dev/%s\n", dev->name);
-        return;
-    }
-    ops->read_blocks = dev->read_blocks;
-    ops->write_blocks = dev->write_blocks;
-
-    dev->private_data = ops;
-    dev->read_blocks = checked_read_blocks;
-    dev->write_blocks = checked_write_blocks;
-
     devices[nr_devices++] = dev;
 
     if (devfs_register_device(dev->name, &block_device_vfs_ops, dev) != 0) {
@@ -156,4 +198,24 @@ struct block_device *block_device_lookup(const char *name)
     }
 
     return NULL;
+}
+
+int block_in_flight(size_t index, const char **name, struct block_flight *out, size_t max)
+{
+    if (index >= nr_devices) {
+        return -ENOENT;
+    }
+    struct block_device *dev = devices[index];
+    *name = dev->name;
+
+    int n = 0;
+    unsigned long flags = spin_lock_irqsave(&dev->lock);
+    for (const struct block_request *r = dev->in_flight; r; r = r->next, n++) {
+        if ((size_t)n < max) {
+            out[n] = (struct block_flight){
+                .op = r->op, .first = r->first, .count = r->count, .submitted = r->submitted};
+        }
+    }
+    spin_unlock_irqrestore(&dev->lock, flags);
+    return n;
 }

@@ -23,6 +23,7 @@
 #include "core/timer.h"
 #include "core/tty.h"
 #include "devicetree/fdt.h"
+#include "driver/block.h"
 #include "driver/fb.h"
 #include "driver/mailbox.h"
 #include "driver/uart.h"
@@ -189,6 +190,28 @@ static int procfs_gen_schedstat(char *buf, int size)
         struct sched_stats stats = sched_core_stats(i);
         procfs_append(buf, &pos, size, "%-5d%-18lu%-13lu\n", i, stats.context_switches,
                       stats.idle_count);
+    }
+    return pos;
+}
+
+static int procfs_gen_block(char *buf, int size)
+{
+    struct block_flight flights[16];
+    const size_t max = sizeof(flights) / sizeof(flights[0]);
+    const char *name;
+    int pos = 0;
+    int n;
+
+    for (size_t i = 0; (n = block_in_flight(i, &name, flights, max)) >= 0; i++) {
+        procfs_append(buf, &pos, size, "%s in_flight %d\n", name, n);
+        uint64_t now = timer_ticks();
+        for (size_t r = 0; r < (size_t)n && r < max; r++) {
+            const struct block_flight *f = &flights[r];
+            uint64_t age = now > f->submitted ? now - f->submitted : 0;
+            procfs_append(buf, &pos, size, "  %s first %lu count %lu age_ms %lu\n",
+                          f->op == BLOCK_READ ? "read" : "write", f->first, f->count,
+                          timer_ticks_to_ms(age));
+        }
     }
     return pos;
 }
@@ -682,6 +705,7 @@ static const struct procfs_static_file {
     {"interrupts", procfs_gen_interrupts, &procfs_generated_ops},
     {"schedstat", procfs_gen_schedstat, &procfs_generated_ops},
     {"mounts", procfs_gen_mounts, &procfs_generated_ops},
+    {"block", procfs_gen_block, &procfs_generated_ops},
     {"cpuinfo", procfs_gen_cpuinfo, &procfs_generated_ops},
     {"stat", procfs_gen_stat, &procfs_generated_ops},
     {"clock", procfs_gen_clock, &procfs_generated_ops},

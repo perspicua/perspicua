@@ -186,11 +186,12 @@ Filesystems
   Device-page writes go through to the card before they return, so the card is
   never behind the cache. A page is pinned while a caller holds it; eviction
   takes only clean, unpinned pages and never writes back, so it is safe under a
-  filesystem's lock. The block layer (driver/block.h) refuses any request that
-  leaves its device with -EIO, before the driver sees it, since block numbers
-  are often worked out from untrusted disk contents. FAT32 keeps a cursor into
-  each open file's cluster chain, so reading a file in order walks each link
-  once.
+  filesystem's lock. All disk I/O is a struct block_request handed to the block
+  layer (driver/block.h), which keeps it on its device's in-flight list, shown in
+  /proc/block, until the driver completes it. A request that leaves its device
+  fails with -EIO before the driver sees it, since block numbers are often worked
+  out from untrusted disk contents. FAT32 keeps a cursor into each open file's
+  cluster chain, so reading a file in order walks each link once.
 
 Kernel log
   printk writes each message to a 64 KB ring of records (core/klog.h) before it

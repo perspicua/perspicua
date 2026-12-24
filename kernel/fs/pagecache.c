@@ -480,14 +480,14 @@ static int fill_device_page(struct block_device *dev, size_t page_index, size_t 
     uint8_t *page = pmm_alloc_page();
     if (!page) {
         // No page to cache into: the caller still gets its blocks.
-        return dev->read_blocks(dev, out, first + offset, count);
+        return block_read(dev, out, first + offset, count);
     }
 
-    int res = dev->read_blocks(dev, page, first, present);
+    int res = block_read(dev, page, first, present);
     if (res != 0) {
         pmm_free_pages(page);
         // A bad block elsewhere in the page must not fail a read that does not include it.
-        return dev->read_blocks(dev, out, first + offset, count);
+        return block_read(dev, out, first + offset, count);
     }
 #ifdef CONFIG_TESTS
     __atomic_fetch_add(&pagecache_test_device_fills, 1, __ATOMIC_RELAXED);
@@ -518,7 +518,7 @@ int pagecache_read_blocks(struct block_device *dev, void *buffer, size_t start_b
         return -EIO;
     }
     if (!device_cacheable(dev)) {
-        return dev->read_blocks(dev, buffer, start_block, num_blocks);
+        return block_read(dev, buffer, start_block, num_blocks);
     }
 
     size_t per_page = blocks_per_page(dev);
@@ -563,7 +563,7 @@ int pagecache_write_blocks(struct block_device *dev, const void *buffer, size_t 
         return -EIO;
     }
 
-    int res = dev->write_blocks(dev, buffer, start_block, num_blocks);
+    int res = block_write(dev, buffer, start_block, num_blocks);
     if (res != 0 || !device_cacheable(dev)) {
         return res;
     }
