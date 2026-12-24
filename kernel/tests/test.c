@@ -36,6 +36,7 @@ void run_all_tests(void)
     test_reboot();
     test_sd();
     test_pagecache();
+    test_block();
     test_mailbox();
     test_mmu();
     test_mmu_user();

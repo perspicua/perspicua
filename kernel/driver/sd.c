@@ -537,58 +537,27 @@ static void sd_enable_fast_mode(uint32_t base_hz)
     pr_warn("sd: fast mode failed its test read; staying at the identification clock\n");
 }
 
-int sd_read_blocks(struct block_device *dev, void *buffer, size_t start_block, size_t num_blocks)
+static int sd_transfer_request(const struct block_request *req)
 {
-    if (!dev->present) {
+    if (!req->dev->present) {
         return -ENOENT;
     }
-
-    if (!buffer) {
+    if (!req->buffer) {
         return -EINVAL;
     }
-
-    /*
-     * Reject out-of-range requests here: issuing CMD17 past the end of the
-     * card leaves the controller in an error state that fails every later
-     * transfer, so an isolated bad request would otherwise take down all
-     * subsequent I/O.
-     */
-    if (start_block + num_blocks > dev->block_count || start_block + num_blocks < start_block) {
-        return -EINVAL;
-    }
-
-    kmutex_lock(&sd_op_mutex);
-    if (sd_op_mutex.depth > 1) {
-        PANIC("sd: controller re-entered in the middle of a transfer");
-    }
-    int res = sd_read_locked((uint32_t *)buffer, start_block, num_blocks);
-    kmutex_unlock(&sd_op_mutex);
-    return res;
+    return req->op == BLOCK_READ ? sd_read_locked(req->buffer, req->first, req->count)
+                                 : sd_write_locked(req->buffer, req->first, req->count);
 }
 
-int sd_write_blocks(struct block_device *dev, const void *buffer, size_t start_block,
-                    size_t num_blocks)
+static void sd_submit(struct block_request *req)
 {
-    if (!dev->present) {
-        return -ENOENT;
-    }
-
-    if (!buffer) {
-        return -EINVAL;
-    }
-
-    // See sd_read_blocks: an out-of-range command poisons the controller.
-    if (start_block + num_blocks > dev->block_count || start_block + num_blocks < start_block) {
-        return -EINVAL;
-    }
-
     kmutex_lock(&sd_op_mutex);
     if (sd_op_mutex.depth > 1) {
         PANIC("sd: controller re-entered in the middle of a transfer");
     }
-    int res = sd_write_locked((const uint32_t *)buffer, start_block, num_blocks);
+    int res = sd_transfer_request(req);
     kmutex_unlock(&sd_op_mutex);
-    return res;
+    block_complete(req, res);
 }
 
 static void sd_probe_abort(sdhci_regs_t *r)
@@ -674,8 +643,7 @@ static int sd_probe(struct device *dev)
     sd_enable_fast_mode(base_hz);
 
     sd_block_dev.block_size = 512;
-    sd_block_dev.read_blocks = sd_read_blocks;
-    sd_block_dev.write_blocks = sd_write_blocks;
+    sd_block_dev.submit = sd_submit;
     sd_block_dev.present = 1;
     strncpy(sd_block_dev.name, "sd0", sizeof(sd_block_dev.name));
 
