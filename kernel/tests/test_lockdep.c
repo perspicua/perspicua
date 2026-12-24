@@ -336,7 +336,7 @@ void test_lockdep_scheduler(void)
 
         spinlock_t spl = SPINLOCK_INIT;
         spin_lock(&spl);
-        lockdep_assert_preemptible();
+        lockdep_assert_preemptible("test");
         spin_unlock(&spl);
 
         TEST_ASSERT_EQ("lockdep: assert_preemptible under spinlock gives 1 violation",
@@ -351,7 +351,7 @@ void test_lockdep_scheduler(void)
 
         spinlock_t spl = SPINLOCK_INIT;
         unsigned long flags = spin_lock_irqsave(&spl);
-        lockdep_assert_preemptible();
+        lockdep_assert_preemptible("test");
         spin_unlock_irqrestore(&spl, flags);
 
         TEST_ASSERT_EQ("lockdep: assert_preemptible under spin_lock_irqsave gives 1 violation",
@@ -364,7 +364,7 @@ void test_lockdep_scheduler(void)
         lockdep_test_quiet(1);
         int v0 = lockdep_test_violations();
 
-        lockdep_assert_preemptible();
+        lockdep_assert_preemptible("test");
 
         TEST_ASSERT_EQ("lockdep: assert_preemptible with nothing held gives 0 violations",
                        lockdep_test_violations() - v0, 0);

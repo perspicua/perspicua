@@ -24,7 +24,7 @@ static int kmutex_try_lock(struct kmutex *m, struct task *self)
 {
     unsigned long flags = spin_lock_irqsave(&m->guard);
     if (m->depth == 0) {
-        __atomic_store_n(&m->owner, self, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->owner, sched_task_get(self), __ATOMIC_RELEASE);
         m->depth = 1;
         spin_unlock_irqrestore(&m->guard, flags);
         return 1;
@@ -78,6 +78,7 @@ void kmutex_unlock(struct kmutex *m)
     __atomic_store_n(&m->owner, NULL, __ATOMIC_RELEASE);
 
     spin_unlock_irqrestore(&m->guard, flags);
+    sched_task_put(sched_current_task());
 
     lockdep_release_sleep(m);
 

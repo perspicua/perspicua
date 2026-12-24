@@ -216,7 +216,7 @@ of 5); 15; 7.
         writeback. pagecache_writeback, pagecache_sync and pagecache_invalidate
         still write back, and must not be called under fat32_lock.
 
-   6. VFS inode / dentry cache with refcounted vnodes, and a mount object
+   6. VFS inode / dentry cache with refcounted vnodes, and a mount object [DONE]
       Effort: M-L | Unlocks: hardlinks, safe rename, stable inode identity, perf
       Scope: cache vnodes by stable identity (they are already refcounted
         through vfs_vnode_put) and add a name cache. Give each mount an
@@ -226,20 +226,20 @@ of 5); 15; 7.
       Done: opening the same file twice yields the same vnode; a directory scan
         isn't re-read from disk on every lookup; a filesystem mounted below a
         subdirectory is reached by a relative path as well as an absolute one.
-      Note: fat32_vfs_lookup() and the per-pid procfs lookups slab_alloc a BRAND
-        NEW vnode on every path resolution. This is also why the page cache keys
-        on the start cluster. A real inode identity fixes that class of problem
-        at the root.
-        A mount today is a path string and a root vnode (vfs_mount_table in
-        fs/vfs.c). An absolute path finds its mount by longest string prefix;
-        a relative walk crosses one only where root->parent is the very vnode
-        object in hand, so with a fresh vnode per FAT32 lookup a mount below a
-        subdirectory would be found by absolute path only (untested: nothing
-        mounts there today). The mount object is the "superblock" Phase 4
-        item 9 hangs per-volume state on, and the handle a filesystem cell is
-        named by (vision.txt, V2).
+      As built: a file has one vnode for as long as anything refers to it.
+        FAT32 finds it again by start cluster, or by the place of its directory
+        entry while it is empty, and keeps that place, so a size change or a
+        stat goes straight to the entry and follows a rename. procfs vnodes are
+        matched by directory and name in the VFS. The name cache holds 256
+        answers, missing names included, for a filesystem that sets
+        names_cached; one mutex, vfs_tree_mutex, serialises every change to a
+        directory. struct vfs_mount is the mount object. A walk crosses a mount
+        when it reaches the covered vnode; a name the filesystem does not have
+        (/dev and /proc on the card) gets a vnode of the VFS's own to cover.
+        There is still one FAT32 volume (current_fs): Phase 4 item 9 moves it
+        to the mount's fs_private.
 
-   7. Robust and fast user-memory access                              (IMP-005)
+   7. Robust and fast user-memory access [DONE]                       (IMP-005)
       Effort: M | Unlocks: safety once threads share an address space; every
         syscall gets cheaper
       Scope: treat syscall_validate_user_buffer() as advisory; make the
@@ -276,6 +276,16 @@ of 5); 15; 7.
         the effort rose from S-M with this scope. The assertion is cheap now
         and load-bearing later: once Phase 4 item 3 lands, a user copy can
         sleep for a page.
+      As built: copy_to/from_user and strncpy_from_user (arch/uaccess.c) check
+        the range, mask the pointer and assert that no spinlock is held, then
+        call the copies in uaccess.S. Those move 16 bytes per iteration; a fault
+        in that loop drops to the byte loop, which stops at the exact byte.
+        syscall_validate_user_buffer stays only as a hint, where failing early
+        saves something: a pipe, tty or directory read that would lose what it
+        took, waitpid before it waits, and a new signal stack. Files gained a
+        read_user op, which FAT32 has: its reads copy from the cache page to the
+        user's, and one that meets an unmapped page returns the bytes before
+        it. Writes still go through the kernel buffer.
 
    8. dmesg ring buffer [DONE]                                        (V1 seed)
       Effort: S-M | Unlocks: the boot log after the fact; the recorder's format
@@ -358,7 +368,7 @@ of 5); 15; 7.
         Still bare arrays: exception_stacks, which vector.S indexes, and
         sched_boot_tasks, which is storage for the boot tasks.
 
-  11. Reference-counted task and process objects                       (IMP-004)
+  11. Reference-counted task and process objects [DONE]                (IMP-004)
       Effort: M-L | Unlocks: closes a whole bug class instead of one site at a time
       Scope: give struct task an atomic_t refcount with get_task/put_task around
         every stored pointer, the final put doing the stack free and heap_free.
@@ -381,11 +391,18 @@ of 5); 15; 7.
         appear. Refcounting struct process is also what makes waitpid's teardown
         of a live PCB impossible rather than merely unlikely. Item 1's wait queue
         is what makes "unlinked from every list" checkable.
-        A pid IS its process_table index, and process_claim_slot hands out the
-        lowest free one, so a pid can be reused the moment its slot is reaped:
-        process_exit zeroes the dying task's pid for that reason, and
-        start_ticks exists to tell two holders of one pid apart. Thread ids
-        (Phase 5 item 1) need the same allocator.
+      As built: the scheduler holds one reference for all of its own pointers
+        (run queues, per-core current/previous/dead, the task list, the armed
+        sleep_timer) and drops it in cleanup_dead_task once the task is off all of
+        them. main_task, a queued wait_entry, a mutex's owner and an rwsem's
+        writer each hold their own. The last put checks task_on_any_list() in
+        lockdep and test builds.
+        A process is held by the table until it is reaped, by its task until that
+        is freed, and by every open vnode under /proc/<pid>. Its slot is
+        pid % PROCESS_TABLE_SIZE, so process_find(pid) is one probe. Pids count up
+        to PROCESS_PID_MAX and wrap past init's, skipping any id that a process
+        not yet freed has as its pid, group or session.
+        Thread ids (Phase 5 item 1) can share alloc_pid_locked.
 
   12. Per-CPU exception stacks [DONE]                                  (IMP-010)
       Effort: S-M | Unlocks: stack overflow becomes a diagnosable fault
@@ -470,7 +487,7 @@ of 5); 15; 7.
         masked: the panic IPI does not stop a core spinning on an irqsave
         lock. Phase 6 item 9 is where that limit is lifted.
 
-  15. A device model with teardown and managed resources              (V2 seed)
+  15. A device model with teardown and managed resources [DONE]       (V2 seed)
       Effort: M | Unlocks: drivers that can be stopped and restarted; several
         instances of one driver; the cell ledger
       Scope: allocate struct device and keep it for the device's life; probe
@@ -480,17 +497,19 @@ of 5); 15; 7.
         device and release them, in reverse, on remove or on a failed probe.
       Done: a test unbinds and rebinds a driver, and /proc/interrupts and
         /proc/meminfo read the same before and after.
-      Note: struct device_driver holds a name, a compatible string and probe.
-        probe_driver_list builds a struct device on its own stack and probes
-        only the first matching node; devm_get_io_base and devm_get_irq look a
-        value up and record nothing. vision.txt DESIGN RULE 2 asks for init
-        and teardown as clean inverses, and until this item there is no
-        teardown hook for them to be inverses through. The per-device record
-        of what was acquired IS the resource ledger of vision.txt V2 (b),
-        built once here instead of inside the first cell. Phase 7 item 1
-        needs the device lifetime regardless.
+      As built: each enabled devicetree node a driver is offered gets a struct
+        device that is never freed; the core drivers' come from a static pool,
+        since they probe before there is an allocator. A device records up to
+        DEVICE_MAX_RESOURCES things its driver took through devm_* calls: MMIO,
+        an IRQ line, memory, a timer, or an undo call. device_unbind runs the
+        driver's remove and then releases them, last first; a failed probe
+        releases them too. free_irq waits for a handler that is still running.
+        The SD and watchdog drivers have a remove; the test unbinds the SD
+        driver under the mounted root and binds it again. gpio, mailbox, gic
+        and uart have none, as the kernel calls into them at any time, and stay
+        bound. The record is the resource ledger of vision.txt V2 (b).
 
-  16. Block requests as objects                                       (V2 seed)
+  16. Block requests as objects [DONE]                                (V2 seed)
       Effort: S-M | Unlocks: requests that can be counted, timed out, failed
         and replayed; read-ahead and asynchronous writeback later
       Scope: a struct block_request (device, operation, first block, count,
@@ -501,13 +520,16 @@ of 5); 15; 7.
         failure of one request returns -EIO to its caller and leaves the list
         empty.
       Depends: item 5 (the cache is the main submitter).
-      Note: block I/O is a direct call, dev->read_blocks(dev, buffer, start,
-        count), serialized inside the SD driver by sd_op_mutex. No object
-        stands for a request, so nothing can list what is in flight. Phase 6
-        item 4 needs exactly that list twice: to drain a cell on quiesce, and
-        as the intent journal it replays after a restart.
+      As built: block_submit is the one way to a driver, whose submit calls
+        block_complete when it is done, before returning or later. block_read
+        and block_write submit and wait. The SD driver still does one transfer
+        at a time, in the submitter's own context, under sd_op_mutex; requests
+        waiting for that are on the list too. /proc/block shows the list, with
+        each request's age. Phase 6 item 4 needs exactly that list twice: to
+        drain a cell on quiesce, and as the intent journal it replays after a
+        restart.
 
-  17. Sampled guard-page allocator                                    (V3 seed)
+  17. Sampled guard-page allocator [DONE]                             (V3 seed)
       Effort: M | Unlocks: overflows and use-after-free caught at the access,
         in release builds
       Scope: a small pool of pages whose neighbours are unmapped; one
@@ -528,6 +550,15 @@ of 5); 15; 7.
         access. That is the detection half of "corruption caught at the
         moment it happens" (Phase 6 item 5): arenas say who OWNS a page, and
         only a fault says who touched it.
+        As built: mm/guard_pool.h. 31 object pages alternate with unmapped ones
+        in a 64-page block. slab_alloc and heap_malloc offer it every request
+        of up to a page, and it takes about one in 1024. An object ends at its
+        page's end, rounded up to 16 bytes; damage to the slack, which cannot
+        fault, is found when the object is freed. A freed page waits behind
+        every other free one, and below 7 free pages nothing is sampled. The
+        fault is reported before the exception table is searched, so a user
+        copy that overruns a kernel object is caught too. `just crash-test
+        heap` checks the panic.
 
 
 ================================================================================

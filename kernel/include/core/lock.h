@@ -32,6 +32,8 @@ int preempt_active(void);
 
 void atomic_set(atomic_t *a, int value);
 void atomic_inc(atomic_t *a);
+// Takes a reference unless the last one is gone. Returns whether it did.
+int atomic_inc_not_zero(atomic_t *a);
 int atomic_dec_and_test(atomic_t *a);
 
 #endif // PERSPICUA_CORE_LOCK_H

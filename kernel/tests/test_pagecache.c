@@ -54,12 +54,18 @@ static int ram_write_blocks(struct block_device *dev, const void *buffer, size_t
     return 0;
 }
 
+static void ram_submit(struct block_request *req)
+{
+    block_complete(req, req->op == BLOCK_READ
+                            ? ram_read_blocks(req->dev, req->buffer, req->first, req->count)
+                            : ram_write_blocks(req->dev, req->buffer, req->first, req->count));
+}
+
 static struct block_device ram_dev = {
     .name = "pcram",
     .block_count = RAM_BLOCKS,
     .block_size = RAM_BLOCK_SIZE,
-    .read_blocks = ram_read_blocks,
-    .write_blocks = ram_write_blocks,
+    .submit = ram_submit,
     .present = 1,
 };
 

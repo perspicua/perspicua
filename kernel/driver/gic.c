@@ -101,6 +101,11 @@ static int gic_probe(struct device *dev)
     return 0;
 }
 
+int gic_ready(void)
+{
+    return gic_d_isenablern != NULL;
+}
+
 void gic_enable_irq(unsigned int irq)
 {
     if (!gic_d_isenablern) {

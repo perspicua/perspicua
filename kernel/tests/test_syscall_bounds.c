@@ -14,19 +14,25 @@
 #include "uapi/mman.h"
 #include "uapi/signals.h"
 #include "uapi/syscalls.h"
+#include "uapi/time.h"
 #include "uapi/wait.h"
 
 #include "core/syscall.h"
+#include "fs/pipe.h"
 #include "fs/vfs.h"
 #include "mm/addr.h"
 #include "mm/heap.h"
 #include "mm/mmu.h"
+#include "mm/pmm.h"
 #include "sched/process.h"
 #include "sched/sched.h"
 
 // Scratch user addresses, mapped into the borrowed pgd below.
 #define USER_RW_VA 0x0000000050000000UL
-#define USER_RO_VA 0x0000000050001000UL
+
+// Unmapped by the tests themselves, in the middle of a call.
+#define USER_LOST_VA 0x0000000058000000UL
+#define USER_RO_VA   0x0000000050001000UL
 
 #define USER_UNMAPPED_VA 0x0000000040000000UL
 
@@ -42,8 +48,10 @@ static int racing_child;
 
 static void child_exits_during_copy_out(void)
 {
-    process_table[racing_child]->exit_status = 3;
-    process_table[racing_child]->state = PROCESS_STATE_ZOMBIE;
+    struct process *child = process_find((uint32_t)racing_child);
+    child->exit_status = 3;
+    child->main_task = NULL;
+    child->state = PROCESS_STATE_ZOMBIE;
 }
 
 struct ptr_probe {
@@ -227,6 +235,13 @@ static void drop_cwd(void)
     }
 }
 
+static unsigned long *lost_pgd;
+
+static void unmap_during_copy_out(void)
+{
+    mmu_user_unmap_page(lost_pgd, USER_LOST_VA);
+}
+
 void test_syscall_bounds(void)
 {
     TEST_SUITE_BEGIN("Syscall Bounds");
@@ -320,6 +335,9 @@ void test_syscall_bounds(void)
         int out_ok = 1;
 
         TEST_ASSERT("directory opened for output probes", out_dir >= 0);
+        // At the end of a file a read copies nothing, whatever its buffer.
+        TEST_ASSERT_EQ("setup: bytes to read", vfs_pwrite(scratch_fd, "0123456789abcdef", 16, 0),
+                       16);
 
         for (size_t p = 0; out_dir >= 0 && p < sizeof(out_probes) / sizeof(out_probes[0]); p++) {
             const struct out_probe *probe = &out_probes[p];
@@ -565,21 +583,92 @@ void test_syscall_bounds(void)
         int child = process_test_claim_slot();
         TEST_ASSERT("setup: a zombie child of slot 0", child > 0);
         if (child > 0) {
-            process_table[child]->exit_status = 7 << 8;
-            process_table[child]->state = PROCESS_STATE_ZOMBIE;
+            process_find((uint32_t)child)->exit_status = 7 << 8;
+            process_find((uint32_t)child)->state = PROCESS_STATE_ZOMBIE;
             uint64_t wargs[6] = {(uint64_t)child, USER_RW_VA + 512, 0, 0, 0, 0};
 
             syscall_test_fail_copy_out = 1;
             TEST_ASSERT_EQ("a waitpid whose status cannot be returned fails with EFAULT",
                            test_syscall(SYS_WAITPID, wargs), -EFAULT);
             syscall_test_fail_copy_out = 0;
-            TEST_ASSERT("and the child is still there to wait for", process_table[child] != NULL);
+            TEST_ASSERT("and the child is still there to wait for",
+                        process_find((uint32_t)child) != NULL);
             TEST_ASSERT_EQ("the next waitpid reaps it", test_syscall(SYS_WAITPID, wargs), child);
             TEST_ASSERT_EQ("and returns its status", *(int *)(rw + 512), 7 << 8);
-            if (process_table[child]) {
+            if (process_find((uint32_t)child)) {
                 process_test_release_slot((uint32_t)child);
             }
         }
+    }
+
+    // the same when the buffer is unmapped after the call has begun
+    {
+        int fds_before = open_fds();
+        TEST_ASSERT("setup: a page to lose",
+                    test_map_user_page(pgd, USER_LOST_VA, MMU_PAGE_USER_DATA) != NULL);
+        lost_pgd = pgd;
+        syscall_test_copy_out_hook = unmap_during_copy_out;
+        uint64_t pargs[6] = {USER_LOST_VA, 0, 0, 0, 0, 0};
+        TEST_ASSERT_EQ("pipe fails when its buffer goes", test_syscall(SYS_PIPE, pargs), -EFAULT);
+        TEST_ASSERT_EQ("and leaves no descriptor open either", open_fds(), fds_before);
+
+        TEST_ASSERT("setup: another",
+                    test_map_user_page(pgd, USER_LOST_VA, MMU_PAGE_USER_DATA) != NULL);
+        syscall_test_copy_out_hook = unmap_during_copy_out;
+        uint64_t targs[6] = {CLOCK_MONOTONIC, USER_LOST_VA, 0, 0, 0, 0};
+        TEST_ASSERT_EQ("so does clock_gettime", test_syscall(SYS_CLOCK_GETTIME, targs), -EFAULT);
+        syscall_test_copy_out_hook = NULL;
+    }
+
+    // a file read goes from the page cache to the user's page with no buffer between
+    {
+        static char text[300];
+        for (size_t i = 0; i < sizeof(text); i++) {
+            text[i] = (char)('a' + i % 26);
+        }
+        int fd = vfs_open(SCRATCH_PATH, O_RDWR | O_CREAT | O_TRUNC);
+        TEST_ASSERT_EQ("setup: a file", vfs_write(fd, text, sizeof(text)), sizeof(text));
+        vfs_lseek(fd, 0, SEEK_SET);
+
+        uint64_t args[6] = {(uint64_t)fd, USER_RW_VA + 3, 200, 0, 0, 0};
+        heap_test_fail_nth(1);
+        pmm_test_fail_nth(1);
+        int64_t r = test_syscall(SYS_READ, args);
+        unsigned long pages_left = pmm_test_fail_nth(0);
+        unsigned long heap_left = heap_test_fail_nth(0);
+        TEST_ASSERT_EQ("a cached read", r, 200);
+        TEST_ASSERT("allocates nothing", pages_left == 1 && heap_left == 1);
+        TEST_ASSERT("and has the bytes", memcmp(rw + 3, text, 200) == 0);
+
+        // 40 bytes of room before an unmapped page
+        args[1] = USER_RW_VA + PAGE_SIZE - 40;
+        args[2] = 100;
+        TEST_ASSERT_EQ("a read stops at an unmapped page", test_syscall(SYS_READ, args), 40);
+        TEST_ASSERT("with what came before it", memcmp(rw + PAGE_SIZE - 40, text + 200, 40) == 0);
+        TEST_ASSERT_EQ("and the position there", vfs_lseek(fd, 0, SEEK_CUR), 240);
+        args[1] = USER_RW_VA + PAGE_SIZE;
+        TEST_ASSERT_EQ("one with no room at all fails", test_syscall(SYS_READ, args), -EFAULT);
+        TEST_ASSERT_EQ("and moves nothing", vfs_lseek(fd, 0, SEEK_CUR), 240);
+
+        uint64_t at[6] = {(uint64_t)fd, USER_RW_VA, 64, 100, 0, 0};
+        TEST_ASSERT_EQ("pread reads the same way", test_syscall(SYS_PREAD, at), 64);
+        TEST_ASSERT("from its own offset", memcmp(rw, text + 100, 64) == 0);
+        TEST_ASSERT_EQ("without the position", vfs_lseek(fd, 0, SEEK_CUR), 240);
+        vfs_close(fd);
+    }
+
+    // a pipe gives up nothing to a buffer that is known to be bad
+    {
+        int p[2];
+        TEST_ASSERT_EQ("setup: a pipe", pipe_create(p), 0);
+        vfs_write(p[1], "keep", 4);
+        uint64_t args[6] = {(uint64_t)p[0], USER_RW_VA + PAGE_SIZE, 4, 0, 0, 0};
+        TEST_ASSERT_EQ("a pipe read to nowhere fails", test_syscall(SYS_READ, args), -EFAULT);
+        args[1] = USER_RW_VA;
+        TEST_ASSERT_EQ("and the bytes are still there", test_syscall(SYS_READ, args), 4);
+        TEST_ASSERT("unchanged", memcmp(rw, "keep", 4) == 0);
+        vfs_close(p[0]);
+        vfs_close(p[1]);
     }
 
     // a child that exits while its stop is being copied out still reports the exit
@@ -589,8 +678,8 @@ void test_syscall_bounds(void)
         TEST_ASSERT("setup: a stopped child of slot 0", child > 0);
         if (child > 0) {
             stopped_task.state = SCHED_TASK_STOPPED;
-            process_table[child]->main_task = &stopped_task;
-            process_table[child]->stop_sig = SIGTSTP;
+            process_find((uint32_t)child)->main_task = &stopped_task;
+            process_find((uint32_t)child)->stop_sig = SIGTSTP;
             racing_child = child;
             uint64_t wargs[6] = {(uint64_t)child, USER_RW_VA + 512, WUNTRACED, 0, 0, 0};
 
@@ -599,11 +688,11 @@ void test_syscall_bounds(void)
             syscall_test_copy_out_hook = NULL;
             TEST_ASSERT("as a stop", WIFSTOPPED(*(int *)(rw + 512)));
             TEST_ASSERT("and leaves the exited child to be waited for",
-                        process_table[child] != NULL);
+                        process_find((uint32_t)child) != NULL);
             TEST_ASSERT_EQ("the next waitpid reaps it", test_syscall(SYS_WAITPID, wargs), child);
             TEST_ASSERT_EQ("and returns its exit status", *(int *)(rw + 512), 3);
-            if (process_table[child]) {
-                process_table[child]->main_task = NULL;
+            if (process_find((uint32_t)child)) {
+                process_find((uint32_t)child)->main_task = NULL;
                 process_test_release_slot((uint32_t)child);
             }
         }

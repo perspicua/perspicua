@@ -103,12 +103,12 @@ static int pl011_uart_probe(struct device *dev)
 
     uart_ready = 1;
 
-    cached_uart_irq = devm_get_irq(dev, 0);
+    cached_uart_irq = device_irq(dev->fdt_node, 0);
     if (!cached_uart_irq) {
         cached_uart_irq = 153; // Fallback for BCM2711
     }
 
-    int err = request_irq(cached_uart_irq, uart_irq_handler, NULL, "uart");
+    int err = devm_request_irq(dev, cached_uart_irq, uart_irq_handler, NULL, "uart");
     if (err != 0) {
         pr_warn("uart: could not claim IRQ %u; input will not work\n", cached_uart_irq);
     }

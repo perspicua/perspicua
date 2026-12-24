@@ -34,6 +34,35 @@ static int fresh_heap(void)
     return filled;
 }
 
+#define MERGE_PLUGS 32
+
+// Three LARGE blocks side by side. The heap may begin in a gap too small for them, depending on
+// where the kernel image ends; plugs keeps what fills it.
+static int alloc_adjacent(void *run[3], void *plugs[MERGE_PLUGS])
+{
+    int nr_plugs = 0;
+    for (int i = 0; i < 3; i++) {
+        run[i] = heap_malloc(LARGE);
+    }
+    while (nr_plugs < MERGE_PLUGS
+           && ((char *)run[1] - (char *)run[0] >= 2 * LARGE
+               || (char *)run[2] - (char *)run[1] >= 2 * LARGE || run[1] < run[0]
+               || run[2] < run[1])) {
+        plugs[nr_plugs++] = run[0];
+        run[0] = run[1];
+        run[1] = run[2];
+        run[2] = heap_malloc(LARGE);
+    }
+    return nr_plugs;
+}
+
+static void free_plugs(void *plugs[MERGE_PLUGS], int nr_plugs)
+{
+    while (nr_plugs > 0) {
+        heap_free(plugs[--nr_plugs]);
+    }
+}
+
 void test_heap(void)
 {
     TEST_SUITE_BEGIN("Heap Allocator");
@@ -492,9 +521,10 @@ void test_heap(void)
 
     // fifo free
     {
-        void *a = heap_malloc(LARGE);
-        void *b = heap_malloc(LARGE);
-        void *c = heap_malloc(LARGE);
+        void *plugs[MERGE_PLUGS];
+        void *run[3];
+        int nr_plugs = alloc_adjacent(run, plugs);
+        void *a = run[0], *b = run[1], *c = run[2];
         void *guard = heap_malloc(LARGE);
         heap_free(a);
         heap_free(b);
@@ -503,13 +533,15 @@ void test_heap(void)
         TEST_ASSERT("fifo free merges all three", merged == a);
         heap_free(merged);
         heap_free(guard);
+        free_plugs(plugs, nr_plugs);
     }
 
     // lifo free
     {
-        void *a = heap_malloc(LARGE);
-        void *b = heap_malloc(LARGE);
-        void *c = heap_malloc(LARGE);
+        void *plugs[MERGE_PLUGS];
+        void *run[3];
+        int nr_plugs = alloc_adjacent(run, plugs);
+        void *a = run[0], *b = run[1], *c = run[2];
         void *guard = heap_malloc(LARGE);
         heap_free(c);
         heap_free(b);
@@ -518,13 +550,15 @@ void test_heap(void)
         TEST_ASSERT("lifo free merges all three", merged == a);
         heap_free(merged);
         heap_free(guard);
+        free_plugs(plugs, nr_plugs);
     }
 
     // middle-first free
     {
-        void *a = heap_malloc(LARGE);
-        void *b = heap_malloc(LARGE);
-        void *c = heap_malloc(LARGE);
+        void *plugs[MERGE_PLUGS];
+        void *run[3];
+        int nr_plugs = alloc_adjacent(run, plugs);
+        void *a = run[0], *b = run[1], *c = run[2];
         void *guard = heap_malloc(LARGE);
         heap_free(b);
         heap_free(a);
@@ -533,6 +567,7 @@ void test_heap(void)
         TEST_ASSERT("middle-first free merges all three", merged == a);
         heap_free(merged);
         heap_free(guard);
+        free_plugs(plugs, nr_plugs);
     }
 
     // fragmentation patterns

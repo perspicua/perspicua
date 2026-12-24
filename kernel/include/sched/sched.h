@@ -10,6 +10,7 @@
 #include "arch/cpu.h"
 
 #include "core/ktimer.h"
+#include "core/lock.h"
 #include "mm/pmm.h"
 
 // Peak use measured ~11 KB, an IRQ inside a filesystem syscall; the total is a power of two.
@@ -72,8 +73,16 @@ struct cpu_context {
 #define SCHED_ANY_CPU (-1)
 
 struct kthread;
+struct process;
 
+/*
+ * The scheduler holds one reference from a task's creation until it has died and left its core.
+ * That one covers every pointer the scheduler keeps itself: the run queues, the cores' current,
+ * previous and dead tasks, the armed sleep_timer, and the list of all tasks. Whoever else stores a
+ * pointer to a task takes its own, and the last put frees the stack and the task.
+ */
 struct task {
+    atomic_t refs;
     struct cpu_context context;
     unsigned long ttbr0;
     enum sched_task_state state;
@@ -89,6 +98,8 @@ struct task {
     int pinned_cpu;
     // The kernel-thread handle the task runs for, or NULL.
     struct kthread *kthread;
+    // The process the task runs in, with a reference; NULL for a kernel task.
+    struct process *process;
     // Links every task, from creation until cleanup frees it; see sched_for_each_task.
     struct task *all_prev;
     struct task *all_next;
@@ -135,7 +146,11 @@ int sched_create_task(void (*entry)(void));
 // online core or memory is short.
 struct task *sched_create_kernel_task(void (*entry)(void *), void *arg, int cpu);
 struct task *sched_create_user_task(unsigned long forged_sp, unsigned long forged_lr,
-                                    uintptr_t kstack_base, uint32_t pid);
+                                    uintptr_t kstack_base, struct process *p);
+
+// Both take NULL, which is what runs before the scheduler is up.
+struct task *sched_task_get(struct task *t);
+void sched_task_put(struct task *t);
 // Longer sleeps are cut to this, so ms deadlines stay within their signed compares.
 #define SCHED_SLEEP_MAX_MS (0x7FFFFFFFFFFFFFFFUL / 4)
 
@@ -181,6 +196,9 @@ int sched_test_in_sleep_queue(const struct task *t);
 
 // True while a task is linked in any CPU run queue.
 int sched_test_in_run_queue(const struct task *t);
+
+// Whether any list or per-core pointer of the scheduler's still names a task.
+int sched_test_task_linked(struct task *t);
 
 // TTBR0 the scheduler would install for a process.
 unsigned long sched_test_task_ttbr0_for(uint32_t pid);
