@@ -101,13 +101,7 @@ static void qa7_timer_routing_init(void)
         PANIC("timer: no ARM-local interrupt controller in the devicetree");
     }
 
-    struct device dev = {
-        .name = "arm-local-intc",
-        .fdt_node = node,
-        .priv = NULL,
-    };
-
-    uintptr_t vbase = devm_get_io_base(&dev, 0);
+    uintptr_t vbase = device_reg_base(node, 0, NULL);
     if (!vbase) {
         PANIC("timer: ARM-local interrupt controller has no usable 'reg'");
     }

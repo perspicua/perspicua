@@ -137,8 +137,16 @@ static int bcm2711_watchdog_probe(struct device *dev)
     return 0;
 }
 
+static void bcm2711_watchdog_remove(struct device *dev)
+{
+    (void)dev;
+    watchdog_stop();
+    pm_base = 0;
+}
+
 CORE_DRIVER(bcm2711_watchdog) = {
     .name = "bcm2711-watchdog",
     .compatible = "brcm,bcm2711-pm",
     .probe = bcm2711_watchdog_probe,
+    .remove = bcm2711_watchdog_remove,
 };

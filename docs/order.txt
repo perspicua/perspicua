@@ -478,7 +478,7 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         masked: the panic IPI does not stop a core spinning on an irqsave
         lock. Phase 6 item 9 is where that limit is lifted.
 
-  15. A device model with teardown and managed resources              (V2 seed)
+  15. A device model with teardown and managed resources [DONE]       (V2 seed)
       Effort: M | Unlocks: drivers that can be stopped and restarted; several
         instances of one driver; the cell ledger
       Scope: allocate struct device and keep it for the device's life; probe
@@ -488,15 +488,17 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         device and release them, in reverse, on remove or on a failed probe.
       Done: a test unbinds and rebinds a driver, and /proc/interrupts and
         /proc/meminfo read the same before and after.
-      Note: struct device_driver holds a name, a compatible string and probe.
-        probe_driver_list builds a struct device on its own stack and probes
-        only the first matching node; devm_get_io_base and devm_get_irq look a
-        value up and record nothing. vision.txt DESIGN RULE 2 asks for init
-        and teardown as clean inverses, and until this item there is no
-        teardown hook for them to be inverses through. The per-device record
-        of what was acquired IS the resource ledger of vision.txt V2 (b),
-        built once here instead of inside the first cell. Phase 7 item 1
-        needs the device lifetime regardless.
+      As built: each enabled devicetree node a driver is offered gets a struct
+        device that is never freed; the core drivers' come from a static pool,
+        since they probe before there is an allocator. A device records up to
+        DEVICE_MAX_RESOURCES things its driver took through devm_* calls: MMIO,
+        an IRQ line, memory, a timer, or an undo call. device_unbind runs the
+        driver's remove and then releases them, last first; a failed probe
+        releases them too. free_irq waits for a handler that is still running.
+        The SD and watchdog drivers have a remove; the test unbinds the SD
+        driver under the mounted root and binds it again. gpio, mailbox, gic
+        and uart have none, as the kernel calls into them at any time, and stay
+        bound. The record is the resource ledger of vision.txt V2 (b).
 
   16. Block requests as objects [DONE]                                (V2 seed)
       Effort: S-M | Unlocks: requests that can be counted, timed out, failed

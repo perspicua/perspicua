@@ -70,6 +70,7 @@ KERNEL_SUITES=(
     "FAT32 Corrupt Media:15"
     "Pipe:45"
     "Procfs:33"
+    "Devices:47"
     "Mutex:27"
     "Semaphore:34"
     "Completion:39"
