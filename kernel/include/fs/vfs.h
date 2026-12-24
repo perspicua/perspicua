@@ -17,11 +17,6 @@
 
 #define VFS_MAX_PATH_LEN 4096
 
-/*
- * Mount points are short ("/", "/dev"), and the mount table is static, so
- * storing a full-length path per entry costs 4 KB each for nothing.
- */
-#define VFS_MAX_MOUNT_PATH 64
 #ifdef CONFIG_MAX_FDS
     #define VFS_MAX_FDS CONFIG_MAX_FDS
 #else
@@ -43,6 +38,8 @@ enum vfs_vnode_type {
 struct vfs_vnode;
 struct vfs_file;
 
+#define VFS_NAME_SIZE 256
+
 /*
  * struct vfs_vnode_ops - Functional interface for filesystem-specific operations.
  */
@@ -59,12 +56,14 @@ struct vfs_vnode_ops {
     // A stream has no position and its reads may block indefinitely, so no position lock is taken.
     int stream;
 
-    // Refreshes size and location from the filesystem's own record. Optional:
-    // needed only where one file can have more than one vnode.
-    int (*revalidate)(struct vfs_vnode *node);
+    // Set when a directory changes only through these ops, so what a lookup found stays true.
+    int names_cached;
+
     // Called once, as the last reference goes. May sleep.
     void (*release)(struct vfs_vnode *node);
     int (*truncate)(struct vfs_vnode *node, vfs_off_t length);
+    // The named file with a reference, NULL when there is none, or VFS_LOOKUP_ERROR. The
+    // filesystem may name a new vnode; one it leaves unnamed gets filename.
     struct vfs_vnode *(*lookup)(struct vfs_vnode *dir, const char *filename);
     int (*readdir)(struct vfs_file *file, void *buffer, size_t count);
     int (*close)(struct vfs_file *file);
@@ -75,24 +74,57 @@ struct vfs_vnode_ops {
     int (*create)(struct vfs_vnode *parent, const char *name);
     int (*rmdir)(struct vfs_vnode *parent, const char *name);
     int (*unlink)(struct vfs_vnode *parent, const char *name);
+    // stored holds new_name, and is left holding the name the file is listed under.
     int (*rename)(struct vfs_vnode *old_parent, const char *old_name, struct vfs_vnode *new_parent,
-                  const char *new_name);
+                  const char *new_name, char stored[VFS_NAME_SIZE]);
 };
+
+// What a lookup returns when it could not tell whether the name is there.
+#define VFS_LOOKUP_ERROR(err) ((struct vfs_vnode *)(intptr_t)(err))
+#define VFS_LOOKUP_ERROR_MAX  4095
 
 /*
  * struct vfs_vnode - The primary VFS object representing a file or directory.
+ *
+ * A file has one vnode for as long as anything refers to it. name and parent change when it is
+ * renamed: read them under the VFS's lock, through vfs_vnode_path or a path walk.
  */
 struct vfs_vnode {
     enum vfs_vnode_type type;
-    char name[256];
+    char name[VFS_NAME_SIZE];
     vfs_off_t file_size;
     struct vfs_vnode *parent;
     struct vfs_vnode_ops *ops;
     void *internal_info;
+    void *fs_data; // the filesystem's own
     atomic_t refcount;
 
-    // The filesystem's stamp for when size and location were last read.
-    unsigned long revalidated;
+    // The VFS's: whether no name leads here any more, and the table lookup results are shared by.
+    int removed;
+    int shared;
+    struct vfs_vnode *shared_next;
+};
+
+struct vfs_mount;
+
+/*
+ * struct vfs_fs - A filesystem type.
+ */
+struct vfs_fs {
+    const char *name;
+    // Optional, called once the mount is out of the tree. May sleep.
+    void (*unmounted)(struct vfs_mount *m);
+};
+
+/*
+ * struct vfs_mount - A mounted filesystem: a walk that reaches covered goes on from root.
+ */
+struct vfs_mount {
+    const struct vfs_fs *fs;
+    void *fs_private;
+    struct vfs_vnode *root;
+    struct vfs_vnode *covered;
+    int made_point; // covered was made for the mount, as the filesystem has no such directory
 };
 
 /*
@@ -131,6 +163,9 @@ struct vfs_file *vfs_file_alloc(void);
 void vfs_file_put(struct vfs_file *f);
 
 #ifdef CONFIG_TESTS
+// Empties the name cache, releasing the vnodes it holds.
+void vfs_test_drop_names(void);
+
 // Open-file objects allocated but not yet released.
 unsigned long vfs_test_live_files(void);
 
@@ -163,9 +198,24 @@ int vfs_unlink(const char *path);
 int vfs_rename(const char *oldpath, const char *newpath);
 int vfs_fsync(int fd);
 int vfs_dup2(int oldfd, int newfd);
-int vfs_mount(const char *path, struct vfs_vnode *root);
+
+/*
+ * vfs_mount - Mounts a filesystem on a directory, or on a name its parent does not have.
+ *
+ * The mount takes its own reference to root. -EEXIST if something is mounted there, -EBUSY if
+ * root is mounted elsewhere.
+ */
+int vfs_mount(const char *path, const struct vfs_fs *fs, void *fs_private, struct vfs_vnode *root);
+
+// -EBUSY while another filesystem is mounted inside this one.
 int vfs_unmount(const char *path);
-int vfs_get_mount(size_t index, char *out, size_t out_size);
+
+// The path and type of the index-th mount, or -ENOENT past the last.
+int vfs_get_mount(size_t index, char *path, size_t size, const char **fs_name);
+
+// Writes node's absolute path to buf. Returns its length, 0 for a node that is in no directory, or
+// -EINVAL when it does not fit.
+int vfs_vnode_path(struct vfs_vnode *node, char *buf, size_t size);
 int vfs_chdir(const char *path);
 int vfs_getcwd(char *buf, size_t size);
 

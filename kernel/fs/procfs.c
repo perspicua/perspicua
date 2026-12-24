@@ -38,42 +38,8 @@ static struct vfs_vnode *procfs_root_vnode = &root_vnode_struct;
 
 static size_t procfs_get_vnode_path(struct vfs_vnode *node, char *buf, size_t size)
 {
-    if (!node || !buf || size == 0) {
-        return 0;
-    }
-
-    char *ptr = buf + size - 1;
-    *ptr = '\0';
-
-    struct vfs_vnode *curr = node;
-
-    if (!curr->parent && curr->name[0] == '\0') {
-        if (size < 2) {
-            return 0;
-        }
-        ptr--;
-        *ptr = '/';
-    } else {
-        while (curr && curr->parent) {
-            size_t nlen = strlen(curr->name);
-            if ((size_t)(ptr - buf) < nlen + 1) {
-                break;
-            }
-            ptr -= nlen;
-            memcpy(ptr, curr->name, nlen);
-            ptr--;
-            *ptr = '/';
-            curr = curr->parent;
-        }
-    }
-
-    size_t len = strlen(ptr);
-    if (len > 0) {
-        memmove(buf, ptr, len + 1);
-    } else {
-        buf[0] = '\0';
-    }
-    return len;
+    int len = vfs_vnode_path(node, buf, size);
+    return len > 0 ? (size_t)len : 0;
 }
 
 // *pos advances only by what landed, so it stays below size and a generator can return it.
@@ -195,14 +161,12 @@ static int procfs_gen_schedstat(char *buf, int size)
 
 static int procfs_gen_mounts(char *buf, int size)
 {
-    char path[VFS_MAX_MOUNT_PATH];
+    char path[256];
+    const char *fs_name;
 
     int pos = 0;
-    for (size_t i = 0;; i++) {
-        if (vfs_get_mount(i, path, sizeof(path)) != 0) {
-            break;
-        }
-        procfs_append(buf, &pos, size, "none %s procfs rw 0 0\n", path);
+    for (size_t i = 0; vfs_get_mount(i, path, sizeof(path), &fs_name) == 0; i++) {
+        procfs_append(buf, &pos, size, "none %s %s rw 0 0\n", path, fs_name);
     }
     return pos;
 }
@@ -999,7 +963,8 @@ void procfs_init(void)
         strcpy(node->name, procfs_static_files[i].name);
     }
 
-    vfs_mount("/proc", procfs_root_vnode);
+    static const struct vfs_fs procfs_type = {.name = "procfs"};
+    vfs_mount("/proc", &procfs_type, NULL, procfs_root_vnode);
 
     pr_info("procfs: mounted at /proc\n");
 }
