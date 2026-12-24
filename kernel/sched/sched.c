@@ -225,6 +225,7 @@ static void sleep_timer_fire(void *arg)
 // Every task, after it is zeroed.
 static void task_init_common(struct task *t)
 {
+    atomic_set(&t->refs, 1);
     ktimer_init(&t->sleep_timer, sleep_timer_fire, t);
     t->pinned_cpu = SCHED_ANY_CPU;
 }
@@ -385,6 +386,71 @@ static struct task *create_idle_task(int core_id)
     return t;
 }
 
+static int task_in_run_queue(const struct task *t)
+{
+    int found = 0;
+    unsigned long flags = irq_save();
+    for (int cpu = 0; cpu < CPU_MAX_CORES && !found; cpu++) {
+        struct sched_rq *rq = &per_cpu(sched_rq, cpu);
+        spin_lock(&rq->lock);
+        for (struct task *scan = rq->head; scan && !found; scan = scan->rq_next) {
+            found = scan == t;
+        }
+        spin_unlock(&rq->lock);
+    }
+    irq_restore(flags);
+    return found;
+}
+
+#if defined(CONFIG_LOCKDEP) || defined(CONFIG_TESTS)
+// Every pointer the scheduler's own reference covers.
+static int task_on_any_list(struct task *t)
+{
+    unsigned long flags = spin_lock_irqsave(&sched_all_lock);
+    int linked = t->all_prev || t->all_next || sched_all_head == t;
+    for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
+        linked |= __atomic_load_n(&per_cpu(sched_prev_task, cpu), __ATOMIC_RELAXED) == t
+                  || __atomic_load_n(&per_cpu(sched_cleanup, cpu), __ATOMIC_RELAXED) == t;
+    }
+    spin_unlock_irqrestore(&sched_all_lock, flags);
+    return linked || ktimer_pending(&t->sleep_timer) || task_in_run_queue(t);
+}
+#endif
+
+struct task *sched_task_get(struct task *t)
+{
+    if (t) {
+        atomic_inc(&t->refs);
+    }
+    return t;
+}
+
+void sched_task_put(struct task *t)
+{
+    if (!t || !atomic_dec_and_test(&t->refs)) {
+        return;
+    }
+
+    if (t == sched_current_task()) {
+        PANIC("sched: last reference to the running task dropped");
+    }
+#if defined(CONFIG_LOCKDEP) || defined(CONFIG_TESTS)
+    if (task_on_any_list(t)) {
+        PANIC("sched: last reference to a task still on a list dropped");
+    }
+#endif
+
+    kstack_free(t->stack);
+    t->stack = NULL;
+    process_put(t->process);
+    t->process = NULL;
+
+    int is_boot = (t >= &sched_boot_tasks[0] && t < &sched_boot_tasks[CPU_MAX_CORES]);
+    if (!is_boot) {
+        heap_free(t);
+    }
+}
+
 static void cleanup_dead_task(void)
 {
     struct task *dead = this_cpu(sched_cleanup);
@@ -409,20 +475,7 @@ static void cleanup_dead_task(void)
     // Last line of defence: a timed wakeup must not outlive the task.
     sleep_dequeue(dead);
     task_list_remove(dead);
-
-#ifdef CONFIG_TESTS
-    if (sched_test_in_run_queue(dead)) {
-        PANIC("sched: dead task still linked in run queue");
-    }
-#endif
-
-    kstack_free(dead->stack);
-    dead->stack = NULL;
-
-    int is_boot = (dead >= &sched_boot_tasks[0] && dead < &sched_boot_tasks[CPU_MAX_CORES]);
-    if (!is_boot) {
-        heap_free(dead);
-    }
+    sched_task_put(dead);
 }
 
 void sched_enqueue(struct task *t)
@@ -543,7 +596,7 @@ struct task *sched_create_kernel_task(void (*entry)(void *), void *arg, int cpu)
 }
 
 struct task *sched_create_user_task(unsigned long forged_sp, unsigned long forged_lr,
-                                    uintptr_t kstack_base, uint32_t pid)
+                                    uintptr_t kstack_base, struct process *p)
 {
     struct task *t = (struct task *)heap_malloc(sizeof(struct task));
     if (!t) {
@@ -555,11 +608,12 @@ struct task *sched_create_user_task(unsigned long forged_sp, unsigned long forge
     t->state = SCHED_TASK_READY;
     t->context.sp = forged_sp;
     t->context.lr = forged_lr;
-    t->pid = pid;
+    t->process = process_get(p);
+    t->pid = p->pid;
     t->id = alloc_task_id();
     t->on_core = -1;
     t->stack = (unsigned char *)kstack_base;
-    t->ttbr0 = process_get_ttbr0(pid);
+    t->ttbr0 = p->ttbr0;
     task_list_add(t);
 
     return t;
@@ -771,33 +825,22 @@ int sched_test_in_sleep_queue(const struct task *t)
 
 int sched_test_in_run_queue(const struct task *t)
 {
-    if (!t) {
-        return 0;
-    }
+    return t && task_in_run_queue(t);
+}
 
-    int found = 0;
-    unsigned long flags = irq_save();
-    for (int cpu = 0; cpu < CPU_MAX_CORES && !found; cpu++) {
-        struct sched_rq *rq = &per_cpu(sched_rq, cpu);
-        spin_lock(&rq->lock);
-        for (struct task *scan = rq->head; scan && !found; scan = scan->rq_next) {
-            found = scan == t;
-        }
-        spin_unlock(&rq->lock);
-    }
-    irq_restore(flags);
-    return found;
+int sched_test_task_linked(struct task *t)
+{
+    return task_on_any_list(t);
 }
 #endif
 
 // Under the table lock: exit clears user_pgd while the task runs; a dead process gets the kernel's.
-static unsigned long task_ttbr0_for(uint32_t pid)
+static unsigned long task_ttbr0_for(struct process *p)
 {
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    struct process *p = process_slot(pid);
     unsigned long ttbr0;
 
-    if (p && p->state == PROCESS_STATE_RUNNING && p->user_pgd) {
+    if (p->state == PROCESS_STATE_RUNNING && p->user_pgd) {
         asid_get_active(&p->asid, &p->asid_generation);
         ttbr0 = V2P(p->user_pgd) | asid_ttbr_field(p->asid);
     } else {
@@ -811,7 +854,7 @@ static unsigned long task_ttbr0_for(uint32_t pid)
 #ifdef CONFIG_TESTS
 unsigned long sched_test_task_ttbr0_for(uint32_t pid)
 {
-    return task_ttbr0_for(pid);
+    return task_ttbr0_for(process_find(pid));
 }
 
 int sched_test_prev_pending(void)
@@ -958,8 +1001,8 @@ void sched_schedule(void)
 
     asm volatile("msr tpidr_el1, %0" ::"r"(next));
 
-    if (next->pid > 0) {
-        next->ttbr0 = task_ttbr0_for(next->pid);
+    if (next->process) {
+        next->ttbr0 = task_ttbr0_for(next->process);
     }
 
     asm volatile("msr ttbr0_el1, %0" ::"r"(next->ttbr0));

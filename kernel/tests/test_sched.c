@@ -12,7 +12,10 @@
 #include "arch/exception.h"
 #include "arch/irq.h"
 
+#include "core/completion.h"
 #include "core/lock.h"
+#include "core/mutex.h"
+#include "core/rwsem.h"
 #include "core/timer.h"
 #include "debug/backtrace.h"
 #include "driver/gic.h"
@@ -359,6 +362,23 @@ static uint64_t total_idle_ticks(int *cores)
 }
 
 // test suite
+
+static volatile int ref_task_ran;
+
+// Takes a mutex and a write lock on the way, and waits for arg if it is given one.
+static void ref_task(void *arg)
+{
+    static struct kmutex mutex = KMUTEX_INIT;
+    static struct rwsem sem = RWSEM_INIT;
+    kmutex_lock(&mutex);
+    kmutex_unlock(&mutex);
+    rwsem_down_write(&sem);
+    rwsem_up_write(&sem);
+    if (arg) {
+        completion_wait((struct completion *)arg);
+    }
+    ref_task_ran = 1;
+}
 
 void test_scheduler(void)
 {
@@ -1019,6 +1039,65 @@ void test_scheduler(void)
                     backtrace_frame_ok(exc_addr | 1UL) == 0);
 
         kstack_free(stack);
+    }
+
+    // a reference keeps a dead task, its stack included, until the last put
+    {
+        static struct completion go;
+        completion_init(&go);
+        ref_task_ran = 0;
+        struct task *t = sched_create_kernel_task(ref_task, &go, SCHED_ANY_CPU);
+        TEST_ASSERT("ref: task created", t != NULL);
+        if (t) {
+            sched_task_get(t);
+            TEST_ASSERT("ref: a live task is on the scheduler's lists", sched_test_task_linked(t));
+            sched_enqueue(t);
+            WAIT_UNTIL(__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == SCHED_TASK_BLOCKED);
+            TEST_ASSERT_EQ("ref: a wait queue holds its own", t->refs.counter, 3);
+            complete(&go);
+            WAIT_UNTIL(ref_task_ran && !sched_test_task_linked(t));
+            TEST_ASSERT("ref: the task ran", ref_task_ran);
+            TEST_ASSERT("ref: a dead task leaves every list", !sched_test_task_linked(t));
+            TEST_ASSERT_EQ("ref: only ours is left", t->refs.counter, 1);
+            TEST_ASSERT_EQ("ref: the task can still be read", t->state, SCHED_TASK_DEAD);
+            unsigned long *canary =
+                (unsigned long *)(t->stack + SCHED_STACK_GUARD_PAGES * PAGE_SIZE);
+            TEST_ASSERT("ref: and so can its stack", *canary == SCHED_STACK_CANARY);
+
+            void *stack = t->stack;
+            TEST_ASSERT_EQ("ref: the stack is allocated", pmm_page_refcount(stack), 1);
+            sched_task_put(t);
+            TEST_ASSERT_EQ("ref: the last put frees the stack", pmm_page_refcount(stack), 0);
+        }
+    }
+
+    // each kind of link the destructor refuses is seen on its own
+    {
+        static struct task fake;
+        memset(&fake, 0, sizeof(fake));
+        TEST_ASSERT("linked: a bare task is not", !sched_test_task_linked(&fake));
+
+        ktimer_init(&fake.sleep_timer, NULL, NULL);
+        ktimer_arm(&fake.sleep_timer, KTIMER_NEVER - 1);
+        TEST_ASSERT("linked: an armed timer", sched_test_task_linked(&fake));
+        ktimer_cancel(&fake.sleep_timer);
+        TEST_ASSERT("linked: not once cancelled", !sched_test_task_linked(&fake));
+
+        struct task *t = sched_create_kernel_task(ref_task, NULL, SCHED_ANY_CPU);
+        TEST_ASSERT("linked: task created", t != NULL);
+        if (t) {
+            // As if core 0 had not let go of it yet, so no core takes it off the queue.
+            t->on_core = 0;
+            ref_task_ran = 0;
+            unsigned long flags = irq_save();
+            sched_enqueue(t);
+            int queued = sched_test_in_run_queue(t);
+            t->on_core = -1;
+            irq_restore(flags);
+            TEST_ASSERT("linked: a queued task", queued);
+            WAIT_UNTIL(ref_task_ran);
+            TEST_ASSERT("linked: it ran once released", ref_task_ran);
+        }
     }
 
     TEST_SUITE_END("Scheduler");

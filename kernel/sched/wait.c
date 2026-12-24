@@ -36,7 +36,7 @@ void wq_prepare(struct wait_queue *wq, struct wait_entry *e)
         e->queue = wq;
         e->next = NULL;
         e->woken = 0;
-        e->task = curr;
+        e->task = sched_task_get(curr);
         if (wq->tail) {
             wq->tail->next = e;
             wq->tail = e;
@@ -79,6 +79,7 @@ void wq_finish(struct wait_queue *wq, struct wait_entry *e)
         }
         e->queue = NULL;
         e->next = NULL;
+        sched_task_put(e->task);
     } else if (e->queue != NULL) {
         PANIC("wq_finish: entry linked to unexpected queue");
     }
@@ -112,7 +113,9 @@ int wq_wake_one(struct wait_queue *wq)
     e->queue = NULL;
     e->woken = 1;
 
+    // Before the lock is dropped: e is on the waiter's stack, and wq_finish takes the lock.
     sched_unblock(e->task);
+    sched_task_put(e->task);
 
     spin_unlock_irqrestore(&wq->lock, flags);
     return 1;
@@ -132,6 +135,7 @@ void wq_wake_all(struct wait_queue *wq)
         curr->queue = NULL;
         curr->woken = 1;
         sched_unblock(curr->task);
+        sched_task_put(curr->task);
         curr = next;
     }
 

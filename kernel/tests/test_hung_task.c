@@ -199,14 +199,14 @@ void test_hung_task(void)
         TEST_ASSERT("setup: a process slot", pid > 0);
         if (pid > 0) {
             fake.pid = (uint32_t)pid;
-            strcpy(process_table[pid]->name, "probe");
+            strcpy(process_find((uint32_t)pid)->name, "probe");
             TEST_ASSERT("hung: a pid whose process has another task is not named",
                         !hung_task_test_process_name(&fake, name, sizeof(name)));
-            process_table[pid]->main_task = &fake;
+            process_find((uint32_t)pid)->main_task = &fake;
             TEST_ASSERT("hung: the process's own task is named after it",
                         hung_task_test_process_name(&fake, name, sizeof(name))
                             && strcmp(name, "probe") == 0);
-            process_table[pid]->main_task = NULL;
+            process_find((uint32_t)pid)->main_task = NULL;
             process_test_release_slot((uint32_t)pid);
         }
     }
