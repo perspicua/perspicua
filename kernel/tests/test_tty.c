@@ -104,7 +104,7 @@ void test_tty_scheduler(void)
         TEST_ASSERT("^\\: test slot claimed", slot > 0);
 
         if (slot > 0) {
-            struct process *p = process_table[slot];
+            struct process *p = process_find((uint32_t)slot);
             unsigned long flags = spin_lock_irqsave(&process_table_lock);
             p->pgid = (uint32_t)slot;
             spin_unlock_irqrestore(&process_table_lock, flags);

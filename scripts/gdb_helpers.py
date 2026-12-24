@@ -213,11 +213,8 @@ class PageTableCommand(gdb.Command):
         pid = int(arg.strip())
 
         try:
-            if not 0 <= pid < array_len("process_table"):
-                gdb.write(f"PID {pid}: out of range\n")
-                return
-            p = process_at(pid)
-            if p is None:
+            p = process_at(pid % array_len("process_table"))
+            if p is None or int(p["pid"]) != pid:
                 gdb.write(f"PID {pid}: not active\n")
                 return
 

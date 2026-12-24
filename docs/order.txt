@@ -359,7 +359,7 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         Still bare arrays: exception_stacks, which vector.S indexes, and
         sched_boot_tasks, which is storage for the boot tasks.
 
-  11. Reference-counted task and process objects                       (IMP-004)
+  11. Reference-counted task and process objects [DONE]                (IMP-004)
       Effort: M-L | Unlocks: closes a whole bug class instead of one site at a time
       Scope: give struct task an atomic_t refcount with get_task/put_task around
         every stored pointer, the final put doing the stack free and heap_free.
@@ -382,11 +382,18 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         appear. Refcounting struct process is also what makes waitpid's teardown
         of a live PCB impossible rather than merely unlikely. Item 1's wait queue
         is what makes "unlinked from every list" checkable.
-        A pid IS its process_table index, and process_claim_slot hands out the
-        lowest free one, so a pid can be reused the moment its slot is reaped:
-        process_exit zeroes the dying task's pid for that reason, and
-        start_ticks exists to tell two holders of one pid apart. Thread ids
-        (Phase 5 item 1) need the same allocator.
+      As built: the scheduler holds one reference for all of its own pointers
+        (run queues, per-core current/previous/dead, the task list, the armed
+        sleep_timer) and drops it in cleanup_dead_task once the task is off all of
+        them. main_task, a queued wait_entry, a mutex's owner and an rwsem's
+        writer each hold their own. The last put checks task_on_any_list() in
+        lockdep and test builds.
+        A process is held by the table until it is reaped, by its task until that
+        is freed, and by every open vnode under /proc/<pid>. Its slot is
+        pid % PROCESS_TABLE_SIZE, so process_find(pid) is one probe. Pids count up
+        to PROCESS_PID_MAX and wrap past init's, skipping any id that a process
+        not yet freed has as its pid, group or session.
+        Thread ids (Phase 5 item 1) can share alloc_pid_locked.
 
   12. Per-CPU exception stacks [DONE]                                  (IMP-010)
       Effort: S-M | Unlocks: stack overflow becomes a diagnosable fault

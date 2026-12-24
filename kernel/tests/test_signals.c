@@ -59,11 +59,12 @@ void test_signals(void)
 
         if (slot > 0) {
             unsigned long flags = spin_lock_irqsave(&process_table_lock);
-            process_table[slot]->state = PROCESS_STATE_ZOMBIE;
-            process_table[slot]->main_task = (struct task *)0xDEAD000000000000ULL;
+            process_find((uint32_t)slot)->state = PROCESS_STATE_ZOMBIE;
+            process_find((uint32_t)slot)->main_task = (struct task *)0xDEAD000000000000ULL;
             spin_unlock_irqrestore(&process_table_lock, flags);
 
             sent = signal_send((uint32_t)slot, SIGKILL);
+            process_find((uint32_t)slot)->main_task = NULL;
 
             process_test_release_slot((uint32_t)slot);
         }
@@ -72,7 +73,7 @@ void test_signals(void)
         TEST_ASSERT("zombie slot rejected", sent < 0);
     }
 
-    // kill() refuses a pid outside 1..PROCESS_TABLE_SIZE-1 before indexing; -1 passes a max alone.
+    // kill() refuses a pid no process has, whatever its sign or size.
     {
         TEST_ASSERT_EQ("kill(-1) refused", call_kill(-1, SIGTERM), -ESRCH);
         TEST_ASSERT_EQ("kill(-1000) refused", call_kill(-1000, SIGTERM), -ESRCH);
@@ -96,33 +97,33 @@ void test_signals(void)
 
             // recorded in the pending mask; the bit is (sig - 1)
             TEST_ASSERT_EQ("send SIGUSR1", signal_send(target, SIGUSR1), 0);
-            uint32_t pending = process_table[target]->pending_signals;
+            uint32_t pending = process_find((uint32_t)target)->pending_signals;
             TEST_ASSERT("SIGUSR1 recorded as pending", (pending & (1u << (SIGUSR1 - 1))) != 0);
 
             // a second distinct signal accumulates rather than replaces
             TEST_ASSERT_EQ("send SIGUSR2", signal_send(target, SIGUSR2), 0);
-            pending = process_table[target]->pending_signals;
+            pending = process_find((uint32_t)target)->pending_signals;
             TEST_ASSERT("SIGUSR2 recorded", (pending & (1u << (SIGUSR2 - 1))) != 0);
             TEST_ASSERT("SIGUSR1 still pending", (pending & (1u << (SIGUSR1 - 1))) != 0);
 
             // re-sending an already-pending signal is idempotent, not a counter
-            uint32_t before = process_table[target]->pending_signals;
+            uint32_t before = process_find((uint32_t)target)->pending_signals;
             TEST_ASSERT_EQ("resend SIGUSR1", signal_send(target, SIGUSR1), 0);
-            uint32_t after = process_table[target]->pending_signals;
+            uint32_t after = process_find((uint32_t)target)->pending_signals;
             TEST_ASSERT("resend leaves mask unchanged", before == after);
 
             // a stop signal clears pending SIGCONT, and SIGCONT clears pending stop signals
             TEST_ASSERT_EQ("send SIGCONT", signal_send(target, SIGCONT), 0);
-            pending = process_table[target]->pending_signals;
+            pending = process_find((uint32_t)target)->pending_signals;
             TEST_ASSERT("SIGCONT pending", (pending & (1u << (SIGCONT - 1))) != 0);
 
             TEST_ASSERT_EQ("send SIGSTOP", signal_send(target, SIGSTOP), 0);
-            pending = process_table[target]->pending_signals;
+            pending = process_find((uint32_t)target)->pending_signals;
             TEST_ASSERT("SIGSTOP pending", (pending & (1u << (SIGSTOP - 1))) != 0);
             TEST_ASSERT("SIGCONT cleared by SIGSTOP", (pending & (1u << (SIGCONT - 1))) == 0);
 
             TEST_ASSERT_EQ("send SIGCONT again", signal_send(target, SIGCONT), 0);
-            pending = process_table[target]->pending_signals;
+            pending = process_find((uint32_t)target)->pending_signals;
             TEST_ASSERT("SIGCONT pending again", (pending & (1u << (SIGCONT - 1))) != 0);
             TEST_ASSERT("SIGSTOP cleared by SIGCONT", (pending & (1u << (SIGSTOP - 1))) == 0);
 
@@ -136,7 +137,7 @@ void test_signals(void)
 
         if (slot > 0) {
             uint32_t target = (uint32_t)slot;
-            struct process *p = process_table[target];
+            struct process *p = process_find((uint32_t)target);
 
             // SIG_DFL on SIGCHLD is ignore, so nothing is queued
             TEST_ASSERT_EQ("send default-ignored SIGCHLD", signal_send(target, SIGCHLD), 0);

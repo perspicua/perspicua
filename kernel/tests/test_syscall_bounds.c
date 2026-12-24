@@ -42,8 +42,10 @@ static int racing_child;
 
 static void child_exits_during_copy_out(void)
 {
-    process_table[racing_child]->exit_status = 3;
-    process_table[racing_child]->state = PROCESS_STATE_ZOMBIE;
+    struct process *child = process_find((uint32_t)racing_child);
+    child->exit_status = 3;
+    child->main_task = NULL;
+    child->state = PROCESS_STATE_ZOMBIE;
 }
 
 struct ptr_probe {
@@ -565,18 +567,19 @@ void test_syscall_bounds(void)
         int child = process_test_claim_slot();
         TEST_ASSERT("setup: a zombie child of slot 0", child > 0);
         if (child > 0) {
-            process_table[child]->exit_status = 7 << 8;
-            process_table[child]->state = PROCESS_STATE_ZOMBIE;
+            process_find((uint32_t)child)->exit_status = 7 << 8;
+            process_find((uint32_t)child)->state = PROCESS_STATE_ZOMBIE;
             uint64_t wargs[6] = {(uint64_t)child, USER_RW_VA + 512, 0, 0, 0, 0};
 
             syscall_test_fail_copy_out = 1;
             TEST_ASSERT_EQ("a waitpid whose status cannot be returned fails with EFAULT",
                            test_syscall(SYS_WAITPID, wargs), -EFAULT);
             syscall_test_fail_copy_out = 0;
-            TEST_ASSERT("and the child is still there to wait for", process_table[child] != NULL);
+            TEST_ASSERT("and the child is still there to wait for",
+                        process_find((uint32_t)child) != NULL);
             TEST_ASSERT_EQ("the next waitpid reaps it", test_syscall(SYS_WAITPID, wargs), child);
             TEST_ASSERT_EQ("and returns its status", *(int *)(rw + 512), 7 << 8);
-            if (process_table[child]) {
+            if (process_find((uint32_t)child)) {
                 process_test_release_slot((uint32_t)child);
             }
         }
@@ -589,8 +592,8 @@ void test_syscall_bounds(void)
         TEST_ASSERT("setup: a stopped child of slot 0", child > 0);
         if (child > 0) {
             stopped_task.state = SCHED_TASK_STOPPED;
-            process_table[child]->main_task = &stopped_task;
-            process_table[child]->stop_sig = SIGTSTP;
+            process_find((uint32_t)child)->main_task = &stopped_task;
+            process_find((uint32_t)child)->stop_sig = SIGTSTP;
             racing_child = child;
             uint64_t wargs[6] = {(uint64_t)child, USER_RW_VA + 512, WUNTRACED, 0, 0, 0};
 
@@ -599,11 +602,11 @@ void test_syscall_bounds(void)
             syscall_test_copy_out_hook = NULL;
             TEST_ASSERT("as a stop", WIFSTOPPED(*(int *)(rw + 512)));
             TEST_ASSERT("and leaves the exited child to be waited for",
-                        process_table[child] != NULL);
+                        process_find((uint32_t)child) != NULL);
             TEST_ASSERT_EQ("the next waitpid reaps it", test_syscall(SYS_WAITPID, wargs), child);
             TEST_ASSERT_EQ("and returns its exit status", *(int *)(rw + 512), 3);
-            if (process_table[child]) {
-                process_table[child]->main_task = NULL;
+            if (process_find((uint32_t)child)) {
+                process_find((uint32_t)child)->main_task = NULL;
                 process_test_release_slot((uint32_t)child);
             }
         }

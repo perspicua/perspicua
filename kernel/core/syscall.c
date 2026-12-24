@@ -253,13 +253,13 @@ static int64_t setpgid_handler(struct exception_trap_frame *tf)
     }
 
     // A pgid is always some process's pid, so it carries the same bound.
-    if (target_pid < 1 || target_pid >= PROCESS_TABLE_SIZE || new_pgid < 1
-        || new_pgid >= PROCESS_TABLE_SIZE) {
+    if (target_pid < 1 || target_pid >= PROCESS_PID_MAX || new_pgid < 1
+        || new_pgid >= PROCESS_PID_MAX) {
         return -EINVAL;
     }
 
     unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-    struct process *target_proc = process_table[target_pid];
+    struct process *target_proc = process_find((uint32_t)target_pid);
     if (!target_proc || target_proc->state != PROCESS_STATE_RUNNING) {
         spin_unlock_irqrestore(&process_table_lock, irqf);
         return -ESRCH;
@@ -310,12 +310,12 @@ static int64_t getpgid_handler(struct exception_trap_frame *tf)
     if (target_pid == 0) {
         target_pid = curr_pid;
     }
-    if (target_pid < 0 || target_pid >= PROCESS_TABLE_SIZE) {
+    if (target_pid < 0 || target_pid >= PROCESS_PID_MAX) {
         return -EINVAL;
     }
 
     unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-    struct process *target_proc = process_table[target_pid];
+    struct process *target_proc = process_find((uint32_t)target_pid);
     if (!target_proc || target_proc->state != PROCESS_STATE_RUNNING) {
         spin_unlock_irqrestore(&process_table_lock, irqf);
         return -ESRCH;
@@ -356,11 +356,11 @@ static int64_t tcsetpgrp_handler(struct exception_trap_frame *tf)
     if (curr_pid < 0) {
         return -ESRCH;
     }
-    if (new_pgid < 1 || new_pgid >= PROCESS_TABLE_SIZE) {
+    if (new_pgid < 1 || new_pgid >= PROCESS_PID_MAX) {
         return -EINVAL;
     }
 
-    struct process *curr_proc = process_slot((uint32_t)curr_pid);
+    struct process *curr_proc = process_current();
     if (!curr_proc) {
         return -ESRCH;
     }
@@ -407,7 +407,7 @@ static int64_t tcgetpgrp_handler(struct exception_trap_frame *tf)
         return -ESRCH;
     }
 
-    struct process *curr_proc = process_slot((uint32_t)curr_pid);
+    struct process *curr_proc = process_current();
     if (!curr_proc) {
         return -ESRCH;
     }
@@ -434,7 +434,7 @@ static int64_t setsid_handler(struct exception_trap_frame *tf)
     }
 
     unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-    struct process *curr_p = process_table[curr_pid];
+    struct process *curr_p = process_current();
     if (!curr_p || curr_p->state != PROCESS_STATE_RUNNING) {
         spin_unlock_irqrestore(&process_table_lock, irqf);
         return -ESRCH;
@@ -463,12 +463,12 @@ static int64_t getsid_handler(struct exception_trap_frame *tf)
     if (target_pid == 0) {
         target_pid = curr_pid;
     }
-    if (target_pid < 0 || target_pid >= PROCESS_TABLE_SIZE) {
+    if (target_pid < 0 || target_pid >= PROCESS_PID_MAX) {
         return -EINVAL;
     }
 
     unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-    struct process *target_proc = process_table[target_pid];
+    struct process *target_proc = process_find((uint32_t)target_pid);
     if (!target_proc || target_proc->state != PROCESS_STATE_RUNNING) {
         spin_unlock_irqrestore(&process_table_lock, irqf);
         return -ESRCH;
@@ -663,7 +663,7 @@ static int64_t kill_handler(struct exception_trap_frame *tf)
 
     struct task *curr = sched_current_task();
     uint32_t pid = curr->pid;
-    struct process *proc = process_slot(pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
@@ -686,42 +686,32 @@ static int64_t kill_handler(struct exception_trap_frame *tf)
     } else { // target_pid < -1
         int64_t raw_pid = target_pid;
         uint64_t abs_pgid = (uint64_t)(-raw_pid);
-        if (abs_pgid == 0 || abs_pgid >= PROCESS_TABLE_SIZE) {
+        if (abs_pgid == 0 || abs_pgid >= PROCESS_PID_MAX) {
             return -ESRCH;
         }
 
         uint32_t target_pgid = (uint32_t)abs_pgid;
 
         // Allowed for a member, a group the caller's pid names, or a member's parent.
-        int allowed = 0;
-        if (proc->pgid == target_pgid || proc->pid == target_pgid) {
-            allowed = 1;
-        } else {
-            unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-            for (uint32_t i = 1; i < PROCESS_TABLE_SIZE; i++) {
-                struct process *p = process_table[i];
-                if (p && p->state == PROCESS_STATE_RUNNING && p->pgid == target_pgid) {
-                    if (p->parent_pid == proc->pid || (int)proc->parent_pid == (int)p->pid) {
-                        allowed = 1;
-                        break;
-                    }
-                }
+        int allowed = proc->pgid == target_pgid || proc->pid == target_pgid;
+        int exists = 0;
+        unsigned long irqf = spin_lock_irqsave(&process_table_lock);
+        for (uint32_t i = 1; i < PROCESS_TABLE_SIZE; i++) {
+            struct process *p = process_table[i];
+            if (p && p->state == PROCESS_STATE_RUNNING && p->pgid == target_pgid) {
+                exists = 1;
+                allowed |= p->parent_pid == proc->pid || proc->parent_pid == p->pid;
             }
-            spin_unlock_irqrestore(&process_table_lock, irqf);
         }
+        spin_unlock_irqrestore(&process_table_lock, irqf);
 
+        if (!exists) {
+            return -ESRCH;
+        }
         if (!allowed) {
             return -EPERM;
         }
-
-        if (sig == 0) {
-            unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-            int exists = pgid_session_locked(target_pgid) != 0;
-            spin_unlock_irqrestore(&process_table_lock, irqf);
-            return exists ? 0 : -ESRCH;
-        }
-
-        return signal_send_group(target_pgid, sig);
+        return sig == 0 ? 0 : signal_send_group(target_pgid, sig);
     }
 }
 
@@ -735,8 +725,7 @@ static int64_t sigaction_handler(struct exception_trap_frame *tf)
         return -EINVAL;
     }
 
-    struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
@@ -844,8 +833,7 @@ static int64_t sigprocmask_handler(struct exception_trap_frame *tf)
     const sigset_t *uset = (const sigset_t *)tf->x[1];
     sigset_t *uoset = (sigset_t *)tf->x[2];
 
-    struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
@@ -891,8 +879,7 @@ static int64_t sigpending_handler(struct exception_trap_frame *tf)
         return -EFAULT;
     }
 
-    struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
@@ -917,7 +904,7 @@ static int64_t sigsuspend_handler(struct exception_trap_frame *tf)
     }
 
     struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
@@ -958,7 +945,7 @@ static int64_t sigreturn_handler(struct exception_trap_frame *tf)
     uintptr_t user_frame_ptr = tf->sp_el0;
     struct task *curr = sched_current_task();
     uint32_t pid = curr->pid;
-    struct process *proc = process_slot(pid);
+    struct process *proc = process_current();
 
     if (user_frame_ptr == 0 || user_frame_ptr >= KERNEL_VMA
         || user_frame_ptr + sizeof(struct signal_frame) < user_frame_ptr) {
@@ -1089,8 +1076,7 @@ static int64_t fcntl_handler(struct exception_trap_frame *tf)
         return -EBADF;
     }
 
-    struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
@@ -1480,8 +1466,7 @@ static int64_t mmap_handler(struct exception_trap_frame *tf)
         return -EINVAL;
     }
 
-    struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
@@ -1631,7 +1616,7 @@ void syscall_handle(struct exception_trap_frame *tf)
     struct task *curr = sched_current_task();
 
     // A syscall always runs with a live slot; refused rather than faulting at EL1 if not.
-    struct process *p = process_slot(curr->pid);
+    struct process *p = process_current();
     if (!p) {
         tf->x[0] = (uint64_t)-ESRCH;
         return;

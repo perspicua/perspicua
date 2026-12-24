@@ -173,6 +173,9 @@ Scheduling and processes
   including job-control stops (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) and SIGCONT;
   waitpid reports stops with WUNTRACED, and a session's stopped orphans get
   SIGHUP and SIGCONT when it ends. WCONTINUED is not supported.
+  Tasks and processes are reference counted: whoever stores a pointer to one
+  outside the scheduler takes a reference, and the last put frees it. Pids come
+  from a counter, and one is not reused while anything still refers to it.
 
 Filesystems
   A VFS sits in front of every filesystem: nodes expose an ops table, and paths

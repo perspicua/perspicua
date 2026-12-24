@@ -32,7 +32,7 @@ static int64_t call_mmap(size_t length, int flags, int fd)
 static void release_slot(int slot)
 {
     if (slot > 0) {
-        process_table[slot]->user_pgd = NULL;
+        process_find((uint32_t)slot)->user_pgd = NULL;
         process_test_release_slot((uint32_t)slot);
     }
 }
@@ -48,26 +48,28 @@ void test_process(void)
         int freed_is_null = 0, recl_cleared = 0, recl_no_task = 0;
 
         if (slot > 0) {
-            published = process_table[slot] != NULL;
-            carries_pid = process_table[slot]->pid == (uint32_t)slot;
-            is_running = process_table[slot]->state == PROCESS_STATE_RUNNING;
+            published = process_find((uint32_t)slot) != NULL;
+            carries_pid = process_find((uint32_t)slot)->pid == (uint32_t)slot;
+            is_running = process_find((uint32_t)slot)->state == PROCESS_STATE_RUNNING;
 
-            // The scan starts at 1, so a dirtied and released slot comes back and must be clean.
-            process_table[slot]->parent_pid = 0x5A5A;
-            process_table[slot]->pending_signals = 0xFFFF;
-            process_table[slot]->va.count = 7;
-            process_table[slot]->vaddr_code = 0xDEAD;
+            // Claimed again under the same pid, so a slot that was dirtied must come back clean.
+            process_find((uint32_t)slot)->parent_pid = 0x5A5A;
+            process_find((uint32_t)slot)->pending_signals = 0xFFFF;
+            process_find((uint32_t)slot)->va.count = 7;
+            process_find((uint32_t)slot)->vaddr_code = 0xDEAD;
             process_test_release_slot((uint32_t)slot);
-            freed_is_null = process_table[slot] == NULL;
+            freed_is_null = process_find((uint32_t)slot) == NULL;
 
+            process_test_set_next_pid((uint32_t)slot);
             int again = process_test_claim_slot();
             same_slot = again == slot;
-            recl_cleared =
-                process_table[slot]->parent_pid == 0 && process_table[slot]->pending_signals == 0
-                && process_table[slot]->va.count == 0 && process_table[slot]->vaddr_code == 0;
-            recl_no_task = process_table[slot]->main_task == NULL
-                           && process_table[slot]->user_pgd == NULL
-                           && process_table[slot]->cwd == NULL;
+            recl_cleared = process_find((uint32_t)slot)->parent_pid == 0
+                           && process_find((uint32_t)slot)->pending_signals == 0
+                           && process_find((uint32_t)slot)->va.count == 0
+                           && process_find((uint32_t)slot)->vaddr_code == 0;
+            recl_no_task = process_find((uint32_t)slot)->main_task == NULL
+                           && process_find((uint32_t)slot)->user_pgd == NULL
+                           && process_find((uint32_t)slot)->cwd == NULL;
 
             release_slot(again);
         }
@@ -102,18 +104,18 @@ void test_process(void)
         unsigned long live = 0, no_pgd = 0, zombie = 0, dead = 0;
 
         if (slot > 0 && pgd) {
-            process_table[slot]->state = PROCESS_STATE_RUNNING;
-            process_table[slot]->user_pgd = pgd;
+            process_find((uint32_t)slot)->state = PROCESS_STATE_RUNNING;
+            process_find((uint32_t)slot)->user_pgd = pgd;
             live = sched_test_task_ttbr0_for((uint32_t)slot);
 
-            process_table[slot]->user_pgd = NULL;
+            process_find((uint32_t)slot)->user_pgd = NULL;
             no_pgd = sched_test_task_ttbr0_for((uint32_t)slot);
 
-            process_table[slot]->user_pgd = pgd;
-            process_table[slot]->state = PROCESS_STATE_ZOMBIE;
+            process_find((uint32_t)slot)->user_pgd = pgd;
+            process_find((uint32_t)slot)->state = PROCESS_STATE_ZOMBIE;
             zombie = sched_test_task_ttbr0_for((uint32_t)slot);
 
-            process_table[slot]->state = PROCESS_STATE_DEAD;
+            process_find((uint32_t)slot)->state = PROCESS_STATE_DEAD;
             dead = sched_test_task_ttbr0_for((uint32_t)slot);
         }
 
@@ -207,11 +209,13 @@ void test_process(void)
         int member = process_test_claim_slot();
         int while_named = -1, once_free = -1;
         if (leader > 0 && member > 0) {
-            process_table[member]->pgid = (uint32_t)leader;
+            process_find((uint32_t)member)->pgid = (uint32_t)leader;
             process_test_release_slot((uint32_t)leader);
+            process_test_set_next_pid((uint32_t)leader);
             while_named = process_test_claim_slot();
 
-            process_table[member]->pgid = 0;
+            process_find((uint32_t)member)->pgid = 0;
+            process_test_set_next_pid((uint32_t)leader);
             once_free = process_test_claim_slot();
         }
         TEST_ASSERT("slots claimed", leader > 0 && member > 0);
@@ -221,6 +225,79 @@ void test_process(void)
         release_slot(once_free);
         release_slot(while_named);
         release_slot(member);
+    }
+
+    // a pid is not reused at once, nor at all while a reaped process still has a holder
+    {
+        int first = process_test_claim_slot();
+        TEST_ASSERT("pid test slot claimed", first > 0);
+        if (first > 0) {
+            struct process *held = process_get(process_find((uint32_t)first));
+            process_test_release_slot((uint32_t)first);
+            TEST_ASSERT("a reaped process is not found by pid",
+                        process_find((uint32_t)first) == NULL);
+            TEST_ASSERT_EQ("but its holder can still read it", held->pid, first);
+
+            int second = process_test_claim_slot();
+            TEST_ASSERT("the next process gets the next pid", second > first);
+            release_slot(second);
+
+            process_test_set_next_pid((uint32_t)first);
+            int while_held = process_test_claim_slot();
+            TEST_ASSERT("a held pid is skipped", while_held > first);
+            release_slot(while_held);
+
+            process_put(held);
+            process_test_set_next_pid((uint32_t)first);
+            int once_put = process_test_claim_slot();
+            TEST_ASSERT_EQ("the last put frees the pid", once_put, first);
+            release_slot(once_put);
+        }
+
+        // Two pids a table size apart share a slot, and only the one in it is found.
+        process_test_set_next_pid(1000);
+        int low = process_test_claim_slot();
+        process_test_set_next_pid((uint32_t)low + PROCESS_TABLE_SIZE);
+        int high = process_test_claim_slot();
+        TEST_ASSERT("a taken slot is skipped", high > low + PROCESS_TABLE_SIZE);
+        TEST_ASSERT("a pid that shares a slot is not found",
+                    process_find((uint32_t)low + PROCESS_TABLE_SIZE) == NULL);
+        release_slot(low);
+        release_slot(high);
+
+        process_test_set_next_pid(PROCESS_PID_MAX - 1);
+        int top = process_test_claim_slot();
+        int wrapped = process_test_claim_slot();
+        TEST_ASSERT_EQ("the last pid is handed out", top, PROCESS_PID_MAX - 1);
+        TEST_ASSERT("then the count wraps, past init's", wrapped >= 2 && wrapped < top);
+        release_slot(top);
+        release_slot(wrapped);
+    }
+
+    // an open /proc/<pid> file keeps the pid, and reads as empty once its process is reaped
+    {
+        int pid = process_test_claim_slot();
+        char path[32], text[64];
+        snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+        strcpy(process_find((uint32_t)pid)->name, "held");
+        int fd = vfs_open(path, O_RDONLY);
+        int before = vfs_read(fd, text, sizeof(text));
+        vfs_lseek(fd, 0, SEEK_SET);
+        process_test_release_slot((uint32_t)pid);
+
+        process_test_set_next_pid((uint32_t)pid);
+        int other = process_test_claim_slot();
+        int after = vfs_read(fd, text, sizeof(text));
+        vfs_close(fd);
+        release_slot(other);
+        process_test_set_next_pid((uint32_t)pid);
+        int once_closed = process_test_claim_slot();
+        release_slot(once_closed);
+
+        TEST_ASSERT_EQ("procfs: a live process is read", before, 5);
+        TEST_ASSERT("procfs: its pid is not reused while the file is open", other != pid);
+        TEST_ASSERT_EQ("procfs: a reaped one reads as empty", after, 0);
+        TEST_ASSERT_EQ("procfs: closing the file frees the pid", once_closed, pid);
     }
 
     // a full table makes fork fail with EAGAIN, the error a caller retries on
