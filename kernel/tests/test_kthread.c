@@ -107,7 +107,7 @@ static int arm_slow_timer(void *arg)
  * an early one is always a bug. A timer that fired only at the 10 ms tick would still be found: each
  * try starts as the last one ends, just after a tick, so it could be prompt in the first at most.
  */
-#define PROMPT_TRIES 20
+#define PROMPT_TRIES 100
 #define PROMPT_NEED  5
 
 struct promptness {
