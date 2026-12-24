@@ -6,47 +6,96 @@
 
 .section ".text"
 
-// copy_from_user(dest = x0, src = x1, n = x2)
-.global copy_from_user
-copy_from_user:
-    cbz x2, .Ldone_from
-.Lloop_from:
-.Lload_from:
+/*
+ * Both copies align the destination, move 16 bytes at a time and finish byte by byte. x0-x2 always
+ * describe what is left, so a fault in the 16-byte loop carries on in the byte loop, which stops
+ * at the exact byte. Each returns the bytes not copied.
+ */
+
+// uaccess_copy_from(dest = x0, src = x1, n = x2)
+.global uaccess_copy_from
+uaccess_copy_from:
+    cmp x2, #32
+    b.lo .Lfrom_bytes
+.Lfrom_align:
+    tst x0, #15
+    b.eq .Lfrom_aligned
+.Lfrom_head:
+    ldtrb w3, [x1]
+    add x1, x1, #1
+    strb w3, [x0], #1
+    sub x2, x2, #1
+    b .Lfrom_align
+.Lfrom_aligned:
+    subs x4, x2, #16
+    b.lo .Lfrom_bytes
+.Lfrom_pair:
+.Lfrom_lo:
+    ldtr x5, [x1]
+.Lfrom_hi:
+    ldtr x6, [x1, #8]
+    add x1, x1, #16
+    stp x5, x6, [x0], #16
+    mov x2, x4
+    subs x4, x4, #16
+    b.hs .Lfrom_pair
+.Lfrom_bytes:
+    cbz x2, .Lfrom_out
+.Lfrom_tail:
     ldtrb w3, [x1]
     add x1, x1, #1
     strb w3, [x0], #1
     subs x2, x2, #1
-    b.ne .Lloop_from
-.Ldone_from:
-    mov x0, #0
-    ret
-
-.Lfault_from:
-    mov x0, x2  // Return the number of bytes not copied
-    ret
-
-// copy_to_user(dest = x0, src = x1, n = x2)
-.global copy_to_user
-copy_to_user:
-    cbz x2, .Ldone_to
-.Lloop_to:
-    ldrb w3, [x1], #1
-.Lstore_to:
-    sttrb w3, [x0]
-    add x0, x0, #1
-    subs x2, x2, #1
-    b.ne .Lloop_to
-.Ldone_to:
-    mov x0, #0
-    ret
-
-.Lfault_to:
+    b.ne .Lfrom_tail
+.Lfrom_out:
     mov x0, x2
     ret
 
-// strncpy_from_user(dest = x0, src = x1, count = x2)
-.global strncpy_from_user
-strncpy_from_user:
+// uaccess_copy_to(dest = x0, src = x1, n = x2)
+.global uaccess_copy_to
+uaccess_copy_to:
+    cmp x2, #32
+    b.lo .Lto_bytes
+.Lto_align:
+    tst x0, #15
+    b.eq .Lto_aligned
+    ldrb w3, [x1]
+.Lto_head:
+    sttrb w3, [x0]
+    add x0, x0, #1
+    add x1, x1, #1
+    sub x2, x2, #1
+    b .Lto_align
+.Lto_aligned:
+    subs x4, x2, #16
+    b.lo .Lto_bytes
+.Lto_pair:
+    ldp x5, x6, [x1]
+.Lto_lo:
+    sttr x5, [x0]
+.Lto_hi:
+    sttr x6, [x0, #8]
+    add x0, x0, #16
+    add x1, x1, #16
+    mov x2, x4
+    subs x4, x4, #16
+    b.hs .Lto_pair
+.Lto_bytes:
+    cbz x2, .Lto_out
+.Lto_loop:
+    ldrb w3, [x1], #1
+.Lto_tail:
+    sttrb w3, [x0]
+    add x0, x0, #1
+    subs x2, x2, #1
+    b.ne .Lto_loop
+.Lto_out:
+    mov x0, x2
+    ret
+
+// uaccess_strncpy_from(dest = x0, src = x1, count = x2)
+.global uaccess_strncpy_from
+uaccess_strncpy_from:
     cmp x2, #1
     b.lt .Lstr_toolong  // No room even for a terminator
     mov x4, x0          // Start of dest, for the length and the fault path
@@ -81,9 +130,21 @@ strncpy_from_user:
 
 .section "__ex_table", "a"
 .align 3
-    .quad .Lload_from
-    .quad .Lfault_from
-    .quad .Lstore_to
-    .quad .Lfault_to
+    .quad .Lfrom_head
+    .quad .Lfrom_out
+    .quad .Lfrom_lo
+    .quad .Lfrom_bytes
+    .quad .Lfrom_hi
+    .quad .Lfrom_bytes
+    .quad .Lfrom_tail
+    .quad .Lfrom_out
+    .quad .Lto_head
+    .quad .Lto_out
+    .quad .Lto_lo
+    .quad .Lto_bytes
+    .quad .Lto_hi
+    .quad .Lto_bytes
+    .quad .Lto_tail
+    .quad .Lto_out
     .quad .Lload_str
     .quad .Lfault_str

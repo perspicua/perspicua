@@ -51,6 +51,8 @@ struct vfs_vnode_ops {
      * with no position (pipes, ttys) leave it alone.
      */
     int (*read)(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *offset);
+    // read into user memory; optional. Bytes copied before a fault count as read.
+    int (*read_user)(struct vfs_file *file, void *ubuf, size_t size, vfs_off_t *offset);
     int (*write)(struct vfs_file *file, const void *buffer, size_t size, vfs_off_t *offset);
 
     // A stream has no position and its reads may block indefinitely, so no position lock is taken.
@@ -185,6 +187,11 @@ int vfs_close(int fd);
 vfs_off_t vfs_lseek(int fd, vfs_off_t offset, int whence);
 int vfs_read(int fd, void *buffer, size_t count);
 int vfs_pread(int fd, void *buffer, size_t count, vfs_off_t offset);
+
+// The same into user memory, without a kernel buffer between. -ENOTSUP, with nothing read, when
+// the file cannot do that.
+int vfs_read_user(int fd, void *ubuf, size_t count);
+int vfs_pread_user(int fd, void *ubuf, size_t count, vfs_off_t offset);
 int vfs_write(int fd, const void *buffer, size_t count);
 int vfs_pwrite(int fd, const void *buffer, size_t count, vfs_off_t offset);
 int vfs_readdir(int fd, void *buffer, size_t count);

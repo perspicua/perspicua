@@ -13,8 +13,6 @@
 
 #define SYSCALL_MAX_MMAP_SIZE (256UL * 1024 * 1024)
 
-int syscall_validate_user_buffer(const void *ptr, size_t len, int writable);
-
 struct syscall_desc {
     int64_t (*handler)(struct exception_trap_frame *tf);
     const char *name;

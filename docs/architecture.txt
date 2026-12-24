@@ -234,8 +234,10 @@ Drivers and interrupts
 The user/kernel boundary
   Userspace talks to the kernel only through the syscall numbers and struct
   layouts in uapi/. Kernel code never trusts a user pointer: the uaccess helpers
-  (arch/uaccess.S) copy to/from user memory with fault fixup so a bad pointer
-  returns an error instead of faulting the kernel.
+  (arch/uaccess.c, uaccess.S) check the range and copy with fault fixup, so a bad
+  pointer returns an error instead of faulting the kernel. Only the copy itself
+  decides whether a pointer was good. A file read copies straight from its cache
+  page to user memory; pipes and ttys go through a kernel buffer.
 
 
 ================================================================================

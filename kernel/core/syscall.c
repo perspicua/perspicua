@@ -42,8 +42,12 @@ volatile int syscall_test_fail_copy_out;
 void (*volatile syscall_test_copy_out_hook)(void);
 #endif
 
-// Copies a result out once its side effects are done; a failure is EFAULT.
-static int copy_result_out(void *udest, const void *ksrc, size_t n)
+static int copy_in(void *kdest, const void *usrc, size_t n)
+{
+    return copy_from_user(kdest, usrc, n) != 0 ? -EFAULT : 0;
+}
+
+static int copy_out(void *udest, const void *ksrc, size_t n)
 {
 #ifdef CONFIG_TESTS
     if (syscall_test_fail_copy_out) {
@@ -61,15 +65,7 @@ static int copy_result_out(void *udest, const void *ksrc, size_t n)
 
 int syscall_validate_user_buffer(const void *ptr, size_t len, int writable)
 {
-    if (!ptr || len == 0) {
-        return 0;
-    }
-
-    uintptr_t start = (uintptr_t)ptr;
-    uintptr_t end = start + len;
-
-    // Past USER_VA_LIMIT, L1_IDX wraps onto another entry of the same pgd.
-    if (end < start || end > KERNEL_VMA || end > USER_VA_LIMIT) {
+    if (!ptr || len == 0 || !access_ok(ptr, len)) {
         return 0;
     }
 
@@ -83,7 +79,7 @@ int syscall_validate_user_buffer(const void *ptr, size_t len, int writable)
         return 0;
     }
 
-    return mmu_user_range_ok(pgd, start, end, writable);
+    return mmu_user_range_ok(pgd, (uintptr_t)ptr, (uintptr_t)ptr + len, writable);
 }
 
 // The session of a group, or 0 if it has no members. Caller holds process_table_lock.
@@ -107,10 +103,6 @@ static int copy_path_from_user(const char *upath, char **out)
 {
     *out = NULL;
 
-    if (!upath || (uintptr_t)upath >= USER_VA_LIMIT) {
-        return -EFAULT;
-    }
-
     char *kpath = heap_malloc(VFS_MAX_PATH_LEN);
     if (!kpath) {
         return -ENOMEM;
@@ -126,7 +118,6 @@ static int copy_path_from_user(const char *upath, char **out)
     return 0;
 }
 
-// Checks the range is readable and in bounds; the caller owns *out on success.
 // A page or more comes from the page allocator and goes straight back: the heap never shrinks.
 static void *bounce_alloc(size_t len)
 {
@@ -143,6 +134,7 @@ static void bounce_free(void *buf, size_t len)
     }
 }
 
+// The caller owns *out on success.
 static int copy_buf_from_user(const void *ubuf, size_t len, void **out)
 {
     *out = NULL;
@@ -151,7 +143,7 @@ static int copy_buf_from_user(const void *ubuf, size_t len, void **out)
         return -EINVAL;
     }
 
-    if (!syscall_validate_user_buffer(ubuf, len, 0)) {
+    if (!access_ok(ubuf, len)) {
         return -EFAULT;
     }
 
@@ -169,7 +161,8 @@ static int copy_buf_from_user(const void *ubuf, size_t len, void **out)
     return 0;
 }
 
-// Checks the range is writable and in bounds; the caller owns *out on success.
+// Refuses a bad buffer before the read takes anything from a pipe or a tty. The caller owns *out
+// on success.
 static int alloc_user_out_buf(const void *ubuf, size_t len, void **out)
 {
     *out = NULL;
@@ -188,24 +181,6 @@ static int alloc_user_out_buf(const void *ubuf, size_t len, void **out)
     }
 
     *out = kbuf;
-    return 0;
-}
-
-// For output whose length is known only once the operation finishes.
-static int copy_buf_to_user(void *ubuf, const void *kbuf, size_t len)
-{
-    if (len == 0) {
-        return 0;
-    }
-
-    if (!syscall_validate_user_buffer(ubuf, len, 1)) {
-        return -EFAULT;
-    }
-
-    if (copy_to_user(ubuf, kbuf, len) != 0) {
-        return -EFAULT;
-    }
-
     return 0;
 }
 
@@ -482,16 +457,12 @@ static int64_t gettimeofday_handler(struct exception_trap_frame *tf)
 {
     struct timeval *tv = (struct timeval *)tf->x[0];
 
-    if (!tv || !syscall_validate_user_buffer(tv, sizeof(struct timeval), 1)) {
-        return -EFAULT;
-    }
-
     unsigned long ms = timer_get_system_time();
     struct timeval ktv;
     ktv.tv_sec = timer_boot_epoch() + (time_t)(ms / 1000);
     ktv.tv_usec = (long)((ms % 1000) * 1000);
 
-    if (copy_to_user(tv, &ktv, sizeof(struct timeval)) != 0) {
+    if (copy_out(tv, &ktv, sizeof(struct timeval)) != 0) {
         return -EFAULT;
     }
 
@@ -507,16 +478,12 @@ static int64_t clock_gettime_handler(struct exception_trap_frame *tf)
         return -EINVAL;
     }
 
-    if (!tp || !syscall_validate_user_buffer(tp, sizeof(struct timespec), 1)) {
-        return -EFAULT;
-    }
-
     unsigned long ms = timer_get_system_time();
     struct timespec ktp;
     ktp.tv_sec = (time_t)(ms / 1000) + (clk_id == CLOCK_REALTIME ? timer_boot_epoch() : 0);
     ktp.tv_nsec = (long)((ms % 1000) * 1000000);
 
-    if (copy_to_user(tp, &ktp, sizeof(struct timespec)) != 0) {
+    if (copy_out(tp, &ktp, sizeof(struct timespec)) != 0) {
         return -EFAULT;
     }
 
@@ -539,16 +506,8 @@ static int64_t nanosleep_handler(struct exception_trap_frame *tf)
     unsigned long resume_at = curr->sleep_resume_at;
     curr->sleep_resume_at = 0;
 
-    if (!req || !syscall_validate_user_buffer(req, sizeof(struct timespec), 0)) {
-        return -EFAULT;
-    }
-
-    if (rem && !syscall_validate_user_buffer(rem, sizeof(struct timespec), 1)) {
-        return -EFAULT;
-    }
-
     struct timespec kreq;
-    if (copy_from_user(&kreq, req, sizeof(struct timespec)) != 0) {
+    if (copy_in(&kreq, req, sizeof(struct timespec)) != 0) {
         return -EFAULT;
     }
 
@@ -574,7 +533,7 @@ static int64_t nanosleep_handler(struct exception_trap_frame *tf)
 
     if (rem) {
         struct timespec krem = {(time_t)(left / 1000), (long)(left % 1000) * 1000000};
-        if (copy_to_user(rem, &krem, sizeof(struct timespec)) != 0) {
+        if (copy_out(rem, &krem, sizeof(struct timespec)) != 0) {
             return -EFAULT;
         }
     }
@@ -615,7 +574,7 @@ static int64_t waitpid_handler(struct exception_trap_frame *tf)
     int peek = ustatus != NULL ? PROCESS_WAIT_PEEK : 0;
     int res = process_waitpid(wait_pid, &kstatus, (options & ~PROCESS_WAIT_PEEK) | peek);
     if (res > 0 && peek) {
-        if (copy_result_out(ustatus, &kstatus, sizeof(int)) != 0) {
+        if (copy_out(ustatus, &kstatus, sizeof(int)) != 0) {
             return -EFAULT;
         }
         if (!WIFSTOPPED(kstatus)) {
@@ -630,10 +589,6 @@ static int64_t exec_handler(struct exception_trap_frame *tf)
     const char *path = (const char *)(tf->x[0]);
     char *const *argv = (char *const *)(tf->x[1]);
     char *const *envp = (char *const *)(tf->x[2]);
-
-    if (!syscall_validate_user_buffer(path, 1, 0)) {
-        return -EFAULT;
-    }
 
     char *kpath;
     int err = copy_path_from_user(path, &kpath);
@@ -731,21 +686,15 @@ static int64_t sigaction_handler(struct exception_trap_frame *tf)
     }
 
     if (uoact) {
-        if (!syscall_validate_user_buffer(uoact, sizeof(struct sigaction), 1)) {
+        if (copy_out(uoact, &proc->signal_handlers[sig - 1], sizeof(struct sigaction)) != 0) {
             return -EFAULT;
-        }
-        if (copy_to_user(uoact, &proc->signal_handlers[sig - 1], sizeof(struct sigaction)) != 0) {
-            return -ENOMEM;
         }
     }
 
     if (uact) {
-        if (!syscall_validate_user_buffer(uact, sizeof(struct sigaction), 0)) {
-            return -EFAULT;
-        }
         struct sigaction kact;
-        if (copy_from_user(&kact, uact, sizeof(struct sigaction)) != 0) {
-            return -ENOMEM;
+        if (copy_in(&kact, uact, sizeof(struct sigaction)) != 0) {
+            return -EFAULT;
         }
         kact.sa_mask &= ~((1u << (SIGKILL - 1)) | (1u << (SIGSTOP - 1)));
 
@@ -774,12 +723,9 @@ static int64_t sigaltstack_handler(struct exception_trap_frame *tf)
     int on_stack = signal_on_altstack(proc, tf->sp_el0);
 
     if (uoss) {
-        if (!syscall_validate_user_buffer(uoss, sizeof(stack_t), 1)) {
-            return -EFAULT;
-        }
         stack_t old = proc->sigaltstack;
         old.ss_flags = on_stack ? SS_ONSTACK : (old.ss_sp ? 0 : SS_DISABLE);
-        if (copy_to_user(uoss, &old, sizeof(stack_t)) != 0) {
+        if (copy_out(uoss, &old, sizeof(stack_t)) != 0) {
             return -EFAULT;
         }
     }
@@ -793,11 +739,8 @@ static int64_t sigaltstack_handler(struct exception_trap_frame *tf)
         return -EPERM;
     }
 
-    if (!syscall_validate_user_buffer(uss, sizeof(stack_t), 0)) {
-        return -EFAULT;
-    }
     stack_t kss;
-    if (copy_from_user(&kss, uss, sizeof(stack_t)) != 0) {
+    if (copy_in(&kss, uss, sizeof(stack_t)) != 0) {
         return -EFAULT;
     }
 
@@ -839,21 +782,15 @@ static int64_t sigprocmask_handler(struct exception_trap_frame *tf)
     }
 
     if (uoset) {
-        if (!syscall_validate_user_buffer(uoset, sizeof(sigset_t), 1)) {
+        if (copy_out(uoset, &proc->blocked_signals, sizeof(sigset_t)) != 0) {
             return -EFAULT;
-        }
-        if (copy_to_user(uoset, &proc->blocked_signals, sizeof(sigset_t)) != 0) {
-            return -ENOMEM;
         }
     }
 
     if (uset) {
-        if (!syscall_validate_user_buffer(uset, sizeof(sigset_t), 0)) {
-            return -EFAULT;
-        }
         sigset_t kset;
-        if (copy_from_user(&kset, uset, sizeof(sigset_t)) != 0) {
-            return -ENOMEM;
+        if (copy_in(&kset, uset, sizeof(sigset_t)) != 0) {
+            return -EFAULT;
         }
 
         if (how == SIG_BLOCK) {
@@ -875,10 +812,6 @@ static int64_t sigprocmask_handler(struct exception_trap_frame *tf)
 static int64_t sigpending_handler(struct exception_trap_frame *tf)
 {
     sigset_t *uset = (sigset_t *)tf->x[0];
-    if (!syscall_validate_user_buffer(uset, sizeof(sigset_t), 1)) {
-        return -EFAULT;
-    }
-
     struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
@@ -886,8 +819,8 @@ static int64_t sigpending_handler(struct exception_trap_frame *tf)
 
     // Pending means held back: an unblocked signal is on its way in, not waiting.
     sigset_t held = proc->pending_signals & proc->blocked_signals;
-    if (copy_to_user(uset, &held, sizeof(sigset_t)) != 0) {
-        return -ENOMEM;
+    if (copy_out(uset, &held, sizeof(sigset_t)) != 0) {
+        return -EFAULT;
     }
     return 0;
 }
@@ -895,12 +828,9 @@ static int64_t sigpending_handler(struct exception_trap_frame *tf)
 static int64_t sigsuspend_handler(struct exception_trap_frame *tf)
 {
     const sigset_t *umask = (const sigset_t *)tf->x[0];
-    if (!syscall_validate_user_buffer(umask, sizeof(sigset_t), 0)) {
-        return -EFAULT;
-    }
     sigset_t kmask;
-    if (copy_from_user(&kmask, umask, sizeof(sigset_t)) != 0) {
-        return -ENOMEM;
+    if (copy_in(&kmask, umask, sizeof(sigset_t)) != 0) {
+        return -EFAULT;
     }
 
     struct task *curr = sched_current_task();
@@ -952,12 +882,8 @@ static int64_t sigreturn_handler(struct exception_trap_frame *tf)
         process_exit(pid, PROCESS_KILLED_BY(SIGSEGV));
     }
 
-    if (!syscall_validate_user_buffer((void *)user_frame_ptr, sizeof(struct signal_frame), 0)) {
-        process_exit(pid, PROCESS_KILLED_BY(SIGSEGV));
-    }
-
     struct signal_frame frame;
-    if (copy_from_user(&frame, (void *)user_frame_ptr, sizeof(struct signal_frame)) != 0) {
+    if (copy_in(&frame, (void *)user_frame_ptr, sizeof(struct signal_frame)) != 0) {
         process_exit(pid, PROCESS_KILLED_BY(SIGSEGV));
     }
 
@@ -1011,13 +937,9 @@ static int64_t pipe_handler(struct exception_trap_frame *tf)
     int *upipefd = (int *)tf->x[0];
     int kpipefd[2];
 
-    if (!syscall_validate_user_buffer(upipefd, sizeof(int) * 2, 1)) {
-        return -EFAULT;
-    }
-
     int res = pipe_create(kpipefd);
     if (res == 0) {
-        if (copy_result_out(upipefd, kpipefd, sizeof(int) * 2) != 0) {
+        if (copy_out(upipefd, kpipefd, sizeof(int) * 2) != 0) {
             // The caller never learns the numbers, so they would stay open for good.
             vfs_close(kpipefd[0]);
             vfs_close(kpipefd[1]);
@@ -1114,10 +1036,6 @@ static int64_t fcntl_handler(struct exception_trap_frame *tf)
 static int64_t chdir_handler(struct exception_trap_frame *tf)
 {
     const char *path = (const char *)(tf->x[0]);
-    if (!syscall_validate_user_buffer(path, 1, 0)) {
-        return -EFAULT;
-    }
-
     char *kpath;
     int err = copy_path_from_user(path, &kpath);
     if (err != 0) {
@@ -1134,11 +1052,6 @@ static int64_t stat_handler(struct exception_trap_frame *tf)
     const char *upath = (const char *)tf->x[0];
     struct stat *ubuf = (struct stat *)tf->x[1];
 
-    if (!syscall_validate_user_buffer(upath, 1, 0)
-        || !syscall_validate_user_buffer(ubuf, sizeof(struct stat), 1)) {
-        return -EFAULT;
-    }
-
     char *kpath;
     int err = copy_path_from_user(upath, &kpath);
     if (err != 0) {
@@ -1150,7 +1063,7 @@ static int64_t stat_handler(struct exception_trap_frame *tf)
     heap_free(kpath);
 
     if (res == 0) {
-        if (copy_result_out(ubuf, &kbuf, sizeof(struct stat)) != 0) {
+        if (copy_out(ubuf, &kbuf, sizeof(struct stat)) != 0) {
             return -EFAULT;
         }
     }
@@ -1167,9 +1080,6 @@ static int64_t sync_handler(struct exception_trap_frame *tf)
 static int64_t mkdir_handler(struct exception_trap_frame *tf)
 {
     const char *path = (const char *)tf->x[0];
-    if (!syscall_validate_user_buffer(path, 1, 0)) {
-        return -EFAULT;
-    }
     char *kpath;
     int err = copy_path_from_user(path, &kpath);
     if (err != 0) {
@@ -1183,9 +1093,6 @@ static int64_t mkdir_handler(struct exception_trap_frame *tf)
 static int64_t rmdir_handler(struct exception_trap_frame *tf)
 {
     const char *path = (const char *)tf->x[0];
-    if (!syscall_validate_user_buffer(path, 1, 0)) {
-        return -EFAULT;
-    }
     char *kpath;
     int err = copy_path_from_user(path, &kpath);
     if (err != 0) {
@@ -1199,9 +1106,6 @@ static int64_t rmdir_handler(struct exception_trap_frame *tf)
 static int64_t unlink_handler(struct exception_trap_frame *tf)
 {
     const char *path = (const char *)tf->x[0];
-    if (!syscall_validate_user_buffer(path, 1, 0)) {
-        return -EFAULT;
-    }
     char *kpath;
     int err = copy_path_from_user(path, &kpath);
     if (err != 0) {
@@ -1216,10 +1120,6 @@ static int64_t rename_handler(struct exception_trap_frame *tf)
 {
     const char *oldpath = (const char *)tf->x[0];
     const char *newpath = (const char *)tf->x[1];
-    if (!syscall_validate_user_buffer(oldpath, 1, 0)
-        || !syscall_validate_user_buffer(newpath, 1, 0)) {
-        return -EFAULT;
-    }
     char *koldpath;
     int err = copy_path_from_user(oldpath, &koldpath);
     if (err != 0) {
@@ -1249,15 +1149,11 @@ static int64_t fstat_handler(struct exception_trap_frame *tf)
     int fd = (int)tf->x[0];
     struct stat *ubuf = (struct stat *)tf->x[1];
 
-    if (!syscall_validate_user_buffer(ubuf, sizeof(struct stat), 1)) { // writable
-        return -EFAULT;
-    }
-
     struct stat kbuf;
     int res = vfs_fstat(fd, &kbuf);
     if (res == 0) {
-        if (copy_to_user(ubuf, &kbuf, sizeof(struct stat)) != 0) {
-            return -ENOMEM;
+        if (copy_out(ubuf, &kbuf, sizeof(struct stat)) != 0) {
+            return -EFAULT;
         }
     }
     return res;
@@ -1333,15 +1229,23 @@ static int64_t pwrite_handler(struct exception_trap_frame *tf)
     return bytes;
 }
 
-static int64_t read_handler(struct exception_trap_frame *tf)
+// at is pread's offset, or NULL to read from the file's position.
+static int64_t read_to_user(int fd, void *buf, size_t len, const vfs_off_t *at)
 {
-    int fd = (int)(tf->x[0]);
-    void *buf = (void *)(tf->x[1]);
-    size_t len = (size_t)(tf->x[2]);
-
     if (len == 0) {
         char none;
-        return vfs_read(fd, &none, 0);
+        return at ? vfs_pread(fd, &none, 0, *at) : vfs_read(fd, &none, 0);
+    }
+    if (len > SYSCALL_MAX_RW_SIZE) {
+        return -EINVAL;
+    }
+    if (!access_ok(buf, len)) {
+        return -EFAULT;
+    }
+
+    int bytes = at ? vfs_pread_user(fd, buf, len, *at) : vfs_read_user(fd, buf, len);
+    if (bytes != -ENOTSUP) {
+        return bytes;
     }
 
     void *kbuf;
@@ -1350,45 +1254,28 @@ static int64_t read_handler(struct exception_trap_frame *tf)
         return err;
     }
 
-    int bytes = vfs_read(fd, kbuf, len);
-    if (bytes > 0) {
-        if (copy_to_user(buf, kbuf, (size_t)bytes) != 0) {
-            bytes = -EFAULT;
-        }
+    bytes = at ? vfs_pread(fd, kbuf, len, *at) : vfs_read(fd, kbuf, len);
+    if (bytes > 0 && copy_out(buf, kbuf, (size_t)bytes) != 0) {
+        bytes = -EFAULT;
     }
     bounce_free(kbuf, len);
     return bytes;
 }
 
+static int64_t read_handler(struct exception_trap_frame *tf)
+{
+    return read_to_user((int)tf->x[0], (void *)tf->x[1], (size_t)tf->x[2], NULL);
+}
+
 static int64_t pread_handler(struct exception_trap_frame *tf)
 {
-    int fd = (int)(tf->x[0]);
-    void *buf = (void *)(tf->x[1]);
-    size_t len = (size_t)(tf->x[2]);
-    vfs_off_t offset = (vfs_off_t)(tf->x[3]);
+    int fd = (int)tf->x[0];
+    vfs_off_t offset = (vfs_off_t)tf->x[3];
 
     if (fd_is_pipe(fd)) {
         return -ESPIPE;
     }
-    if (len == 0) {
-        char none;
-        return vfs_pread(fd, &none, 0, offset);
-    }
-
-    void *kbuf;
-    int err = alloc_user_out_buf(buf, len, &kbuf);
-    if (err != 0) {
-        return err;
-    }
-
-    int bytes = vfs_pread(fd, kbuf, len, offset);
-    if (bytes > 0) {
-        if (copy_to_user(buf, kbuf, (size_t)bytes) != 0) {
-            bytes = -EFAULT;
-        }
-    }
-    bounce_free(kbuf, len);
-    return bytes;
+    return read_to_user(fd, (void *)tf->x[1], (size_t)tf->x[2], &offset);
 }
 
 static int64_t getdents_handler(struct exception_trap_frame *tf)
@@ -1444,7 +1331,7 @@ static int64_t getcwd_handler(struct exception_trap_frame *tf)
         if (len > size) {
             res = -ERANGE;
         } else {
-            int err = copy_buf_to_user(buf, kbuf, len);
+            int err = copy_out(buf, kbuf, len);
             if (err != 0) {
                 res = err;
             }

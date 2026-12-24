@@ -240,7 +240,7 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         There is still one FAT32 volume (current_fs): Phase 4 item 9 moves it
         to the mount's fs_private.
 
-   7. Robust and fast user-memory access                              (IMP-005)
+   7. Robust and fast user-memory access [DONE]                       (IMP-005)
       Effort: M | Unlocks: safety once threads share an address space; every
         syscall gets cheaper
       Scope: treat syscall_validate_user_buffer() as advisory; make the
@@ -277,6 +277,16 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         the effort rose from S-M with this scope. The assertion is cheap now
         and load-bearing later: once Phase 4 item 3 lands, a user copy can
         sleep for a page.
+      As built: copy_to/from_user and strncpy_from_user (arch/uaccess.c) check
+        the range, mask the pointer and assert that no spinlock is held, then
+        call the copies in uaccess.S. Those move 16 bytes per iteration; a fault
+        in that loop drops to the byte loop, which stops at the exact byte.
+        syscall_validate_user_buffer stays only as a hint, where failing early
+        saves something: a pipe, tty or directory read that would lose what it
+        took, waitpid before it waits, and a new signal stack. Files gained a
+        read_user op, which FAT32 has: its reads copy from the cache page to the
+        user's, and one that meets an unmapped page returns the bytes before
+        it. Writes still go through the kernel buffer.
 
    8. dmesg ring buffer [DONE]                                        (V1 seed)
       Effort: S-M | Unlocks: the boot log after the fact; the recorder's format

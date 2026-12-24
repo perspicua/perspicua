@@ -1117,59 +1117,75 @@ vfs_off_t vfs_lseek(int fd, vfs_off_t offset, int whence)
     return res;
 }
 
-int vfs_read(int fd, void *buffer, size_t count)
+// user says that buffer is user memory.
+static int read_at(struct vfs_file *f, void *buffer, size_t count, vfs_off_t *pos, int user)
+{
+    int mode = f->flags & O_ACCMODE;
+    if (mode != O_RDONLY && mode != O_RDWR) {
+        return -EBADF;
+    }
+    const struct vfs_vnode_ops *ops = f->node->ops;
+    if (!ops->read) {
+        return -EINVAL;
+    }
+    if (*pos < 0) {
+        return -EINVAL;
+    }
+    if (!user) {
+        return ops->read(f, buffer, count, pos);
+    }
+    return ops->read_user ? ops->read_user(f, buffer, count, pos) : -ENOTSUP;
+}
+
+static int read_fd(int fd, void *buffer, size_t count, int user)
 {
     int err;
     struct vfs_file *f = vfs_file_get(fd, &err);
     if (!f) {
         return err;
     }
-
-    int mode = f->flags & O_ACCMODE;
-    if (mode != O_RDONLY && mode != O_RDWR) {
-        vfs_file_put(f);
-        return -EBADF;
-    }
-    if (!f->node->ops->read) {
-        vfs_file_put(f);
-        return -EINVAL;
-    }
-
     pos_lock(f);
-    int bytes = f->node->ops->read(f, buffer, count, &f->offset);
+    int bytes = read_at(f, buffer, count, &f->offset, user);
     pos_unlock(f);
     vfs_file_put(f);
     return bytes;
 }
 
-int vfs_file_pread(struct vfs_file *f, void *buffer, size_t count, vfs_off_t offset)
-{
-    if (offset < 0) {
-        return -EINVAL;
-    }
-
-    int mode = f->flags & O_ACCMODE;
-    if (mode != O_RDONLY && mode != O_RDWR) {
-        return -EBADF;
-    }
-    if (!f->node->ops->read) {
-        return -EINVAL;
-    }
-
-    vfs_off_t pos = offset;
-    return f->node->ops->read(f, buffer, count, &pos);
-}
-
-int vfs_pread(int fd, void *buffer, size_t count, vfs_off_t offset)
+static int pread_fd(int fd, void *buffer, size_t count, vfs_off_t offset, int user)
 {
     int err;
     struct vfs_file *f = vfs_file_get(fd, &err);
     if (!f) {
         return err;
     }
-    int bytes = vfs_file_pread(f, buffer, count, offset);
+    int bytes = read_at(f, buffer, count, &offset, user);
     vfs_file_put(f);
     return bytes;
+}
+
+int vfs_read(int fd, void *buffer, size_t count)
+{
+    return read_fd(fd, buffer, count, 0);
+}
+
+int vfs_read_user(int fd, void *ubuf, size_t count)
+{
+    return read_fd(fd, ubuf, count, 1);
+}
+
+int vfs_file_pread(struct vfs_file *f, void *buffer, size_t count, vfs_off_t offset)
+{
+    return read_at(f, buffer, count, &offset, 0);
+}
+
+int vfs_pread(int fd, void *buffer, size_t count, vfs_off_t offset)
+{
+    return pread_fd(fd, buffer, count, offset, 0);
+}
+
+int vfs_pread_user(int fd, void *ubuf, size_t count, vfs_off_t offset)
+{
+    return pread_fd(fd, ubuf, count, offset, 1);
 }
 
 static int readdir_file(struct vfs_file *f, void *buffer, size_t count)
