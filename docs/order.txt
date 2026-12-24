@@ -102,10 +102,8 @@ Rationale: Phases 3+ (poll, demand paging, threads) all assume these exist. Doin
 them now avoids retrofitting correctness into ten call sites later. This is the
 single highest-leverage phase in the file.
 
-WORKING ORDER for what remains: 5 is in progress. 9 is small, touches other
-files, and makes every item after it cheaper to debug, so it runs alongside
-it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
-5); 15; 7.
+WORKING ORDER for what remains: only 9, which is built and waits for its
+hardware table, filled in from a run on a real Pi.
 ================================================================================
 
    1. Generic wait-queue / condition-variable primitive [DONE]  (IMP-007, part 1)
@@ -607,9 +605,9 @@ before Phase 5 item 1. The rest (1, 2, 3, 4, 7, 8) is independent of these.
         survive a power cycle on the bare board; this item was "RTC /
         wall-clock driver" with that as its Done. timer_get_wall_time()
         returns the build day plus uptime and stamps FAT32 mtimes and
-        /proc/stat's btime, but gettimeofday and CLOCK_REALTIME return uptime
-        (core/syscall.c). The work is a real clock base and routing both
-        syscalls through it.
+        /proc/stat's btime, and gettimeofday and CLOCK_REALTIME return the
+        same clock (timer_boot_epoch in core/syscall.c). Nothing can set it:
+        the work is clock_settime and the saved last-known time.
 
    4. Shell quality of life: globbing, history, tab completion, then scripting
       Effort: M | Unlocks: an interactive environment you don't fight
