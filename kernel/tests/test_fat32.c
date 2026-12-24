@@ -93,26 +93,17 @@ static int write_file(const char *path, const char *text)
     return n == len ? 0 : -1;
 }
 
-static int refuse_read(struct block_device *dev, void *buffer, size_t start_block, size_t count)
-{
-    (void)dev;
-    (void)buffer;
-    (void)start_block;
-    (void)count;
-    return -EIO;
-}
-
-// What a stat returns while the card answers no read, with nothing cached.
+// What a stat returns while every read of the card fails, with nothing cached.
 static int stat_unreadable(const char *path)
 {
     struct block_device *dev = block_device_lookup("sd0");
     struct stat st;
     vfs_test_drop_names();
     pagecache_drop_device(dev);
-    typeof(dev->read_blocks) read_blocks = dev->read_blocks;
-    dev->read_blocks = refuse_read;
+    size_t blocks = dev->block_count;
+    dev->block_count = 0;
     int res = vfs_stat(path, &st);
-    dev->read_blocks = read_blocks;
+    dev->block_count = blocks;
     return res;
 }
 
