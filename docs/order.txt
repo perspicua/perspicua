@@ -102,9 +102,8 @@ Rationale: Phases 3+ (poll, demand paging, threads) all assume these exist. Doin
 them now avoids retrofitting correctness into ten call sites later. This is the
 single highest-leverage phase in the file.
 
-WORKING ORDER for what remains: 9 is built and waits only for its hardware
-table. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top
-of 5); 15; 7.
+WORKING ORDER for what remains: only 9, which is built and waits for its
+hardware table, filled in from a run on a real Pi.
 ================================================================================
 
    1. Generic wait-queue / condition-variable primitive [DONE]  (IMP-007, part 1)
