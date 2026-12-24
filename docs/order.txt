@@ -508,7 +508,7 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         item 4 needs exactly that list twice: to drain a cell on quiesce, and
         as the intent journal it replays after a restart.
 
-  17. Sampled guard-page allocator                                    (V3 seed)
+  17. Sampled guard-page allocator [DONE]                             (V3 seed)
       Effort: M | Unlocks: overflows and use-after-free caught at the access,
         in release builds
       Scope: a small pool of pages whose neighbours are unmapped; one
@@ -529,6 +529,15 @@ it. Then 17, ahead of the lifetime work it helps debug; 11; 6; 16 (on top of
         access. That is the detection half of "corruption caught at the
         moment it happens" (Phase 6 item 5): arenas say who OWNS a page, and
         only a fault says who touched it.
+        As built: mm/guard_pool.h. 31 object pages alternate with unmapped ones
+        in a 64-page block. slab_alloc and heap_malloc offer it every request
+        of up to a page, and it takes about one in 1024. An object ends at its
+        page's end, rounded up to 16 bytes; damage to the slack, which cannot
+        fault, is found when the object is freed. A freed page waits behind
+        every other free one, and below 7 free pages nothing is sampled. The
+        fault is reported before the exception table is searched, so a user
+        copy that overruns a kernel object is caught too. `just crash-test
+        heap` checks the panic.
 
 
 ================================================================================
