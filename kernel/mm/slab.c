@@ -10,6 +10,7 @@
 #include "stdio.h"
 
 #include "core/lock.h"
+#include "mm/guard_pool.h"
 #include "mm/pmm.h"
 #include "panic.h"
 
@@ -191,6 +192,11 @@ void *slab_alloc(unsigned long size)
         return NULL;
     }
 
+    void *sampled = guard_pool_alloc(size);
+    if (sampled) {
+        return sampled;
+    }
+
     struct slab_class *sc = &slab_classes[idx];
     unsigned long flags = spin_lock_irqsave(&sc->lock);
     struct slab_page *sp = sc->partial_list;
@@ -240,6 +246,11 @@ void *slab_alloc(unsigned long size)
 void slab_free(void *ptr)
 {
     if (!ptr) {
+        return;
+    }
+
+    if (guard_pool_owns(ptr)) {
+        guard_pool_free(ptr);
         return;
     }
 

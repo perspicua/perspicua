@@ -8,6 +8,7 @@
 #include "string.h"
 
 #include "debug/reset_probe.h"
+#include "mm/heap.h"
 #include "sched/sched.h"
 
 static volatile int crash_test_limit = 1000000;
@@ -32,6 +33,18 @@ static void crash_test_stack_task(void)
 static void crash_test_ubsan_task(void)
 {
     crash_test_shift = 1 << crash_test_shift;
+}
+
+static void crash_test_heap_task(void)
+{
+    // Harmless until the freed object is a sampled one.
+    for (;;) {
+        volatile char *p = heap_malloc(64);
+        heap_free((void *)p);
+        if (p) {
+            (void)p[0];
+        }
+    }
 }
 
 static int crash_test_is(const char *kind)
@@ -61,6 +74,11 @@ void crash_test_start(void)
         printk("crash-test: starting 'ubsan'\n");
         if (sched_create_task(crash_test_ubsan_task) != 0) {
             printk("crash-test: cannot start 'ubsan'\n");
+        }
+    } else if (crash_test_is("heap")) {
+        printk("crash-test: starting 'heap'\n");
+        if (sched_create_task(crash_test_heap_task) != 0) {
+            printk("crash-test: cannot start 'heap'\n");
         }
     } else if (crash_test_is("watchdog")) {
         printk("crash-test: starting 'watchdog'\n");

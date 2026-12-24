@@ -126,7 +126,11 @@ Memory
   Physical memory is handed out in 4KB pages by the pmm. The mmu builds 39-bit
   virtual address spaces (kernel high-half + per-process user map) and handles
   copy-on-write faults. Kernel dynamic allocation goes through the slab (for
-  fixed-size objects) and the heap (general purpose). Each address space carries
+  fixed-size objects) and the heap (general purpose). About one allocation in
+  1024 comes from the guard pool (mm/guard_pool.h) instead: it ends at an
+  unmapped page and its own page is unmapped when it is freed, so an overflow or
+  a use after free faults at once, and the report names who allocated and who
+  freed the object. Each address space carries
   an ASID from a small pool so TLB entries don't have to be flushed wholesale on
   every switch.
   Kernel allocations at runtime unwind on failure and return -ENOMEM rather than

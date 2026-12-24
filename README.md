@@ -81,6 +81,7 @@ This describes what exists today. For planned work see
 
 **Debugging**
 - In-kernel debugger (kdb), lockdep, heap redzones and slab free canaries
+- Sampled guard-page allocations that fault on an overflow or use after free
 - Fault injection, in test builds, that refuses a chosen heap or page allocation
 - Generated symbol tables and GDB helper scripts
 

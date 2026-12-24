@@ -55,6 +55,7 @@ KERNEL_SUITES=(
     "Slab Allocator:70"
     "Heap Allocator:1238"
     "Heap Properties:16"
+    "Guard Pool:29"
     "Timer:21"
     "Kernel Log:38"
     "Reboot:8"

@@ -4,6 +4,8 @@
 
 #include "test.h"
 
+#include "mm/guard_pool.h"
+
 int tests_passed = 0;
 int tests_failed = 0;
 int test_suite_failed = 0;
@@ -22,9 +24,13 @@ void run_all_tests(void)
     test_ksym();
     test_spinlock();
     test_pmm();
+    // These check where an object lands, so none may be sampled.
+    unsigned long interval = guard_pool_test_set_interval(0);
     test_slab();
     test_heap();
     test_heap_props();
+    guard_pool_test_set_interval(interval);
+    test_guard_pool();
     test_timer();
     test_klog();
     test_reboot();
