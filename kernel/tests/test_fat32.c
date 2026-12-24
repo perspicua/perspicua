@@ -93,6 +93,29 @@ static int write_file(const char *path, const char *text)
     return n == len ? 0 : -1;
 }
 
+static int refuse_read(struct block_device *dev, void *buffer, size_t start_block, size_t count)
+{
+    (void)dev;
+    (void)buffer;
+    (void)start_block;
+    (void)count;
+    return -EIO;
+}
+
+// What a stat returns while the card answers no read, with nothing cached.
+static int stat_unreadable(const char *path)
+{
+    struct block_device *dev = block_device_lookup("sd0");
+    struct stat st;
+    vfs_test_drop_names();
+    pagecache_drop_device(dev);
+    typeof(dev->read_blocks) read_blocks = dev->read_blocks;
+    dev->read_blocks = refuse_read;
+    int res = vfs_stat(path, &st);
+    dev->read_blocks = read_blocks;
+    return res;
+}
+
 void test_fat32(void)
 {
     TEST_SUITE_BEGIN("FAT32");
@@ -264,7 +287,7 @@ void test_fat32(void)
         TEST_ASSERT("root node exists", root != NULL);
         TEST_ASSERT_EQ("root node is a directory", root->type, VFS_VNODE_TYPE_DIR);
         TEST_ASSERT("root node has ops", root->ops != NULL);
-        slab_free(root);
+        vfs_vnode_put(root);
     }
 
     /*
@@ -337,6 +360,7 @@ void test_fat32(void)
         unsigned long reads_before = block_test_reads;
         int first = vfs_stat("/tfatnone.tmp", &st);
         unsigned long first_reads = block_test_reads - reads_before;
+        vfs_test_drop_names();
         reads_before = block_test_reads;
         int second = vfs_stat("/tfatnone.tmp", &st);
         unsigned long second_reads = block_test_reads - reads_before;
@@ -636,27 +660,24 @@ void test_fat32(void)
         TEST_ASSERT("nested tree removed", vfs_stat(NEST_DIR, &st) != 0);
     }
 
-    /*
-     * The root vnode is handed out from raw slab memory, so every field it does
-     * not set explicitly must still read as zero. Dirty a same-sized slab object
-     * first: the allocator reuses it, so an unzeroed field shows up as 0xAB.
-     */
+    // the root is one vnode however often it is asked for, and the one that is mounted
     {
-        struct vfs_vnode *dirt = slab_alloc(sizeof(struct vfs_vnode));
-        TEST_ASSERT("slab object for root-node poison", dirt != NULL);
-        if (dirt) {
-            memset(dirt, 0xAB, sizeof(*dirt));
-            slab_free(dirt);
-        }
-
+        int err = 0;
+        struct vfs_vnode *mounted = vfs_resolve_path("/", NULL, &err);
         struct vfs_vnode *root = fat32_get_root_node();
-        TEST_ASSERT("root node allocated", root != NULL);
-        if (root) {
-            TEST_ASSERT_EQ("root node refcount is one", root->refcount.counter, 1);
-            TEST_ASSERT("root node has no parent", root->parent == NULL);
-            TEST_ASSERT("root node name is empty", root->name[0] == '\0');
-            slab_free(root);
-        }
+        TEST_ASSERT("root node found", root != NULL);
+        TEST_ASSERT("it is the mounted one", root == mounted);
+        int refs = root ? root->refcount.counter : 0;
+        TEST_ASSERT("asking for it takes a reference", ({
+                        int more =
+                            fat32_get_root_node() == root ? root->refcount.counter - refs : 0;
+                        vfs_vnode_put(root);
+                        more == 1;
+                    }));
+        TEST_ASSERT("root node has no parent", root && root->parent == NULL);
+        TEST_ASSERT("root node name is empty", root && root->name[0] == '\0');
+        vfs_vnode_put(root);
+        vfs_vnode_put(mounted);
     }
 
     /*
@@ -1017,6 +1038,35 @@ void test_fat32(void)
             vfs_close(fd);
         }
         vfs_unlink("/tm2gap.tmp");
+    }
+
+    // a card that cannot be read is an error, and not remembered as a missing file
+    {
+        struct stat st;
+        TEST_ASSERT_EQ("setup: make a file", write_file("/tunread.txt", "x"), 0);
+        TEST_ASSERT_EQ("an unreadable directory", stat_unreadable("/tunread.txt"), -EIO);
+        TEST_ASSERT_EQ("the file is there once it reads", vfs_stat("/tunread.txt", &st), 0);
+        TEST_ASSERT_EQ("clean up", vfs_unlink("/tunread.txt"), 0);
+    }
+
+    // two empty files have no cluster to tell them apart by
+    {
+        struct stat st;
+        int a = vfs_open("/tempty_a", O_RDWR | O_CREAT);
+        int b = vfs_open("/tempty_b", O_RDWR | O_CREAT);
+        TEST_ASSERT("empty files opened", a >= 0 && b >= 0);
+        TEST_ASSERT("they have a vnode each",
+                    vfs_test_file_at(a)->node != vfs_test_file_at(b)->node);
+        TEST_ASSERT_EQ("an empty file is renamed over the other",
+                       vfs_rename("/tempty_a", "/tempty_b"), 0);
+        TEST_ASSERT_EQ("write to the renamed one", vfs_write(a, "aaaa", 4), 4);
+        TEST_ASSERT_EQ("write to the replaced one", vfs_write(b, "b", 1), 1);
+        vfs_close(b);
+        vfs_test_drop_names();
+        TEST_ASSERT_EQ("the name is the renamed file", vfs_stat("/tempty_b", &st), 0);
+        TEST_ASSERT_EQ("with what was written to it", st.st_size, 4);
+        vfs_close(a);
+        TEST_ASSERT_EQ("clean up", vfs_unlink("/tempty_b"), 0);
     }
 
     TEST_SUITE_END("FAT32");

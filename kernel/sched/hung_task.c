@@ -76,7 +76,7 @@ static int task_process_name(const struct task *t, char *out, size_t len)
 {
     int found = 0;
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    struct process *p = t->pid ? process_slot(t->pid) : NULL;
+    struct process *p = t->pid ? process_find(t->pid) : NULL;
     if (p && p->main_task == t) {
         strncpy(out, p->name, len - 1);
         out[len - 1] = '\0';

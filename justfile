@@ -84,7 +84,7 @@ cmake_args := ""
         pi4-boot/bcm2711-rpi-4-b.dtb \
         {{crash_build_dir}}/sdcard.img \
         {{crash_timeout}} \
-        {{ if kind == "stack" { "'KERNEL PANIC' 'Kernel stack overflow' '(faulting PC) <recurse_stack+' '<task_wrapper_asm+'" } else if kind == "ubsan" { "'KERNEL PANIC' 'UBSan: shift out of range' 'core/crash_test.c:' '<crash_test_ubsan_task+'" } else if kind == "watchdog" { "'after: the watchdog fired' 'reset-probe: 0x0007f800 the reboot record page, below the kernel: kept'" } else { "'KERNEL PANIC'" } }}
+        {{ if kind == "stack" { "'KERNEL PANIC' 'Kernel stack overflow' '(faulting PC) <recurse_stack+' '<task_wrapper_asm+'" } else if kind == "ubsan" { "'KERNEL PANIC' 'UBSan: shift out of range' 'core/crash_test.c:' '<crash_test_ubsan_task+'" } else if kind == "heap" { "'KERNEL PANIC' 'Stray access to a guarded kernel object' '(faulting PC) <crash_test_heap_task+'" } else if kind == "watchdog" { "'after: the watchdog fired' 'reset-probe: 0x0007f800 the reboot record page, below the kernel: kept'" } else { "'KERNEL PANIC'" } }}
 
 # Build the kernel that ships, with no test code, in its own tree and boot it headless to the shell
 @boot-test type="RelWithDebInfo": (_cmake boot_build_dir type "OFF")

@@ -126,7 +126,11 @@ Memory
   Physical memory is handed out in 4KB pages by the pmm. The mmu builds 39-bit
   virtual address spaces (kernel high-half + per-process user map) and handles
   copy-on-write faults. Kernel dynamic allocation goes through the slab (for
-  fixed-size objects) and the heap (general purpose). Each address space carries
+  fixed-size objects) and the heap (general purpose). About one allocation in
+  1024 comes from the guard pool (mm/guard_pool.h) instead: it ends at an
+  unmapped page and its own page is unmapped when it is freed, so an overflow or
+  a use after free faults at once, and the report names who allocated and who
+  freed the object. Each address space carries
   an ASID from a small pool so TLB entries don't have to be flushed wholesale on
   every switch.
   Kernel allocations at runtime unwind on failure and return -ENOMEM rather than
@@ -173,10 +177,17 @@ Scheduling and processes
   including job-control stops (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) and SIGCONT;
   waitpid reports stops with WUNTRACED, and a session's stopped orphans get
   SIGHUP and SIGCONT when it ends. WCONTINUED is not supported.
+  Tasks and processes are reference counted: whoever stores a pointer to one
+  outside the scheduler takes a reference, and the last put frees it. Pids come
+  from a counter, and one is not reused while anything still refers to it.
 
 Filesystems
-  A VFS sits in front of every filesystem: nodes expose an ops table, and paths
-  resolve through mounts. FAT32 is the on-disk root and is serialized under a
+  A VFS sits in front of every filesystem: nodes expose an ops table, and a file
+  has one node (struct vfs_vnode) however many times it is opened. A path walk
+  goes on from a mounted filesystem's root when it reaches the directory the
+  mount covers. What lookups found, missing names included, is kept in a small
+  name cache, and every change to a directory goes through vfs_tree_mutex and
+  drops what it made stale. FAT32 is the on-disk root and is serialized under a
   sleeping mutex (recursive because page-cache eviction re-enters write_page).
   devfs exposes device nodes (console, fb0, block devices); procfs exposes
   kernel state as text; pipes round out the set. One page cache (fs/pagecache.h)

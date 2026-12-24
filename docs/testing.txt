@@ -59,7 +59,9 @@ RUNNING THE TESTS
                          deliberate crash injection (default kind: stack), boot
                          headless in QEMU, and assert expected panic output via
                          scripts/run_crash_test.sh. The kind ubsan shifts
-                         out of range in a CONFIG_UBSAN kernel. The kind
+                         out of range in a CONFIG_UBSAN kernel. The kind heap
+                         reads freed objects until one is a guard-pool
+                         sample, which faults. The kind
                          watchdog runs the reset probe: every boot reports
                          which RAM pages kept the last boot's pattern, then
                          hangs until the watchdog resets the board; the test

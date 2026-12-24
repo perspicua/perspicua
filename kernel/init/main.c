@@ -194,12 +194,12 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
     driver_probe_devices();
 
     if (fat32_init("sd0") == 0) {
-        vfs_mount("/", fat32_get_root_node());
+        fat32_mount("/");
     } else {
         PANIC("fat32: failed to mount root filesystem from sd0 — cannot continue");
     }
 
-    vfs_mount("/dev", devfs_get_root());
+    devfs_mount("/dev");
     procfs_init();
 
     enable_interrupts();

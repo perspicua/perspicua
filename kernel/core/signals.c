@@ -155,7 +155,7 @@ static enum signal_progress signal_deliver_one(struct exception_trap_frame *tf, 
                 p->stop_sig = sig;
 
                 // A parent in waitpid(WUNTRACED) would otherwise sleep until this child exits.
-                struct process *parent = process_slot(p->parent_pid);
+                struct process *parent = process_find(p->parent_pid);
                 if (p->parent_pid != 0 && parent && parent->state == PROCESS_STATE_RUNNING
                     && parent->main_task) {
                     sched_unblock(parent->main_task);
@@ -253,7 +253,7 @@ static void signal_deliver_all(struct exception_trap_frame *tf, struct task *cur
         return;
     }
 
-    struct process *curr_process = process_slot((uint32_t)curr_pid);
+    struct process *curr_process = process_current();
     if (!curr_process) {
         return;
     }
@@ -361,13 +361,13 @@ int signal_kill(uint32_t sender_pid, uint32_t target_pid, int sig)
     if (sig < 0 || sig >= NSIG) {
         return -EINVAL;
     }
-    if (target_pid == 0 || target_pid >= PROCESS_TABLE_SIZE) {
+    if (target_pid == 0) {
         return -ESRCH;
     }
 
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    struct process *sender = process_slot(sender_pid);
-    struct process *target = process_table[target_pid];
+    struct process *sender = process_find(sender_pid);
+    struct process *target = process_find(target_pid);
     int res = 0;
     if (!sender || !target || target->state != PROCESS_STATE_RUNNING) {
         res = -ESRCH;
@@ -388,12 +388,12 @@ int signal_send(uint32_t target_pid, int sig)
         return -EINVAL;
     }
 
-    if (target_pid == 0 || target_pid >= PROCESS_TABLE_SIZE) {
+    if (target_pid == 0) {
         return -ESRCH;
     }
 
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    int res = signal_send_target_locked(process_table[target_pid], sig);
+    int res = signal_send_target_locked(process_find(target_pid), sig);
     spin_unlock_irqrestore(&process_table_lock, flags);
     return res;
 }

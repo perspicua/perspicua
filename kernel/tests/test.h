@@ -143,6 +143,7 @@ void test_pmm(void);
 void test_slab(void);
 void test_heap(void);
 void test_heap_props(void);
+void test_guard_pool(void);
 void test_timer(void);
 void test_klog(void);
 void test_reboot(void);

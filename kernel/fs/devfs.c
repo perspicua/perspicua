@@ -160,9 +160,11 @@ int devfs_register_device(const char *name, struct vfs_vnode_ops *ops, void *int
     return 0;
 }
 
-struct vfs_vnode *devfs_get_root(void)
+static const struct vfs_fs devfs_type = {.name = "devfs"};
+
+int devfs_mount(const char *path)
 {
-    return devfs_root_vnode;
+    return vfs_mount(path, &devfs_type, NULL, devfs_root_vnode);
 }
 
 void devfs_init(void)
