@@ -551,7 +551,7 @@ static int vfs_vnode_truncate(struct vfs_vnode *node, vfs_off_t length);
 struct vfs_file *vfs_open_file(const char *path, int flags, uint32_t pid, int *err)
 {
     int error = 0;
-    struct process *p = process_slot(pid);
+    struct process *p = process_find(pid);
     if (!p) {
         *err = -ESRCH;
         return NULL;
@@ -639,7 +639,7 @@ int vfs_open_pid(const char *path, int flags, uint32_t pid)
     if (!new_file) {
         return error;
     }
-    struct process *p = process_slot(pid);
+    struct process *p = process_find(pid);
     if (!p) {
         vfs_file_put(new_file);
         return -ESRCH;

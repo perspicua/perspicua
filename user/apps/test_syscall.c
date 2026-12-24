@@ -810,6 +810,10 @@ static void test_syscall_trace(void)
     memset(long_path, 'p', sizeof(long_path) - 1);
     long_path[0] = '/';
 
+    // A pid does not fit in an exit status.
+    int back[2];
+    CHECK(pipe(back) == 0);
+
     int log = kmsg_mark();
     int pid = fork();
     if (pid == 0) {
@@ -826,13 +830,16 @@ static void test_syscall_trace(void)
         waitpid(child, NULL, 0);
         write_word("/proc/self/trace", "0\n");
         chdir("/no/untraced");
-        _exit(ok ? child : 0);
+        write(back[1], &child, sizeof(child));
+        _exit(ok ? 0 : 1);
     }
-    int status = 0;
+    int status = 0, grandchild = 0;
     waitpid(pid, &status, 0);
-    int grandchild = WEXITSTATUS(status);
+    CHECK(read(back[0], &grandchild, sizeof(grandchild)) == sizeof(grandchild));
+    close(back[0]);
+    close(back[1]);
     const char *text = kmsg_since(log);
-    CHECK(grandchild > 0);
+    CHECK(status == 0 && grandchild > 0);
 
     snprintf(want, sizeof(want), "syscall: pid %d open(\"/no/such/file\", 0)\n", pid);
     CHECK(strstr(text, want) != NULL);
