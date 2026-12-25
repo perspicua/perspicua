@@ -221,10 +221,13 @@ static void run_output_builtin(Command *cmd)
         printf("Perspicua Shell\n");
         printf("Built-ins: help, echo, clear, pwd, cd, exit, export, unset, env, "
                "true, false, :, fg\n");
+        printf("Programs: everything in /bin, by name without .elf; ls /bin lists them\n");
+        printf("Kernel: dmesg shows its log, strace CMD the system calls CMD makes\n");
         printf("Operators: | < > >> 2> 2>> 2>&1 & ; && ||\n");
         printf("Keys: arrows Home End Delete Tab  ^A ^E ends  ^U ^K ^W cut  ^L clear  "
                "^C drop  ^D leave\n");
-        printf("Scripting: $?  $$  $VAR  ${VAR}  'single'  \"double\"  # comments\n");
+        printf("Scripting: $?  $$  $VAR  ${VAR}  'single'  \"double\"  # comments  "
+               "sh FILE\n");
     } else if (strcmp(cmd->argv[0], "env") == 0) {
         if (environ) {
             for (int i = 0; environ[i]; i++) {
@@ -245,12 +248,7 @@ static void run_exec(Command *cmd)
     signal(SIGTTIN, SIG_DFL);
     signal(SIGTTOU, SIG_DFL);
 
-    // A name containing a slash is a path: exec it directly, never via PATH.
-    if (strchr(name, '/')) {
-        execve(name, cmd->argv, environ);
-    } else {
-        execvp(name, cmd->argv);
-    }
+    execvp(name, cmd->argv);
 
     // 127 when there is nothing by that name, 126 when there is and it will not run.
     if (errno == ENOENT || errno == ENOTDIR) {
@@ -481,6 +479,9 @@ static void execute_pipeline(char *pipe_string, int background)
         }
         g_last_status = 1;
     } else if (background) {
+        if (g_job_control) {
+            fprintf(stderr, "[%d]\n", pgid);
+        }
         g_last_status = 0; // a launched background job "succeeds"
     } else {
         g_last_status = wait_foreground(pgid, pids, started);

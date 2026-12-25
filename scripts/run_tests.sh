@@ -289,6 +289,7 @@ if [ "$suites_finished" -eq 1 ]; then
     wait_briefly '^LE-D-\.$' 10 || job_control_failures+=("Ctrl-D did not leave the shell")
 
     printf 'sh &\n' >&3
+    wait_briefly '^\[[0-9][0-9]*\]$' 10 || job_control_failures+=("& did not print the job's group")
     printf 'echo JC-BGSH\n' >&3
     wait_briefly '^JC-BGSH$' 10 || job_control_failures+=("a background sh took the terminal")
 

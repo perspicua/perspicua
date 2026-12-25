@@ -7,7 +7,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#include "dirent.h"
+#include "errno.h"
+#include "fcntl.h"
 #include "signal.h"
 #include "stdio.h"
 #include "stdlib.h"
@@ -43,12 +44,12 @@ static bool stdin_is_terminal(void)
 }
 
 // One line of a script, without its newline: 1 read, 0 too long to hold, -1 once input is used up.
-static int read_script_line(char *buf, size_t size)
+static int read_script_line(int fd, char *buf, size_t size)
 {
     size_t n = 0;
     int got = -1;
     char c;
-    while (read(0, &c, 1) == 1) {
+    while (read(fd, &c, 1) == 1) {
         got = got < 0 ? 1 : got;
         if (c == '\n') {
             break;
@@ -63,22 +64,17 @@ static int read_script_line(char *buf, size_t size)
     return got;
 }
 
-// Runs lines without job control, as sh -c and a piped script do; exits with the last status.
-static int run_noninteractive(char *line)
+// Runs the lines of fd without job control; returns the last status.
+static int run_script(int fd)
 {
     g_job_control = false;
-    if (line) {
-        execute_line(line);
-        return g_last_status;
-    }
-
     char *buf = malloc(CMD_MAX_LEN);
     if (!buf) {
         fprintf(stderr, "sh: memory allocation failed\n");
         return 1;
     }
     int got;
-    while ((got = read_script_line(buf, CMD_MAX_LEN)) >= 0) {
+    while ((got = read_script_line(fd, buf, CMD_MAX_LEN)) >= 0) {
         if (got == 0) {
             fprintf(stderr, "sh: line longer than %d bytes\n", CMD_MAX_LEN - 1);
             g_last_status = 2;
@@ -88,6 +84,28 @@ static int run_noninteractive(char *line)
     }
     free(buf);
     return g_last_status;
+}
+
+// Above the descriptors a redirection can name (0 to 9) and where the shell saves those.
+#define SCRIPT_FD 50
+
+static int run_script_file(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    struct stat st;
+    if (fd >= 0 && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        close(fd);
+        fd = -1;
+        errno = EISDIR;
+    }
+    if (fd < 0) {
+        fprintf(stderr, "sh: %s: %s\n", path, strerror(errno));
+        return errno == ENOENT ? 127 : 126;
+    }
+    dup2(fd, SCRIPT_FD);
+    close(fd);
+    fcntl(SCRIPT_FD, F_SETFD, FD_CLOEXEC);
+    return run_script(SCRIPT_FD);
 }
 
 // Job-control signals are for the shell's jobs: a stopped shell leaves nobody reading the console.
@@ -118,10 +136,15 @@ int main(int argc, char *argv[], char *envp[])
     signal(SIGCHLD, handle_sigchld);
 
     if (argc >= 3 && strcmp(argv[1], "-c") == 0) {
-        return run_noninteractive(argv[2]);
+        g_job_control = false;
+        execute_line(argv[2]);
+        return g_last_status;
+    }
+    if (argc >= 2) {
+        return run_script_file(argv[1]);
     }
     if (!stdin_is_terminal()) {
-        return run_noninteractive(NULL);
+        return run_script(0);
     }
 
     take_terminal();
