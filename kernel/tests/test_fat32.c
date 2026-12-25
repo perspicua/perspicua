@@ -1228,6 +1228,24 @@ void test_fat32(void)
         vfs_unlink("/tfailgap.tmp");
     }
 
+    // an empty file holds no cluster: new, after a write that failed, and once truncated
+    {
+        int fd = vfs_open("/tnoclust.tmp", O_RDWR | O_CREAT | O_TRUNC);
+        struct vfs_file *file = vfs_test_file_at(fd);
+        TEST_ASSERT_EQ("a new file has no cluster", fat32_test_chain_length(file), 0);
+        block_test_fail_nth(60);
+        int n = vfs_pwrite(fd, "b", 1, 64L * 1024);
+        TEST_ASSERT_EQ("setup: the write failed part-way", block_test_fail_nth(0), 0);
+        TEST_ASSERT("the write fails", n < 0);
+        TEST_ASSERT_EQ("and leaves it none", fat32_test_chain_length(file), 0);
+        TEST_ASSERT_EQ("then one is written", vfs_pwrite(fd, "abc", 3, 0), 3);
+        TEST_ASSERT_EQ("which takes a cluster", fat32_test_chain_length(file), 1);
+        TEST_ASSERT_EQ("truncate it", vfs_ftruncate(fd, 0), 0);
+        TEST_ASSERT_EQ("and the cluster is given back", fat32_test_chain_length(file), 0);
+        vfs_close(fd);
+        vfs_unlink("/tnoclust.tmp");
+    }
+
     // on a card that fills up, a write lands what fits and leaves the chain that long
     {
         const uint32_t cluster = fat32_test_cluster_bytes();

@@ -494,7 +494,8 @@ static uint32_t find_free_cluster(void)
 static uint32_t allocate_cluster(void)
 {
     uint32_t cluster = find_free_cluster();
-    if (cluster == 0 || set_fat_entry(cluster, FAT32_CLUSTER_EOC) != 0) {
+    if (cluster != 0 && set_fat_entry(cluster, FAT32_CLUSTER_EOC) != 0) {
+        set_fat_entry(cluster, 0); // the first copy may have been written
         return 0;
     }
     return cluster;
@@ -926,7 +927,7 @@ static int fat32_read_page(struct vfs_vnode *node, size_t page_index, void *page
     return 0;
 }
 
-// Assigns a start cluster to a file that has none, recording it on disk.
+// Assigns a start cluster to a file that has none. Its entry names it once the write is done.
 static int fat32_ensure_start_cluster(struct vfs_vnode *node)
 {
     if (node_cluster(node) != 0) {
@@ -943,7 +944,7 @@ static int fat32_ensure_start_cluster(struct vfs_vnode *node)
     }
 
     node->internal_info = (void *)(uintptr_t)cluster;
-    fat32_update_dir_entry(node);
+    node_data(node)->entry_behind = 1;
     return 0;
 }
 
@@ -989,12 +990,18 @@ static int fat32_write_page(struct vfs_vnode *node, size_t page_index, void *pag
 }
 
 // Where a chain is cut to hold length bytes: its new last cluster, and the first one past that;
-// 0 for each there is none of. The first cluster always stays: it is the file's identity.
+// 0 for each there is none of.
 static void chain_cut_point(uint32_t start, vfs_off_t length, uint32_t *tail, uint32_t *doomed)
 {
+    if (length == 0) {
+        *tail = 0;
+        *doomed = cluster_valid(start) ? start : 0;
+        return;
+    }
+
     uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
     uint32_t last = start;
-    for (uint32_t i = length > 0 ? (uint32_t)((length - 1) / bytes_per_cluster) : 0; i > 0; i--) {
+    for (uint32_t i = (uint32_t)((length - 1) / bytes_per_cluster); i > 0; i--) {
         last = get_next_cluster(last);
     }
 
@@ -1007,25 +1014,54 @@ static void chain_cut_point(uint32_t start, vfs_off_t length, uint32_t *tail, ui
 static void zero_past_end(uint32_t tail, vfs_off_t length)
 {
     uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
-    uint32_t from = length == 0 ? 0 : (uint32_t)((length - 1) % bytes_per_cluster) + 1;
+    uint32_t from = (uint32_t)((length - 1) % bytes_per_cluster) + 1;
     if (from < bytes_per_cluster) {
         zero_cluster_from(tail, from);
     }
 }
 
-// Takes back what a write that failed part-way left past the file's end.
-static void chain_trim(struct vfs_vnode *node)
+/*
+ * chain_cut - Makes length the file's size, and frees the clusters past it.
+ *
+ * The entry shrinks before the chain does, never the reverse. If it cannot be written the file
+ * stays as it was: what is on the disk still describes the old length and needs a chain for it.
+ */
+static int chain_cut(struct vfs_vnode *node, vfs_off_t length)
 {
+    void *old_start = node->internal_info;
+    vfs_off_t old_size = node->file_size;
     uint32_t tail, doomed;
-    chain_cut_point(node_cluster(node), node->file_size, &tail, &doomed);
+    chain_cut_point(node_cluster(node), length, &tail, &doomed);
     node_data(node)->cursor_index = 0;
     node_data(node)->cursor_cluster = 0;
-    if (tail) {
-        zero_past_end(tail, node->file_size);
+
+    node->file_size = length;
+    if (length == 0) {
+        node->internal_info = NULL;
     }
-    if (doomed && set_fat_entry(tail, FAT32_CLUSTER_EOC) == 0) {
+    if (length != old_size || node->internal_info != old_start) {
+        int err = fat32_update_dir_entry(node);
+        if (err != 0) {
+            node->internal_info = old_start;
+            node->file_size = old_size;
+            return err;
+        }
+    }
+
+    // Under fat32_lock, so no writeback. An empty file's pages are still keyed by its old start.
+    if (length == 0) {
+        pagecache_discard(&fat32_vnode_ops, old_start);
+    } else {
+        pagecache_truncate(node, (size_t)length);
+    }
+
+    if (tail) {
+        zero_past_end(tail, length);
+    }
+    if (doomed && (!tail || set_fat_entry(tail, FAT32_CLUSTER_EOC) == 0)) {
         fat32_free_cluster_chain(doomed);
     }
+    return 0;
 }
 
 /*
@@ -1381,7 +1417,7 @@ static int fat32_vfs_write(struct vfs_file *file, const void *buffer, size_t siz
     }
 
     if (bytes_written == 0) {
-        chain_trim(file->node);
+        chain_cut(file->node, file->node->file_size); // gives back what it had added
         return err;
     }
 
@@ -1392,7 +1428,7 @@ static int fat32_vfs_write(struct vfs_file *file, const void *buffer, size_t siz
         file->node->file_size = end;
     }
     if (err != 0) {
-        chain_trim(file->node);
+        chain_cut(file->node, file->node->file_size);
     }
 
     // Also the modification time, which moves whether or not the file grew.
@@ -2691,38 +2727,13 @@ static int fat32_create(struct vfs_vnode *parent, const char *name)
         return exists < 0 ? exists : -EEXIST;
     }
 
-    /*
-     * Allocate the first cluster up front so the file has a unique, stable
-     * start cluster from creation. internal_info (the start cluster) is the
-     * page-cache key; leaving it 0 until the first write makes every empty
-     * file alias the same key and cross-contaminate their cached pages.
-     */
-    uint32_t new_cluster = allocate_cluster();
-    if (new_cluster == 0) {
-        return -ENOSPC;
-    }
-
-    // Zero the cluster so stale data from a deleted file cannot surface.
-    if (zero_cluster(new_cluster) != 0) {
-        fat32_free_cluster_chain(new_cluster);
-        return -EIO;
-    }
-
     struct fat32_dir_entry new_entry;
-    memset(&new_entry, 0, sizeof(new_entry));
-    new_entry.attributes = 0x20; // archive = regular file
-    new_entry.cluster_high = (uint16_t)(new_cluster >> 16);
-    new_entry.cluster_low = (uint16_t)(new_cluster & 0xFFFF);
-    new_entry.size = 0;
+    memset(&new_entry, 0, sizeof(new_entry)); // no size, and no cluster until there is one
+    new_entry.attributes = 0x20;              // archive = regular file
     fat32_stamp_entry(&new_entry, /*created=*/1);
 
-    uint32_t parent_cluster = node_cluster(parent);
     struct fat32_dir_slot at;
-    int res = fat32_write_dir_entries(parent_cluster, name, &new_entry, &at);
-    if (res != 0) {
-        fat32_free_cluster_chain(new_cluster);
-    }
-    return res;
+    return fat32_write_dir_entries(node_cluster(parent), name, &new_entry, &at);
 }
 
 // Unpacks a FAT date/time pair into seconds since the Unix epoch.
@@ -2890,50 +2901,7 @@ static int fat32_truncate(struct vfs_vnode *node, vfs_off_t length)
         return 0; // no-op
     }
 
-    node_data(node)->cursor_index = 0;
-    node_data(node)->cursor_cluster = 0;
-
-    /*
-     * Same ordering rule as fat32_remove_entry: shrink the entry before the
-     * chain, never the reverse.
-     */
-    uint32_t start_cluster = node_cluster(node);
-    uint32_t new_tail; // cluster to cap with an end-of-chain marker
-    uint32_t doomed;   // first cluster of the chain to release
-
-    void *old_internal = node->internal_info;
-    vfs_off_t old_size = node->file_size;
-
-    chain_cut_point(start_cluster, length, &new_tail, &doomed);
-
-    node->file_size = length;
-
-    /*
-     * If the entry cannot be updated, the clusters stay where they are: the
-     * on-disk entry still describes the old length and must keep referring to
-     * a chain that covers it.
-     */
-    int err = fat32_update_dir_entry(node);
-    if (err != 0) {
-        // The vnode goes back too, or the next write allocates a second chain
-        // and orphans the one the entry still names.
-        node->internal_info = old_internal;
-        node->file_size = old_size;
-        return err;
-    }
-
-    // Only now that the cut stands. Under fat32_lock, so no writeback: pagecache_truncate
-    // drops what lies past the end and zeroes the rest of the last page in place.
-    pagecache_truncate(node, (size_t)length);
-
-    if (new_tail) {
-        set_fat_entry(new_tail, FAT32_CLUSTER_EOC);
-        zero_past_end(new_tail, length);
-    }
-    if (doomed) {
-        fat32_free_cluster_chain(doomed);
-    }
-    return 0;
+    return chain_cut(node, length);
 }
 
 static int fat32_op_truncate(struct vfs_vnode *node, vfs_off_t length)
