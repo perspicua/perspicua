@@ -63,6 +63,14 @@ static inline void tlbi_va_is(unsigned long vaddr)
     asm volatile("isb" : : : "memory");
 }
 
+// Makes a new entry visible to the table walkers. Its old value was invalid, which no TLB caches,
+// so there is nothing to flush.
+static inline void pte_publish(void)
+{
+    asm volatile("dsb ishst" : : : "memory");
+    asm volatile("isb" : : : "memory");
+}
+
 static inline void tlbi_all_is(void)
 {
     asm volatile("dsb ishst" : : : "memory");
@@ -290,7 +298,7 @@ int mmu_map_page(unsigned long vaddr, unsigned long paddr, unsigned long flags)
     }
 
     l3t[l3] = paddr | PTE_VALID | PTE_PAGE | flags;
-    tlbi_va_is(vaddr);
+    pte_publish();
 
     spin_unlock_irqrestore(&mmu_lock, irq);
     return 0;
@@ -632,7 +640,7 @@ int mmu_user_map_page(unsigned long *pgd, unsigned long vaddr, unsigned long pad
     }
 
     l3t[l3] = paddr | PTE_VALID | PTE_PAGE | flags;
-    tlbi_va_is(vaddr);
+    pte_publish();
 
     spin_unlock_irqrestore(&mmu_lock, irq);
     return 0;
@@ -888,7 +896,7 @@ int mmu_handle_cow(unsigned long *pgd, unsigned long vaddr)
     *pte = 0;
     tlbi_va_is(vaddr);
     *pte = V2P((uintptr_t)new_page) | new_flags;
-    tlbi_va_is(vaddr);
+    pte_publish();
     spin_unlock_irqrestore(&mmu_lock, irq);
 
     pmm_free_page(old_va); // our reference
