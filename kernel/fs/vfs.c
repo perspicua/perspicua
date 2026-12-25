@@ -1737,6 +1737,9 @@ int vfs_fsync(int fd)
     }
 
     int result = pagecache_writeback(f->node);
+    if (result >= 0 && f->node->ops && f->node->ops->fsync) {
+        result = f->node->ops->fsync(f->node);
+    }
 
     vfs_file_put(f);
     return result >= 0 ? 0 : result;

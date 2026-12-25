@@ -133,6 +133,9 @@ int fat32_mount(const char *path);
  */
 int fat32_test_extract_lfn_part(const struct fat32_lfn_entry *lfn, char *name_buf, size_t buf_len);
 
+// The size the file's directory entry holds, which is what a reboot would find.
+uint32_t fat32_test_entry_size(const struct vfs_file *file);
+
 // Where the next free-cluster search starts, so a test can make a freed chain the next one used.
 void fat32_test_set_alloc_hint(uint32_t cluster);
 

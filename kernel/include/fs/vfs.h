@@ -72,6 +72,9 @@ struct vfs_vnode_ops {
     int (*stat)(struct vfs_vnode *node, struct stat *buf);
     int (*mmap)(struct vfs_file *file, uintptr_t vaddr, size_t length, int prot, int flags);
     int (*write_page)(struct vfs_vnode *node, size_t page_index, void *data, size_t valid_bytes);
+
+    // Writes what the filesystem still owes the disk for node besides its pages. NULL when nothing.
+    int (*fsync)(struct vfs_vnode *node);
     int (*mkdir)(struct vfs_vnode *parent, const char *name);
     int (*create)(struct vfs_vnode *parent, const char *name);
     int (*rmdir)(struct vfs_vnode *parent, const char *name);

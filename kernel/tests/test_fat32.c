@@ -1135,6 +1135,37 @@ void test_fat32(void)
         vfs_unlink(path);
     }
 
+    // a write reports a size that did not reach the card, and fsync or close puts it there
+    {
+        const char *path = "/tfailsize.tmp";
+        int silent = 0, unsynced = 0, unclosed = 0;
+        unsigned long left = 0;
+        for (unsigned long nth = 1; nth <= 20 && left == 0; nth++) {
+            for (int sync = 0; sync < 2; sync++) {
+                fill_file(path, 'a', 400, O_TRUNC);
+                int fd = vfs_open(path, O_WRONLY | O_APPEND);
+                block_test_fail_nth(nth);
+                int n = vfs_write(fd, "a", 1);
+                left = block_test_fail_nth(0);
+                struct stat st;
+                vfs_fstat(fd, &st);
+                int synced = sync ? vfs_fsync(fd) : 0;
+                size_t size = (size_t)st.st_size;
+                if (sync) {
+                    unsynced += synced != 0 || fat32_test_entry_size(vfs_test_file_at(fd)) != size;
+                }
+                vfs_close(fd);
+                silent += left == 0 && n == 1;
+                unclosed += !all_bytes(path, 'a', size);
+            }
+        }
+        TEST_ASSERT("setup: the sweep covered the whole append", left != 0);
+        TEST_ASSERT_EQ("a write whose size did not land fails", silent, 0);
+        TEST_ASSERT_EQ("fsync writes the size", unsynced, 0);
+        TEST_ASSERT_EQ("close writes the size", unclosed, 0);
+        vfs_unlink(path);
+    }
+
     // two empty files have no cluster to tell them apart by
     {
         struct stat st;

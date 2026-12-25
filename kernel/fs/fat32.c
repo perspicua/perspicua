@@ -43,6 +43,7 @@ static struct kmutex fat32_lock = KMUTEX_INIT;
 
 static struct vfs_vnode_ops fat32_vnode_ops;
 static int fat32_free_cluster_chain(uint32_t start_cluster);
+static int fat32_update_dir_entry(struct vfs_vnode *node);
 
 /*
  * fat32_dir_slot - Where one 32-byte directory entry lives on disk.
@@ -68,6 +69,7 @@ struct fat32_node {
     // resets it. Saves walking the chain from its start for every page of a sequential read.
     uint32_t cursor_index;
     uint32_t cursor_cluster;
+    int entry_behind; // the entry on disk missed an update: fsync and release write it again
     struct fat32_node *next;
 };
 
@@ -157,6 +159,9 @@ static void node_release(struct vfs_vnode *node)
     struct fat32_node *data = node_data(node);
     uint32_t cluster = node_cluster(node);
     int unnamed = dir_removed(node);
+    if (data->entry_behind) {
+        fat32_update_dir_entry(node);
+    }
 
     struct fat32_node **pp = &fat32_nodes;
     while (*pp != data) {
@@ -663,9 +668,11 @@ static uint32_t entry_cluster(const struct fat32_dir_entry *entry)
 static int fat32_update_dir_entry(struct vfs_vnode *node)
 {
     const struct fat32_dir_slot *slot = &node_data(node)->slot;
+    node_data(node)->entry_behind = 0;
     if (slot->lba == 0) {
         return 0;
     }
+    node_data(node)->entry_behind = 1;
 
     struct fat32_dir_entry sector[16];
     if (meta_read(sector, slot->lba, 1) != 0) {
@@ -676,7 +683,11 @@ static int fat32_update_dir_entry(struct vfs_vnode *node)
     entry->cluster_high = (uint16_t)(node_cluster(node) >> 16);
     entry->cluster_low = (uint16_t)(node_cluster(node) & 0xFFFF);
     fat32_stamp_entry(entry, 0);
-    return disk_write(sector, slot->lba, 1) != 0 ? -EIO : 0;
+    if (disk_write(sector, slot->lba, 1) != 0) {
+        return -EIO;
+    }
+    node_data(node)->entry_behind = 0;
+    return 0;
 }
 
 #define PAGE_SECTORS (PAGE_SIZE / 512)
@@ -1067,13 +1078,17 @@ static int fat32_vfs_write(struct vfs_file *file, const void *buffer, size_t siz
 
     // What landed before a failure is the caller's: the offset and the size
     // have to cover it, or a retry overwrites it.
-    *pos += (vfs_off_t)bytes_written;
-    if (*pos > file->node->file_size) {
-        file->node->file_size = *pos;
+    vfs_off_t end = *pos + (vfs_off_t)bytes_written;
+    if (end > file->node->file_size) {
+        file->node->file_size = end;
     }
 
     // Also the modification time, which moves whether or not the file grew.
-    fat32_update_dir_entry(file->node);
+    err = fat32_update_dir_entry(file->node);
+    if (err != 0) {
+        return err;
+    }
+    *pos = end;
     return (int)bytes_written;
 }
 
@@ -1619,6 +1634,18 @@ static int fat32_free_cluster_chain(uint32_t start_cluster)
     }
     return 0;
 }
+
+#ifdef CONFIG_TESTS
+uint32_t fat32_test_entry_size(const struct vfs_file *file)
+{
+    const struct fat32_dir_slot *slot = &node_data(file->node)->slot;
+    struct fat32_dir_entry sector[16];
+    kmutex_lock(&fat32_lock);
+    int err = meta_read(sector, slot->lba, 1);
+    kmutex_unlock(&fat32_lock);
+    return err == 0 ? sector[slot->index].size : UINT32_MAX;
+}
+#endif
 
 struct lookup_ctx {
     const char *filename;
@@ -2594,6 +2621,14 @@ static int fat32_op_truncate(struct vfs_vnode *node, vfs_off_t length)
     return r;
 }
 
+static int fat32_op_fsync(struct vfs_vnode *node)
+{
+    kmutex_lock(&fat32_lock);
+    int r = node_data(node)->entry_behind ? fat32_update_dir_entry(node) : 0;
+    kmutex_unlock(&fat32_lock);
+    return r;
+}
+
 static void fat32_op_release(struct vfs_vnode *node)
 {
     kmutex_lock(&fat32_lock);
@@ -2612,6 +2647,7 @@ static struct vfs_vnode_ops fat32_vnode_ops = {
     .lookup = fat32_op_lookup,
     .readdir = fat32_op_readdir,
     .write_page = fat32_op_write_page,
+    .fsync = fat32_op_fsync,
     .mkdir = fat32_op_mkdir,
     .create = fat32_op_create,
     .rmdir = fat32_op_rmdir,
