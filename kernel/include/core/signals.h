@@ -17,8 +17,10 @@ struct signal_frame {
     sigset_t saved_mask;
 };
 
-// Re-issued after a signal: ERESTARTSYS under SA_RESTART, ERESTARTNOHAND when no handler ran.
+// Re-issued after a signal: ERESTARTSYS under SA_RESTART, ERESTARTNOHAND when no handler ran,
+// ERESTARTNOINTR always.
 #define ERESTARTSYS    512
+#define ERESTARTNOINTR 513
 #define ERESTARTNOHAND 514
 
 struct process;

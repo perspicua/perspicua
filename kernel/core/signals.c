@@ -290,6 +290,9 @@ void signal_handle_pending(struct exception_trap_frame *tf)
         restart.nohand = ret == (uint64_t)-ERESTARTNOHAND;
         restart.active = curr->in_syscall && (ret == (uint64_t)-ERESTARTSYS || restart.nohand);
         restart.arg0 = curr->syscall_arg0;
+        if (curr->in_syscall && ret == (uint64_t)-ERESTARTNOINTR) {
+            syscall_rewind(tf, restart.arg0);
+        }
         curr->in_syscall = 0;
     }
 

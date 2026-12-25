@@ -149,7 +149,7 @@ static void format_exit(struct line *l, const char *payload)
 
     put_name(l, exit.pid, exit.nr);
     put(l, " = ");
-    if (exit.ret == -ERESTARTSYS || exit.ret == -ERESTARTNOHAND) {
+    if (exit.ret <= -ERESTARTSYS && exit.ret >= -ERESTARTNOHAND) {
         put(l, "? (interrupted)");
     } else if (exit.ret < 0 && exit.ret > -ERESTARTSYS) {
         put(l, "%ld (%s)", exit.ret, strerror((int)-exit.ret));

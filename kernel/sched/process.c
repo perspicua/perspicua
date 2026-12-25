@@ -921,8 +921,9 @@ static uint32_t alloc_pid_locked(void)
     return 0;
 }
 
-// Returns the pid, with *out in the table under it, or a negative errno.
-static int process_claim_pid(struct process **out)
+// Returns the pid, with *out in the table under it, or a negative errno. A child of parent, when
+// there is one, joins its group as it appears, so a signal to the group reaches both or neither.
+static int process_claim_pid(struct process **out, const struct process *parent)
 {
     // Built whole before the pointer is stored, so no core can see a half-initialised process.
     struct process *p = process_alloc_pcb();
@@ -930,16 +931,29 @@ static int process_claim_pid(struct process **out)
         return -ENOMEM;
     }
 
+    int err = -EAGAIN;
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    uint32_t pid = alloc_pid_locked();
+    uint32_t pid = 0;
+    if (signal_pending(parent)) {
+        err = -ERESTARTNOINTR; // the parent takes it first, as if it came before the fork
+    } else {
+        pid = alloc_pid_locked();
+    }
     if (pid) {
         process_publish_locked(p, pid);
+        if (parent) {
+            p->parent_pid = parent->pid;
+            p->pgid = parent->pgid;
+            p->sid = parent->sid;
+            memcpy(p->signal_handlers, parent->signal_handlers, sizeof(p->signal_handlers));
+            p->blocked_signals = parent->blocked_signals;
+        }
     }
     spin_unlock_irqrestore(&process_table_lock, flags);
 
     if (!pid) {
         heap_free(p);
-        return -EAGAIN;
+        return err;
     }
     *out = p;
     return (int)pid;
@@ -949,7 +963,7 @@ static int process_claim_pid(struct process **out)
 int process_test_claim_slot(void)
 {
     struct process *p;
-    return process_claim_pid(&p);
+    return process_claim_pid(&p, NULL);
 }
 
 void process_test_set_next_pid(uint32_t pid)
@@ -978,7 +992,7 @@ int process_fork(struct exception_trap_frame *parent_tf)
     }
 
     struct process *child;
-    int child_pid = process_claim_pid(&child);
+    int child_pid = process_claim_pid(&child, parent);
     if (child_pid < 0) {
         return child_pid;
     }
@@ -1002,17 +1016,11 @@ int process_fork(struct exception_trap_frame *parent_tf)
     child->vaddr_kernel_stack = (uintptr_t)kstack;
     child->paddr_kernel_stack = V2P(kstack);
     child->va = parent->va;
-    child->parent_pid = (uint32_t)parent_pid;
-    child->pgid = parent->pgid;
-    child->sid = parent->sid;
     child->has_execed = 0;
     child->trace_syscalls = __atomic_load_n(&parent->trace_syscalls, __ATOMIC_RELAXED);
     strncpy(child->name, parent->name, sizeof(child->name) - 1);
     child->name[sizeof(child->name) - 1] = '\0';
 
-    memcpy(child->signal_handlers, parent->signal_handlers, sizeof(child->signal_handlers));
-    child->pending_signals = 0;
-    child->blocked_signals = parent->blocked_signals;
     child->sigaltstack = parent->sigaltstack;
 
     if (parent->cwd) {

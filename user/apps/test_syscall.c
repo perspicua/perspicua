@@ -1124,6 +1124,75 @@ static void test_kill_across_groups(void)
     CHECK(sibling_ends(job, -job));
 }
 
+// Leads a group that keeps forking children which outlive a missed signal, until killed.
+static void fork_until_killed(void)
+{
+    setpgid(0, 0);
+    for (;;) {
+        int pid = fork();
+        if (pid == 0) {
+            usleep(400 * 1000);
+            _exit(0);
+        }
+        usleep(1000);
+        while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    }
+}
+
+static volatile int alarms;
+
+static void on_usr1(int sig)
+{
+    (void)sig;
+    alarms++;
+}
+
+// A signal to a group reaches a child whose fork is under way, and interrupts no fork.
+static void test_group_signal_during_fork(void)
+{
+    int survivors = 0;
+    for (int round = 0; round < 12; round++) {
+        int pid = fork();
+        if (pid == 0) {
+            fork_until_killed();
+        }
+        setpgid(pid, pid);
+        usleep(10 * 1000 + round * 700);
+        kill(-pid, round % 2 ? SIGKILL : SIGINT);
+        waitpid(pid, NULL, 0);
+        usleep(20 * 1000);
+        survivors += kill(-pid, 0) == 0;
+        kill(-pid, SIGKILL);
+    }
+    CHECK(survivors == 0);
+
+    // No SA_RESTART: a fork the signal lands in must still not fail with EINTR.
+    struct sigaction act = {0}, old;
+    act.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &act, &old);
+    int parent = getpid();
+    int sender = fork();
+    if (sender == 0) {
+        for (int i = 0; i < 300; i++) {
+            kill(parent, SIGUSR1);
+            usleep(500);
+        }
+        _exit(0);
+    }
+    int failed = 0;
+    for (int i = 0; i < 60; i++) {
+        int pid = fork();
+        if (pid == 0) {
+            _exit(0);
+        }
+        failed += pid < 0;
+        while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    while (waitpid(sender, NULL, 0) < 0 && errno == EINTR) {}
+    sigaction(SIGUSR1, &old, NULL);
+    CHECK(failed == 0 && alarms > 0);
+}
+
 // A write that must first zero megabytes of gap dies when killed, not once the gap is filled.
 static void test_kill_during_gap_write(void)
 {
@@ -1285,6 +1354,7 @@ int main(void)
     test_procfs_pid_files();
     test_wait_and_kill();
     test_kill_across_groups();
+    test_group_signal_during_fork();
     test_kill_during_gap_write();
     test_forged_sigreturn();
 
