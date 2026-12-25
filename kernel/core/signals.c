@@ -371,7 +371,7 @@ int signal_kill(uint32_t sender_pid, uint32_t target_pid, int sig)
     if (!sender || !target || target->state != PROCESS_STATE_RUNNING) {
         res = -ESRCH;
     } else if (target_pid != sender_pid && target->parent_pid != sender_pid
-               && sender->parent_pid != target_pid && target->pgid != sender->pgid) {
+               && sender->parent_pid != target_pid && target->sid != sender->sid) {
         res = -EPERM;
     } else if (sig != 0
                && !(target_pid == 1 && target->signal_handlers[sig - 1].sa_handler == SIG_DFL)) {

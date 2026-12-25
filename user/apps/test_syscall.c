@@ -1068,6 +1068,62 @@ static void test_wait_and_kill(void)
     waitpid(member, &st, 0);
 }
 
+// Forks a child that leads its own group and sleeps until killed.
+static int sleeper_in_own_group(void)
+{
+    int pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+        for (;;) {
+            usleep(50 * 1000);
+        }
+    }
+    setpgid(pid, pid);
+    return pid;
+}
+
+// What kill(pid, sig) gives a sibling of pid in a group of its own; -errno when refused.
+static int kill_from_sibling(int pid, int sig, int new_session)
+{
+    int sender = fork();
+    if (sender == 0) {
+        if (new_session) {
+            setsid();
+        } else {
+            setpgid(0, 0);
+        }
+        _exit(kill(pid, sig) == 0 ? 0 : errno);
+    }
+    int st = -1;
+    waitpid(sender, &st, 0);
+    return -WEXITSTATUS(st);
+}
+
+// Whether a sibling may end job through target, its pid or its negated group; reaps it either way.
+static int sibling_ends(int job, int target)
+{
+    int st = -1;
+    int sent = kill_from_sibling(target, SIGTERM, 0) == 0;
+    if (!sent) {
+        kill(job, SIGKILL);
+    }
+    return waitpid(job, &st, 0) == job && sent && st == 128 + SIGTERM;
+}
+
+// The kill command and a background job are siblings in different groups of one session.
+static void test_kill_across_groups(void)
+{
+    int st = -1;
+    int job = sleeper_in_own_group();
+    CHECK(kill_from_sibling(job, SIGKILL, 1) == -EPERM);
+    CHECK(kill_from_sibling(-job, SIGKILL, 1) == -EPERM);
+    CHECK(waitpid(job, &st, WNOHANG) == 0);
+    CHECK(sibling_ends(job, job));
+
+    job = sleeper_in_own_group();
+    CHECK(sibling_ends(job, -job));
+}
+
 // Bad descriptors, pointers, pids and signals are refused rather than acted on.
 static void test_bad_arguments(void)
 {
@@ -1207,6 +1263,7 @@ int main(void)
     test_bad_arguments();
     test_procfs_pid_files();
     test_wait_and_kill();
+    test_kill_across_groups();
     test_forged_sigreturn();
 
     return utest_summary("test_syscall");

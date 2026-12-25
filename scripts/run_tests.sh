@@ -111,7 +111,7 @@ USER_SUITES=(
     "test_restart:20"
     "test_tools:137"
     "test_libc:458"
-    "test_syscall:235"
+    "test_syscall:240"
     "test_fcntl:13"
     "test_stop_cont:39"
     "test_sh:40"
