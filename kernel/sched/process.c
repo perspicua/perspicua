@@ -770,6 +770,9 @@ void process_exit(uint32_t pid, int exit_status)
         sched_exit_current();
     }
 
+    // A death by signal arrives with them masked, and freeing a large process takes many ticks.
+    enable_interrupts();
+
     if (p->sid == p->pid) {
         tty_session_exit(p->sid);
     }
