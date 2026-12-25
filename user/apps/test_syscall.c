@@ -1217,7 +1217,7 @@ static void test_kill_during_gap_write(void)
     int pid = fork();
     if (pid == 0) {
         int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
-        pwrite(fd, "x", 1, 8 * 1024 * 1024);
+        pwrite(fd, "x", 1, 16 * 1024 * 1024);
         _exit(0);
     }
     usleep(200 * 1000);
@@ -1227,7 +1227,7 @@ static void test_kill_during_gap_write(void)
     int st = -1;
     CHECK(waitpid(pid, &st, 0) == pid && st == 128 + SIGKILL);
     clock_gettime(CLOCK_MONOTONIC, &to);
-    CHECK((to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000 < 2500);
+    CHECK((to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000 < 2000);
     unlink(path);
 }
 
