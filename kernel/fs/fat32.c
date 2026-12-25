@@ -1677,13 +1677,34 @@ static int fat32_write_dir_entries(uint32_t dir_cluster, const char *filename,
 
 static int fat32_free_cluster_chain(uint32_t start_cluster)
 {
+    uint32_t fat[128];
+    uint32_t freed[128];
     uint32_t current = start_cluster;
     while (cluster_valid(current)) {
-        uint32_t next = get_next_cluster(current);
-        if (set_fat_entry(current, 0) != 0) {
+        // All of the chain that one FAT sector holds goes in a single write per copy.
+        uint32_t sector = current / 128;
+        if (meta_read(fat, current_fs.fat_lba_start + sector, 1) != 0) {
             return -EIO;
         }
-        current = next;
+        uint32_t n = 0;
+        while (n < 128 && cluster_valid(current) && current / 128 == sector) {
+            uint32_t at = current % 128;
+            freed[n++] = at;
+            current = fat[at] & FAT32_CLUSTER_MASK;
+            fat[at] = 0;
+        }
+        for (uint32_t i = 0; i < current_fs.num_fats; i++) {
+            uint32_t lba = current_fs.fat_lba_start + i * current_fs.sectors_per_fat + sector;
+            if (meta_read(fat, lba, 1) != 0) {
+                return -EIO;
+            }
+            for (uint32_t k = 0; k < n; k++) {
+                fat[freed[k]] = 0;
+            }
+            if (disk_write(fat, lba, 1) != 0) {
+                return -EIO;
+            }
+        }
     }
     return 0;
 }
