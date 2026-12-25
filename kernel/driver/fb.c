@@ -22,8 +22,10 @@
 #include "panic.h"
 #include "sched/process.h"
 
+#define FB_CACHE_LINE 64
+
 // Whole cache lines, so no neighbour shares them; the message uses the first 30 words.
-static __attribute__((aligned(64))) unsigned int mbox[48];
+static __attribute__((aligned(FB_CACHE_LINE))) unsigned int mbox[48];
 
 // VFS operations for the /dev/fb0 device
 static struct vfs_vnode_ops fb_vfs_ops;
@@ -179,6 +181,12 @@ void fb_remap_pages(void)
 
     fb_start &= ~(PAGE_SIZE - 1);
     fb_end = (fb_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+
+    // What was drawn so far may still be in the cache, to land over later pixels when evicted.
+    for (unsigned long line = fb_start; line < fb_end; line += FB_CACHE_LINE) {
+        asm volatile("dc civac, %0" : : "r"(line));
+    }
+    asm volatile("dsb sy");
 
     for (unsigned long va = fb_start; va < fb_end; va += PAGE_SIZE) {
         if (mmu_map_page(va, V2P(va), MMU_FLAGS_FRAMEBUFFER) != 0) {
