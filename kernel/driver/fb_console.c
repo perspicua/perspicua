@@ -283,6 +283,15 @@ void fb_console_write(const char *buf, size_t n)
     }
 }
 
+void fb_console_panic_write(const char *buf, size_t n)
+{
+    screen_lost |= console_hidden;
+    console_hidden = 0;
+    ansi_state = 0;
+    utf8_left = 0;
+    write_locked(buf, n);
+}
+
 #ifdef CONFIG_TESTS
 void fb_console_test_feed(const char *s, unsigned int *x, unsigned int *y)
 {

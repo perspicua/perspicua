@@ -210,6 +210,12 @@ void test_tty_scheduler(void)
         feed("", mid);
         TEST_ASSERT("fb: what was written meanwhile shows after it",
                     fb_console_test_cell(mid.x + w, mid.y, 1) == 'i');
+
+        fb_console_hide(1);
+        fb_console_panic_write("\033[HP", 4);
+        TEST_ASSERT("fb: a panic takes the screen back",
+                    fb_console_test_cell(home.x, home.y, 1) == 'P');
+        fb_console_hide(0);
     }
 
     TEST_SUITE_END("TTY");

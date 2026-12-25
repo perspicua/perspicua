@@ -20,6 +20,7 @@
 #include "core/timer.h"
 #include "debug/backtrace.h"
 #include "debug/kdb.h"
+#include "driver/fb_console.h"
 #include "driver/uart.h"
 #include "driver/watchdog.h"
 #include "sched/sched.h"
@@ -141,6 +142,27 @@ static void panic_backtrace(unsigned long fp)
     backtrace_print(fp, PANIC_MAX_FRAMES, panic_printf);
 }
 
+__attribute__((format(printf, 1, 2))) static void screen_printf(const char *fmt, ...)
+{
+    char text[160];
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(text, sizeof(text), fmt, args);
+    va_end(args);
+    if (n > 0) {
+        fb_console_panic_write(text, (size_t)n < sizeof(text) ? (size_t)n : sizeof(text) - 1);
+    }
+}
+
+// The short form, for a board with only a screen; the registers go to the serial port alone.
+static void panic_show_on_screen(const char *msg, const char *file, int line, unsigned long fp)
+{
+    screen_printf("\n*** KERNEL PANIC ***\n\n");
+    screen_printf("  Message  : %s\n", msg);
+    screen_printf("  Location : %s:%d\n\n", file, line);
+    backtrace_print(fp, PANIC_MAX_FRAMES, screen_printf);
+}
+
 // Prints the scheduler's view of the currently running task.
 static void panic_dump_task(void)
 {
@@ -211,6 +233,9 @@ void panic_full(const char *msg, const char *file, int line, unsigned long fp,
         panic_dump_live_registers();
         panic_backtrace(fp);
     }
+
+    // After the serial report, which must get out even if drawing faults.
+    panic_show_on_screen(msg, file, line, tf ? tf->x[29] : fp);
 
 #ifdef CONFIG_KDB_ON_PANIC
     // The watchdog must not cut a session short, but with nobody there the board resets itself.
