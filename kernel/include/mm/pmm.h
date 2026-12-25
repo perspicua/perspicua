@@ -43,6 +43,9 @@ void *pmm_alloc_pages(unsigned long count);
 // Not zeroed: the caller overwrites every byte before userspace can reach any of it.
 void *pmm_alloc_pages_nozero(unsigned long count);
 
+// Zeroes whole pages of RAM; not for device memory, which faults on it.
+void pmm_clear_pages(void *vaddr, unsigned long count);
+
 void pmm_free_page(void *ptr);
 
 void pmm_free_pages(void *ptr);

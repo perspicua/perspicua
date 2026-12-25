@@ -519,11 +519,27 @@ void *pmm_alloc_pages_nozero(unsigned long count)
     return (void *)P2V(pfn * PAGE_SIZE);
 }
 
+void pmm_clear_pages(void *vaddr, unsigned long count)
+{
+    unsigned long dczid;
+    asm volatile("mrs %0, dczid_el0" : "=r"(dczid));
+    if (dczid & (1UL << 4)) { // dc zva is switched off
+        memset(vaddr, 0, count * PAGE_SIZE);
+        return;
+    }
+
+    unsigned long block = 4UL << (dczid & 0xF);
+    unsigned long end = (unsigned long)vaddr + count * PAGE_SIZE;
+    for (unsigned long va = (unsigned long)vaddr; va < end; va += block) {
+        asm volatile("dc zva, %0" : : "r"(va) : "memory");
+    }
+}
+
 void *pmm_alloc_pages(unsigned long count)
 {
     void *vaddr = pmm_alloc_pages_nozero(count);
     if (vaddr) {
-        memset(vaddr, 0, (size_t)(1UL << get_order(count)) * PAGE_SIZE);
+        pmm_clear_pages(vaddr, 1UL << get_order(count));
     }
     return vaddr;
 }
