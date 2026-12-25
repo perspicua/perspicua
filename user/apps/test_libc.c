@@ -1444,6 +1444,56 @@ static unsigned long mono_ms(void)
 }
 
 // A size near SIZE_MAX is refused at once, not after mapping chunk after chunk.
+#define MIXED_SLOTS 300
+
+// Blocks of mixed sizes freed in no order must never overlap, whatever is split and merged.
+static void test_malloc_mixed(void)
+{
+    static unsigned char *slot[MIXED_SLOTS];
+    static size_t len[MIXED_SLOTS];
+    unsigned int seed = 12345;
+    int damaged = 0, refused = 0;
+    for (int op = 0; op < 20000; op++) {
+        seed = seed * 1103515245u + 12345u;
+        int i = (int)((seed >> 16) % MIXED_SLOTS);
+        if (slot[i]) {
+            damaged += slot[i][0] != (unsigned char)i || slot[i][len[i] - 1] != (unsigned char)i;
+            free(slot[i]);
+            slot[i] = NULL;
+            continue;
+        }
+        seed = seed * 1103515245u + 12345u;
+        len[i] = 1 + (seed >> 16) % (op % 50 == 0 ? 30000 : 600);
+        slot[i] = malloc(len[i]);
+        if (!slot[i]) {
+            refused++;
+            continue;
+        }
+        memset(slot[i], i, len[i]);
+    }
+    for (int i = 0; i < MIXED_SLOTS; i++) {
+        free(slot[i]);
+        slot[i] = NULL;
+    }
+    CHECK(damaged == 0);
+    CHECK(refused == 0);
+}
+
+// More memory than the regions a process may map would hold in chunks of the first size.
+static void test_malloc_grows(void)
+{
+    static void *big[200];
+    int got = 0;
+    for (int i = 0; i < 200; i++) {
+        big[i] = malloc(60000);
+        got += big[i] != NULL;
+    }
+    for (int i = 0; i < 200; i++) {
+        free(big[i]);
+    }
+    CHECK(got == 200);
+}
+
 static void test_malloc_huge(void)
 {
     unsigned long start = mono_ms();
@@ -1654,6 +1704,8 @@ int main(int argc, char **argv)
     run_group("malloc(0)", test_malloc_zero);
     run_group("malloc multi", test_malloc_multiple);
     run_group("malloc coalesce", test_malloc_coalesce);
+    run_group("malloc mixed", test_malloc_mixed);
+    run_group("malloc grows", test_malloc_grows);
     run_group("calloc", test_calloc);
     run_group("realloc", test_realloc);
     run_group("isalnum", test_isalnum);
