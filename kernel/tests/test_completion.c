@@ -11,6 +11,7 @@
 #include "core/completion.h"
 #include "core/signals.h"
 #include "core/timer.h"
+#include "sched/kthread.h"
 #include "sched/process.h"
 #include "sched/sched.h"
 #include "sched/wait.h"
@@ -162,9 +163,48 @@ static void task_interruptible_waiter(void)
     intr_done = 1;
 }
 
+static volatile int poller_go, poller_through;
+
+static int poll_completion(void *arg)
+{
+    (void)arg;
+    while (!poller_go) {
+        sched_schedule();
+    }
+    int took = completion_try_wait(&compl_test);
+    poller_through = 1;
+    return took;
+}
+
 void test_completion_scheduler(void)
 {
     TEST_SUITE_BEGIN("Completion-MultiTask");
+
+    // 0. A waiter gets past a completion only once the completer has let go of it
+    if (sched_core_online(1)) {
+        completion_reinit(&compl_test);
+        poller_go = poller_through = 0;
+        struct kthread *poller = kthread_create(poll_completion, NULL, 1);
+        TEST_ASSERT("completion: poller started", poller != NULL);
+
+        // From another core than the poller's, which would otherwise not get to run.
+        unsigned long flags = spin_lock_irqsave(&compl_test.wq.lock);
+        while (cpu_id() == 1) {
+            spin_unlock_irqrestore(&compl_test.wq.lock, flags);
+            sched_sleep_ms(1);
+            flags = spin_lock_irqsave(&compl_test.wq.lock);
+        }
+        compl_test.done = 1;
+        poller_go = 1;
+        unsigned long until = timer_get_system_time() + 20;
+        while (timer_get_system_time() < until && !poller_through) {}
+        int early = poller_through;
+        spin_unlock_irqrestore(&compl_test.wq.lock, flags);
+
+        TEST_ASSERT_EQ("completion: no waiter returns while it is being completed", early, 0);
+        TEST_ASSERT_EQ("completion: and one does afterwards", kthread_join(poller), 1);
+        TEST_ASSERT_EQ("completion: having taken the permit", (long)compl_test.done, 0);
+    }
 
     // 1. Single blocked waiter woken by complete
     {

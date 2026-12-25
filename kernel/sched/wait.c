@@ -97,9 +97,14 @@ void wq_finish(struct wait_queue *wq, struct wait_entry *e)
 int wq_wake_one(struct wait_queue *wq)
 {
     unsigned long flags = spin_lock_irqsave(&wq->lock);
+    int woke = wq_wake_one_locked(wq);
+    spin_unlock_irqrestore(&wq->lock, flags);
+    return woke;
+}
 
+int wq_wake_one_locked(struct wait_queue *wq)
+{
     if (!wq->head) {
-        spin_unlock_irqrestore(&wq->lock, flags);
         return 0;
     }
 
@@ -116,15 +121,18 @@ int wq_wake_one(struct wait_queue *wq)
     // Before the lock is dropped: e is on the waiter's stack, and wq_finish takes the lock.
     sched_unblock(e->task);
     sched_task_put(e->task);
-
-    spin_unlock_irqrestore(&wq->lock, flags);
     return 1;
 }
 
 void wq_wake_all(struct wait_queue *wq)
 {
     unsigned long flags = spin_lock_irqsave(&wq->lock);
+    wq_wake_all_locked(wq);
+    spin_unlock_irqrestore(&wq->lock, flags);
+}
 
+void wq_wake_all_locked(struct wait_queue *wq)
+{
     struct wait_entry *curr = wq->head;
     wq->head = NULL;
     wq->tail = NULL;
@@ -138,8 +146,6 @@ void wq_wake_all(struct wait_queue *wq)
         sched_task_put(curr->task);
         curr = next;
     }
-
-    spin_unlock_irqrestore(&wq->lock, flags);
 }
 
 int wq_signal_pending(void)
