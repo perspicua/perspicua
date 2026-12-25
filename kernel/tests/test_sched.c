@@ -105,7 +105,7 @@ static void task_publish_then_long_sleep(void)
     spin_unlock_irqrestore(&test_lock, flags);
 
     // The interruptible sleep, as only that one ends on an early wake.
-    sched_sleep_ms_interruptible(10000);
+    sched_sleep_until_interruptible(sched_deadline(10000));
 
     flags = spin_lock_irqsave(&test_lock);
     early_wake_ran = 1;

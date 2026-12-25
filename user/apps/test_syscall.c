@@ -1124,6 +1124,24 @@ static void test_kill_across_groups(void)
     CHECK(sibling_ends(job, -job));
 }
 
+// A short sleep is rounded up to the clock's next millisecond once, not once per layer.
+static void test_short_sleep(void)
+{
+    long best = 1000000;
+    for (int round = 0; round < 8; round++) {
+        struct timespec from, to, ms = {0, 1000000};
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        for (int i = 0; i < 20; i++) {
+            nanosleep(&ms, NULL);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &to);
+        long took = (to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000;
+        best = took < best ? took : best;
+    }
+    CHECK(best >= 20);
+    CHECK(best <= 50);
+}
+
 // Leads a group that keeps forking children which outlive a missed signal, until killed.
 static void fork_until_killed(void)
 {
@@ -1354,6 +1372,7 @@ int main(void)
     test_procfs_pid_files();
     test_wait_and_kill();
     test_kill_across_groups();
+    test_short_sleep();
     test_group_signal_during_fork();
     test_kill_during_gap_write();
     test_forged_sigreturn();

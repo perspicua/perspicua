@@ -528,7 +528,7 @@ static int64_t nanosleep_handler(struct exception_trap_frame *tf)
     // Only a signal ends the sleep early; anything else re-sleeps the rest.
     unsigned long left;
     while ((left = ms_until(deadline)) > 0 && !signal_pending(process_current())) {
-        sched_sleep_ms_interruptible(left);
+        sched_sleep_until_interruptible(deadline);
     }
 
     if (rem) {
