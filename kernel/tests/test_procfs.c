@@ -11,6 +11,7 @@
 #include "uapi/errno.h"
 #include "uapi/fcntl.h"
 
+#include "arch/cpu.h"
 #include "fs/procfs.h"
 #include "fs/vfs.h"
 #include "mm/heap.h"
@@ -54,6 +55,30 @@ void test_procfs(void)
         char small[SHORT];
         TEST_ASSERT_EQ("an overlong file is cut at the buffer",
                        procfs_test_generate(0, small, SHORT), SHORT - 1);
+    }
+
+    // Every line of /proc/interrupts is a number, a name, and then a count for each core.
+    {
+        static char out[CONTENT_MAX];
+        memset(out, 0, sizeof(out));
+        int fd = vfs_open("/proc/interrupts", O_RDONLY);
+        int n = fd >= 0 ? vfs_read(fd, out, sizeof(out) - 1) : -1;
+        if (fd >= 0) {
+            vfs_close(fd);
+        }
+        TEST_ASSERT("read /proc/interrupts", n > 0);
+        int lines = 0, bad = 0;
+        char *save = NULL;
+        for (char *line = strtok_r(out, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+            char *word = NULL;
+            int words = 0;
+            for (char *w = strtok_r(line, " ", &word); w; w = strtok_r(NULL, " ", &word)) {
+                words++;
+            }
+            bad += lines++ > 0 && words != 2 + CPU_MAX_CORES;
+        }
+        TEST_ASSERT("it has lines", lines > 1);
+        TEST_ASSERT_EQ("no name runs into a count", bad, 0);
     }
 
     // A process with no regions has an empty maps file, whatever the heap held before.

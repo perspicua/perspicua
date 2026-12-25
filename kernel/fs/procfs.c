@@ -127,7 +127,7 @@ static int procfs_gen_meminfo(char *buf, int size)
 static int procfs_gen_interrupts(char *buf, int size)
 {
     int pos = 0;
-    procfs_append(buf, &pos, size, "           ");
+    procfs_append(buf, &pos, size, "%-13s", "");
     for (int i = 0; i < CPU_MAX_CORES; i++) {
         procfs_append(buf, &pos, size, "CPU%-10d", i);
     }
@@ -139,7 +139,7 @@ static int procfs_gen_interrupts(char *buf, int size)
             continue;
         }
 
-        procfs_append(buf, &pos, size, "%-4u%-7s", irq, desc->name);
+        procfs_append(buf, &pos, size, "%-4u%-8s ", irq, desc->name);
         for (int i = 0; i < CPU_MAX_CORES; i++) {
             procfs_append(buf, &pos, size, "%-13lu", irq_get_count(irq, i));
         }
