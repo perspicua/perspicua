@@ -1339,6 +1339,29 @@ void test_fat32(void)
         TEST_ASSERT_EQ("a failed write leaves nothing stale past the end", stale, 0);
     }
 
+    // whichever request of a rename fails, lookups agree with the card on where the file is
+    {
+        int wrong = 0, failed = 0;
+        unsigned long left = 0;
+        for (unsigned long nth = 1; nth <= 40 && left == 0; nth++) {
+            struct stat st;
+            vfs_close(vfs_open("/TRENOLD.TMP", O_WRONLY | O_CREAT));
+            vfs_stat("/TRENNEW.TMP", &st); // remembered as absent
+            block_test_fail_nth(nth);
+            failed += vfs_rename("/TRENOLD.TMP", "/TRENNEW.TMP") != 0;
+            left = block_test_fail_nth(0);
+            int old_seen = vfs_stat("/TRENOLD.TMP", &st);
+            int new_seen = vfs_stat("/TRENNEW.TMP", &st);
+            vfs_test_drop_names();
+            wrong += vfs_stat("/TRENOLD.TMP", &st) != old_seen;
+            wrong += vfs_stat("/TRENNEW.TMP", &st) != new_seen;
+            vfs_unlink("/TRENOLD.TMP");
+            vfs_unlink("/TRENNEW.TMP");
+        }
+        TEST_ASSERT("setup: the sweep covered the whole rename", left != 0 && failed > 0);
+        TEST_ASSERT_EQ("a failed rename leaves no stale name", wrong, 0);
+    }
+
     // two empty files have no cluster to tell them apart by
     {
         struct stat st;

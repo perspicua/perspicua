@@ -904,14 +904,15 @@ static int remove_name(struct vfs_vnode *parent, const char *name,
     }
 
     int res = remove(parent, name);
+    // Even one that failed may have got as far as the disk.
+    struct name_entry *doomed = NULL;
+    flags = spin_lock_irqsave(&vfs_lock);
     if (res == 0) {
-        struct name_entry *doomed = NULL;
-        flags = spin_lock_irqsave(&vfs_lock);
         victim->removed = 1;
-        names_forget_locked(NULL, victim, &doomed);
-        spin_unlock_irqrestore(&vfs_lock, flags);
-        names_free(doomed);
     }
+    names_forget_locked(NULL, victim, &doomed);
+    spin_unlock_irqrestore(&vfs_lock, flags);
+    names_free(doomed);
     vfs_vnode_put(victim);
     return res;
 }
@@ -1715,6 +1716,14 @@ static int rename_in(struct vfs_vnode *old_parent, const char *name_old,
         res = old_parent->ops->rename(old_parent, name_old, new_parent, name_new, stored);
         if (res == 0) {
             vnode_renamed(node, target != node ? target : NULL, new_parent, stored);
+        } else {
+            // Even one that failed may have got as far as the disk.
+            struct name_entry *doomed = NULL;
+            flags = spin_lock_irqsave(&vfs_lock);
+            names_forget_locked(new_parent, node, &doomed);
+            names_forget_locked(NULL, target, &doomed);
+            spin_unlock_irqrestore(&vfs_lock, flags);
+            names_free(doomed);
         }
     }
 
