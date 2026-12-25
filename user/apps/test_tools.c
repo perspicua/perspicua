@@ -492,6 +492,11 @@ static void test_cp_mv(void)
     check("cp a through .. refused",
           status_of((char *[]){"cp", FS "/a", FS "/../" FS "/a", NULL}) == 1);
     check("a survives every refusal", holds(FS "/a", "hello\n"));
+    write_text(FS "/longfilename.txt", "long\n");
+    check("cp refuses a file's 8.3 name",
+          status_of((char *[]){"cp", FS "/longfilename.txt", FS "/longfi~1.txt", NULL}) == 1);
+    check("and keeps the file", holds(FS "/longfilename.txt", "long\n"));
+    unlink(FS "/longfilename.txt");
     check("cp a b", status_of((char *[]){"cp", FS "/a", FS "/b", NULL}) == 0);
     check("cp a b copies", holds(FS "/b", "hello\n"));
 

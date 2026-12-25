@@ -2157,6 +2157,12 @@ static int fat32_name_exists(struct vfs_vnode *dir, const char *name)
     return ret == -ENOENT ? 0 : ret;
 }
 
+// A file's inode number is where its entry is: an empty file has no cluster to be known by.
+static uint32_t slot_ino(uint32_t lba, uint32_t index)
+{
+    return (lba - current_fs.data_lba_start) * 16 + index + 1;
+}
+
 static int fat32_vfs_readdir(struct vfs_file *file, void *buffer, size_t count)
 {
     if (file->node->type != VFS_VNODE_TYPE_DIR) {
@@ -2231,7 +2237,7 @@ static int fat32_vfs_readdir(struct vfs_file *file, void *buffer, size_t count)
                 entry_name(&dirs[i], lfn_names(&run, &dirs[i]) ? run.name : NULL, ent->d_name);
 
                 lfn_reset(&run);
-                ent->d_ino = (uint32_t)((dirs[i].cluster_high << 16) | dirs[i].cluster_low);
+                ent->d_ino = slot_ino(lba, (uint32_t)i);
                 entries_read++;
             }
         }
@@ -2682,7 +2688,7 @@ static time_t fat32_decode_time(uint16_t date, uint16_t time)
 }
 
 /*
- * fat32_stat - Adds the times to what the VFS already filled in.
+ * fat32_stat - Adds the times and the inode number to what the VFS already filled in.
  *
  * They live in the directory entry rather than on the vnode. FAT has no change-time, so st_ctime
  * reports creation, which is what the field means on the systems this format came from.
@@ -2693,6 +2699,7 @@ static int fat32_stat(struct vfs_vnode *node, struct stat *buf)
     if (slot->lba == 0) {
         return 0; // no entry names it
     }
+    buf->st_ino = slot_ino(slot->lba, (uint32_t)slot->index);
 
     struct fat32_dir_entry sector[16];
     if (meta_read(sector, slot->lba, 1) != 0) {
