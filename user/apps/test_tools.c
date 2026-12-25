@@ -104,7 +104,7 @@ static void test_head_tail(void)
     check("head -n0", outputs(fifteen, "", (char *[]){"head", "-n0", NULL}));
 
     // More than the pipe holds, so the write is still under way when head exits unread.
-    static char flood[4 * PIPE_BUF + 1];
+    static char flood[8 * PIPE_BUF + 1];
     memset(flood, 'x', sizeof(flood) - 1);
     check("a tool that leaves its input unread",
           outputs(flood, "", (char *[]){"head", "-n0", NULL}));

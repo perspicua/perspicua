@@ -4,8 +4,8 @@
 #include <stddef.h>
 #include "fs/vfs.h"
 
-// 4 MB, file and device pages together. Soft: pinned and dirty pages are never evicted.
-#define PAGECACHE_MAX_PAGES 1024
+// 32 MB, file and device pages together. Soft: pinned and dirty pages are never evicted.
+#define PAGECACHE_MAX_PAGES 8192
 
 void pagecache_init(void);
 

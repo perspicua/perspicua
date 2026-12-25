@@ -158,7 +158,7 @@ static unsigned long alloc_task_id(void)
 
 void *kstack_alloc(void)
 {
-    unsigned char *base = (unsigned char *)pmm_alloc_pages(SCHED_STACK_PAGES);
+    unsigned char *base = (unsigned char *)pmm_alloc_pages_nozero(SCHED_STACK_PAGES);
     if (!base) {
         return NULL;
     }
@@ -187,7 +187,7 @@ void kstack_free(void *stack_base)
         PANIC("sched: corrupted kernel stack base in kstack_free");
     }
 
-    // The guard is mapped again so the PMM can zero the whole block.
+    // The guard is mapped again for whoever gets the block next.
     for (int i = 0; i < SCHED_STACK_GUARD_PAGES; i++) {
         unsigned long va = (unsigned long)stack_base + i * PAGE_SIZE;
         if (mmu_map_page(va, V2P(va), MMU_FLAGS_KERNEL_RW) != 0) {
@@ -357,7 +357,7 @@ static void sleep_enqueue(struct task *t, unsigned long wake_time)
 static void idle_entry(void)
 {
     for (;;) {
-        asm volatile("wfe");
+        asm volatile("dsb sy\n wfi"); // work only ever arrives with an interrupt
     }
 }
 
@@ -736,18 +736,15 @@ void sched_sleep_ms(unsigned long ms)
     } while ((long)(timer_get_system_time() - deadline) < 0);
 }
 
-// Returns the milliseconds still owed; 0 if the full time elapsed.
-unsigned long sched_sleep_ms_interruptible(unsigned long ms)
+void sched_sleep_until_interruptible(unsigned long deadline)
 {
     unsigned long flags = irq_save();
     struct task *curr = sched_current_task();
 
     if (!curr || curr == this_cpu(sched_idle)) {
         irq_restore(flags);
-        return 0;
+        return;
     }
-
-    unsigned long deadline = sched_deadline(ms);
 
     // Published before the check, as in sigsuspend: a sender sets the pending bit, then reads it.
     sched_task_set_blocked(curr);
@@ -758,7 +755,7 @@ unsigned long sched_sleep_ms_interruptible(unsigned long ms)
         __atomic_compare_exchange_n(&curr->state, &expected, SCHED_TASK_RUNNING, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
         irq_restore(flags);
-        return ms;
+        return;
     }
 
     sleep_enqueue(curr, deadline);
@@ -767,10 +764,6 @@ unsigned long sched_sleep_ms_interruptible(unsigned long ms)
 
     // A wakeup before the deadline leaves the entry linked.
     sleep_dequeue(curr);
-
-    // Signed, so a wrap reads as "deadline passed".
-    long left = (long)(deadline - timer_get_system_time());
-    return left > 0 ? (unsigned long)left : 0;
 }
 
 void sched_unblock(struct task *t)

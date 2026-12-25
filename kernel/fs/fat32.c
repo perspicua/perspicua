@@ -662,6 +662,27 @@ void fat32_test_set_alloc_hint(uint32_t cluster)
     next_free_hint = cluster;
 }
 
+void fat32_test_leave_free(uint32_t n)
+{
+    static uint32_t real_max;
+    kmutex_lock(&fat32_lock);
+    if (real_max != 0) {
+        current_fs.max_cluster = real_max;
+        real_max = 0;
+    }
+    if (n > 0) {
+        uint32_t last = 0;
+        next_free_hint = 2;
+        while (n-- > 0) {
+            last = find_free_cluster();
+        }
+        real_max = current_fs.max_cluster;
+        current_fs.max_cluster = last;
+    }
+    next_free_hint = 2;
+    kmutex_unlock(&fat32_lock);
+}
+
 int fat32_test_extract_lfn_part(const struct fat32_lfn_entry *lfn, char *name_buf, size_t buf_len)
 {
     return extract_lfn_part(lfn, name_buf, buf_len);
@@ -929,16 +950,251 @@ static void chain_cut_point(uint32_t start, vfs_off_t length, uint32_t *tail, ui
     *doomed = cluster_valid(next) ? next : 0;
 }
 
-// Gives back the clusters past the file's end that a write which failed part-way had added.
+// Zeroes what a chain's last cluster holds past the file's length: it would show if the file grew.
+static void zero_past_end(uint32_t tail, vfs_off_t length)
+{
+    uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
+    uint32_t from = length == 0 ? 0 : (uint32_t)((length - 1) % bytes_per_cluster) + 1;
+    if (from < bytes_per_cluster) {
+        zero_cluster_from(tail, from);
+    }
+}
+
+// Takes back what a write that failed part-way left past the file's end.
 static void chain_trim(struct vfs_vnode *node)
 {
     uint32_t tail, doomed;
     chain_cut_point(node_cluster(node), node->file_size, &tail, &doomed);
     node_data(node)->cursor_index = 0;
     node_data(node)->cursor_cluster = 0;
+    if (tail) {
+        zero_past_end(tail, node->file_size);
+    }
     if (doomed && set_fat_entry(tail, FAT32_CLUSTER_EOC) == 0) {
         fat32_free_cluster_chain(doomed);
     }
+}
+
+/*
+ * chain_append - Adds up to count clusters, all in one FAT sector, to the chain ending at tail.
+ *
+ * index is the first one's number in the chain. Those not wholly inside bytes [from, to), which
+ * the caller is about to write, are zeroed. Returns how many it added, the last one in *last, or
+ * a negative errno with the chain as it was.
+ */
+static int chain_append(uint32_t tail, uint32_t index, uint32_t count, uint64_t from, uint64_t to,
+                        uint32_t *last)
+{
+    uint32_t first = find_free_cluster();
+    if (first == 0) {
+        return -ENOSPC;
+    }
+    uint32_t sector = first / 128;
+    uint32_t fat[128];
+    if (meta_read(fat, current_fs.fat_lba_start + sector, 1) != 0) {
+        return -EIO;
+    }
+
+    uint32_t fresh[128];
+    uint32_t n = 0;
+    for (uint32_t c = first; n < count && c / 128 == sector && cluster_valid(c); c++) {
+        if ((fat[c % 128] & FAT32_CLUSTER_MASK) == 0) {
+            fresh[n++] = c;
+        }
+    }
+    next_free_hint = fresh[n - 1] + 1;
+
+    uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
+    for (uint32_t k = 0; k < n; k++) {
+        uint64_t start = (uint64_t)(index + k) * bytes_per_cluster;
+        if (from <= start && start + bytes_per_cluster <= to) {
+            continue;
+        }
+        // A gap can be the whole card, zeroed cluster by cluster with the filesystem locked.
+        if (signal_fatal_pending()) {
+            return -EINTR;
+        }
+        if (zero_cluster(fresh[k]) != 0) {
+            return -EIO;
+        }
+    }
+
+    // The new clusters end the chain before anything links to them.
+    int err = 0;
+    for (uint32_t i = 0; i < current_fs.num_fats && err == 0; i++) {
+        uint32_t lba = current_fs.fat_lba_start + i * current_fs.sectors_per_fat + sector;
+        err = meta_read(fat, lba, 1);
+        if (err == 0) {
+            for (uint32_t k = 0; k < n; k++) {
+                fat[fresh[k] % 128] = k + 1 < n ? fresh[k + 1] : FAT32_CLUSTER_EOC;
+            }
+            if (tail / 128 == sector) {
+                fat[tail % 128] = first;
+            }
+            err = disk_write(fat, lba, 1);
+        }
+    }
+    if (err == 0 && tail / 128 != sector) {
+        err = set_fat_entry(tail, first);
+    }
+    if (err != 0) {
+        // Free only once nothing links to them: a lost cluster is harmless, a shared one is not.
+        if (set_fat_entry(tail, FAT32_CLUSTER_EOC) == 0) {
+            fat32_free_cluster_chain(first);
+        }
+        return -EIO;
+    }
+    *last = fresh[n - 1];
+    return (int)n;
+}
+
+// Grows the file's chain for a write of bytes [from, to). Returns where the part of it that the
+// chain can hold ends, with the reason in *err if that is before to.
+static uint64_t chain_cover(struct vfs_vnode *node, uint64_t from, uint64_t to, int *err)
+{
+    uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
+    uint32_t need = (uint32_t)((to - 1) / bytes_per_cluster);
+    struct fat32_node *data = node_data(node);
+    uint32_t tail = node_cluster(node);
+    uint32_t at = 0;
+    if (data->cursor_cluster != 0 && data->cursor_index <= need) {
+        tail = data->cursor_cluster;
+        at = data->cursor_index;
+    }
+
+    *err = 0;
+    while (at < need) {
+        uint32_t next = get_next_cluster(tail);
+        if (next == FAT32_CLUSTER_IOERR) {
+            *err = -EIO;
+            break;
+        }
+        int added = 1;
+        if (next >= FAT32_CLUSTER_EOC_MIN) {
+            added = chain_append(tail, at + 1, need - at, from, to, &next);
+            if (added < 0) {
+                *err = added;
+                break;
+            }
+        }
+        tail = next;
+        at += (uint32_t)added;
+    }
+
+    uint64_t end = (uint64_t)(at + 1) * bytes_per_cluster;
+    return end < to ? end : to;
+}
+
+// Writes count of the file's sectors from its sector first on, in runs as long as the chain has.
+static int data_write(struct vfs_vnode *node, uint32_t first, uint32_t count, const uint8_t *src)
+{
+    uint32_t per_cluster = current_fs.sectors_per_cluster;
+    while (count > 0) {
+        uint32_t cluster;
+        int err = chain_seek(node, first / per_cluster, 0, &cluster);
+        if (err != 0) {
+            return err;
+        }
+        uint32_t lba = cluster_to_lba(cluster) + first % per_cluster;
+        uint32_t run = per_cluster - first % per_cluster;
+        while (run < count) {
+            uint32_t next = get_next_cluster(cluster);
+            if (next != cluster + 1 || !cluster_valid(next)) {
+                break;
+            }
+            cluster = next;
+            run += per_cluster;
+        }
+        run = run < count ? run : count;
+        if (disk_write(src, lba, run) != 0) {
+            return -EIO;
+        }
+        src += (size_t)run * 512;
+        first += run;
+        count -= run;
+    }
+    return 0;
+}
+
+// The file's cached page, pinned; read from the card if it is not cached, or, with whole set,
+// left for the caller to fill. NULL with the reason in *err.
+static void *page_for_write(struct vfs_vnode *node, size_t page_index, int whole, int *err)
+{
+    void *page = pagecache_get_page(node, page_index);
+    if (page) {
+        return page;
+    }
+    void *fresh = pmm_alloc_pages_nozero(1);
+    if (!fresh) {
+        *err = -ENOMEM;
+        return NULL;
+    }
+    *err = whole ? 0 : fat32_read_page(node, page_index, fresh);
+    if (*err == 0) {
+        *err = pagecache_add_page(node, page_index, fresh); // add_page pins it
+    }
+    if (*err != 0) {
+        pmm_free_pages(fresh);
+        return NULL;
+    }
+    return fresh;
+}
+
+// The most data one request carries.
+#define WRITE_SPAN (64U * 1024)
+
+/*
+ * write_span - Writes the start of src's n bytes at offset, which the file's chain already holds.
+ *
+ * Takes as many whole pages as one request carries, or else one part of a page. They go through
+ * the page cache, but never dirty, so a sync finds no page to write late. Returns how many bytes
+ * landed, or a negative errno with the pages dropped, so the next read comes from the card.
+ */
+static int write_span(struct vfs_vnode *node, uint32_t offset, const uint8_t *src, size_t n)
+{
+    size_t page_index = offset / PAGE_SIZE;
+    uint32_t in_page = offset % PAGE_SIZE;
+    // The card's driver reads whole words.
+    int direct = in_page == 0 && n >= PAGE_SIZE && ((uintptr_t)src & 7) == 0;
+    uint32_t want = PAGE_SIZE - in_page;
+    if (direct) {
+        want = (uint32_t)(n < WRITE_SPAN ? n / PAGE_SIZE * PAGE_SIZE : WRITE_SPAN);
+    } else if (want > n) {
+        want = (uint32_t)n;
+    }
+
+    int err = 0;
+    uint32_t span = 0;
+    uint8_t *page = NULL;
+    while (span < want) {
+        uint32_t take = want - span < PAGE_SIZE ? want - span : PAGE_SIZE;
+        page = page_for_write(node, page_index + span / PAGE_SIZE, take == PAGE_SIZE, &err);
+        if (!page) {
+            break;
+        }
+        memcpy(page + in_page, src + span, take);
+        span += take;
+    }
+    if (span == 0) {
+        return err;
+    }
+
+    if (direct) {
+        err = data_write(node, offset / 512, span / 512, src);
+    } else {
+        // The sectors it touches, with the bytes around it that the page holds.
+        uint32_t first = in_page / 512;
+        uint32_t end = (in_page + span + 511) / 512;
+        err = data_write(node, (uint32_t)(page_index * PAGE_SECTORS) + first, end - first,
+                         page + first * 512);
+    }
+    for (uint32_t b = 0; b < span; b += PAGE_SIZE) {
+        pagecache_put_page(node, page_index + b / PAGE_SIZE);
+        if (err != 0) {
+            pagecache_drop_page(node, page_index + b / PAGE_SIZE);
+        }
+    }
+    return err != 0 ? err : (int)span;
 }
 
 // user says that buffer is user memory.
@@ -1055,70 +1311,18 @@ static int fat32_vfs_write(struct vfs_file *file, const void *buffer, size_t siz
 
     uint32_t offset = (uint32_t)*pos;
     uint32_t bytes_written = 0;
-    const uint8_t *in_buf = (const uint8_t *)buffer;
-    int err = 0;
-
-    while (bytes_written < size) {
-        size_t current_offset = offset + bytes_written;
-        size_t page_index = current_offset / PAGE_SIZE;
-        size_t offset_in_page = current_offset % PAGE_SIZE;
-
-        size_t to_copy = PAGE_SIZE - offset_in_page;
-        if (to_copy > size - bytes_written) {
-            to_copy = size - bytes_written;
-        }
-
-        void *page_data = pagecache_get_page(file->node, page_index);
-        if (!page_data) {
-            void *fresh = pmm_alloc_pages_nozero(1);
-            if (!fresh) {
-                err = -ENOMEM;
-                break;
-            }
-
-            // The bytes around the write go back to disk with it.
-            int rerr = fat32_read_page(file->node, page_index, fresh);
-            if (rerr != 0) {
-                pmm_free_pages(fresh);
-                err = rerr;
-                break;
-            }
-
-            if (pagecache_add_page(file->node, page_index, fresh) == 0) {
-                page_data = fresh; // add_page pinned it
-            } else {
-                pmm_free_pages(fresh);
-                page_data = pagecache_get_page(file->node, page_index);
-                if (!page_data) {
-                    err = -ENOMEM;
-                    break;
-                }
-            }
-        }
-
-        memcpy((uint8_t *)page_data + offset_in_page, in_buf + bytes_written, to_copy);
-
-        // Written through at once and never marked dirty, so a sync finds no page to write late.
-        size_t page_end = offset_in_page + to_copy;
-        size_t valid_in_page = page_end;
-        if ((page_index + 1) * PAGE_SIZE <= (size_t)file->node->file_size) {
-            valid_in_page = PAGE_SIZE;
-        }
-
-        /* A short count means the volume filled or a sector failed part-way
-         * through the page. The caller is told those bytes did not land, so
-         * the page is dropped and the next read comes from the disk. */
-        int write_result = fat32_write_page(file->node, page_index, page_data, valid_in_page);
-        if (write_result < 0 || (size_t)write_result < valid_in_page) {
-            pagecache_put_page(file->node, page_index);
-            pagecache_drop_page(file->node, page_index);
-            err = write_result < 0 ? write_result : -ENOSPC;
+    int err;
+    // On a card that fills up, what fits is written.
+    uint64_t end_held = chain_cover(file->node, offset, (uint64_t)offset + size, &err);
+    size_t fits = end_held > offset ? (size_t)(end_held - offset) : 0;
+    while (bytes_written < fits) {
+        int n = write_span(file->node, offset + bytes_written,
+                           (const uint8_t *)buffer + bytes_written, fits - bytes_written);
+        if (n < 0) {
+            err = n;
             break;
         }
-
-        pagecache_put_page(file->node, page_index);
-
-        bytes_written += to_copy;
+        bytes_written += (uint32_t)n;
     }
 
     if (bytes_written == 0) {
@@ -1677,13 +1881,34 @@ static int fat32_write_dir_entries(uint32_t dir_cluster, const char *filename,
 
 static int fat32_free_cluster_chain(uint32_t start_cluster)
 {
+    uint32_t fat[128];
+    uint32_t freed[128];
     uint32_t current = start_cluster;
     while (cluster_valid(current)) {
-        uint32_t next = get_next_cluster(current);
-        if (set_fat_entry(current, 0) != 0) {
+        // All of the chain that one FAT sector holds goes in a single write per copy.
+        uint32_t sector = current / 128;
+        if (meta_read(fat, current_fs.fat_lba_start + sector, 1) != 0) {
             return -EIO;
         }
-        current = next;
+        uint32_t n = 0;
+        while (n < 128 && cluster_valid(current) && current / 128 == sector) {
+            uint32_t at = current % 128;
+            freed[n++] = at;
+            current = fat[at] & FAT32_CLUSTER_MASK;
+            fat[at] = 0;
+        }
+        for (uint32_t i = 0; i < current_fs.num_fats; i++) {
+            uint32_t lba = current_fs.fat_lba_start + i * current_fs.sectors_per_fat + sector;
+            if (meta_read(fat, lba, 1) != 0) {
+                return -EIO;
+            }
+            for (uint32_t k = 0; k < n; k++) {
+                fat[freed[k]] = 0;
+            }
+            if (disk_write(fat, lba, 1) != 0) {
+                return -EIO;
+            }
+        }
     }
     return 0;
 }
@@ -1828,11 +2053,6 @@ static int fat32_dir_walk(uint32_t parent_cluster, int grow_chain, fat32_dir_wal
             next = extend_cluster_chain(cluster);
             if (next == 0) {
                 return -ENOMEM;
-            }
-            // This walk only grows directories, and the entries below are read
-            // straight out of the new cluster.
-            if (zero_cluster(next) != 0) {
-                return -EIO;
             }
         }
         cluster = next;
@@ -2638,12 +2858,7 @@ static int fat32_truncate(struct vfs_vnode *node, vfs_off_t length)
 
     if (new_tail) {
         set_fat_entry(new_tail, FAT32_CLUSTER_EOC);
-        // What the cut left in the last kept cluster would read back once the file grows.
-        uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
-        uint32_t from = length == 0 ? 0 : (uint32_t)((length - 1) % bytes_per_cluster) + 1;
-        if (from < bytes_per_cluster) {
-            zero_cluster_from(new_tail, from);
-        }
+        zero_past_end(new_tail, length);
     }
     if (doomed) {
         fat32_free_cluster_chain(doomed);

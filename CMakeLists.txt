@@ -13,11 +13,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Kernel Configuration (Kconfig-lite)
 option(CONFIG_SMP      "Enable symmetric multiprocessing (multi-core)" ON)
-option(CONFIG_LOCKDEP  "Enable lock dependency validator (debug)" ON)
+option(CONFIG_TESTS    "Build in-kernel test suites and run them at boot" OFF)
+# On in test builds only: it costs every lock on every core.
+option(CONFIG_LOCKDEP  "Enable lock dependency validator (debug)" ${CONFIG_TESTS})
 # With watchdog=on on the boot command line a panic resets the board: at once when
 # this is OFF, and after 10 s without a key press when it is ON.
 option(CONFIG_KDB_ON_PANIC "Drop into the interactive debugger on a kernel panic (blocks on UART input)" ON)
-option(CONFIG_TESTS    "Build in-kernel test suites and run them at boot" OFF)
 option(CONFIG_UBSAN    "Panic on undefined behaviour in the kernel (-fsanitize=undefined)" OFF)
 set(CONFIG_CRASH_TEST "" CACHE STRING "Deliberate boot-time crash trigger: empty (none), stack, ubsan, heap, watchdog")
 set_property(CACHE CONFIG_CRASH_TEST PROPERTY STRINGS "" stack ubsan heap watchdog)

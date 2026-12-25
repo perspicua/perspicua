@@ -142,6 +142,9 @@ uint32_t fat32_test_chain_length(const struct vfs_file *file);
 // Where the next free-cluster search starts, so a test can make a freed chain the next one used.
 void fat32_test_set_alloc_hint(uint32_t cluster);
 
+// Makes the volume end after its nth free cluster, as if the rest were in use; 0 undoes that.
+void fat32_test_leave_free(uint32_t n);
+
 /*
  * Test hook for BPB validation, so crafted geometries can be checked without
  * a device backing them.

@@ -1124,6 +1124,23 @@ static void test_kill_across_groups(void)
     CHECK(sibling_ends(job, -job));
 }
 
+// A short sleep is rounded up to the clock's next millisecond once, not once per layer.
+static void test_short_sleep(void)
+{
+    // The best of many: a busy host only ever makes a sleep longer.
+    long best = 1000000000;
+    for (int i = 0; i < 200; i++) {
+        struct timespec from, to, ms = {0, 1000000};
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        nanosleep(&ms, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &to);
+        long took = (to.tv_sec - from.tv_sec) * 1000000000 + to.tv_nsec - from.tv_nsec;
+        best = took < best ? took : best;
+    }
+    CHECK(best >= 1000000);
+    CHECK(best <= 2500000);
+}
+
 // Leads a group that keeps forking children which outlive a missed signal, until killed.
 static void fork_until_killed(void)
 {
@@ -1200,7 +1217,7 @@ static void test_kill_during_gap_write(void)
     int pid = fork();
     if (pid == 0) {
         int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
-        pwrite(fd, "x", 1, 8 * 1024 * 1024);
+        pwrite(fd, "x", 1, 16 * 1024 * 1024);
         _exit(0);
     }
     usleep(200 * 1000);
@@ -1210,7 +1227,7 @@ static void test_kill_during_gap_write(void)
     int st = -1;
     CHECK(waitpid(pid, &st, 0) == pid && st == 128 + SIGKILL);
     clock_gettime(CLOCK_MONOTONIC, &to);
-    CHECK((to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000 < 2500);
+    CHECK((to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000 < 2000);
     unlink(path);
 }
 
@@ -1354,6 +1371,7 @@ int main(void)
     test_procfs_pid_files();
     test_wait_and_kill();
     test_kill_across_groups();
+    test_short_sleep();
     test_group_signal_during_fork();
     test_kill_during_gap_write();
     test_forged_sigreturn();

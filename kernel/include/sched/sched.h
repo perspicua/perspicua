@@ -158,7 +158,8 @@ void sched_task_put(struct task *t);
 unsigned long sched_deadline(unsigned long ms);
 
 void sched_sleep_ms(unsigned long ms);
-unsigned long sched_sleep_ms_interruptible(unsigned long ms);
+// Until deadline, from sched_deadline, or an earlier signal or wakeup.
+void sched_sleep_until_interruptible(unsigned long deadline);
 void sched_schedule(void);
 void sched_unblock(struct task *t);
 void sched_continue(struct task *t);

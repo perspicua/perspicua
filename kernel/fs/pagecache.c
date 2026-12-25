@@ -29,7 +29,7 @@
 #include "mm/slab.h"
 #include "core/lock.h"
 
-#define PAGECACHE_HASH_SIZE 256
+#define PAGECACHE_HASH_SIZE 2048
 
 struct page_cache_entry {
     // Who owns the page. For a file page, vnode is the one that added it and is used to

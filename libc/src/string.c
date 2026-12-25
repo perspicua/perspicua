@@ -243,6 +243,21 @@ int memcmp(const void *ptr1, const void *ptr2, size_t num)
 
 typedef uint64_t __attribute__((may_alias, aligned(1))) word_t;
 
+// Moves 64 bytes. All are loaded before any is stored, so the two may overlap.
+static inline void move_block(word_t *to, const word_t *from)
+{
+    uint64_t a = from[0], b = from[1], c = from[2], d = from[3];
+    uint64_t e = from[4], f = from[5], g = from[6], h = from[7];
+    to[0] = a;
+    to[1] = b;
+    to[2] = c;
+    to[3] = d;
+    to[4] = e;
+    to[5] = f;
+    to[6] = g;
+    to[7] = h;
+}
+
 void *memset(void *dest, int val, size_t num)
 {
     unsigned char *d8 = (unsigned char *)dest;
@@ -257,6 +272,16 @@ void *memset(void *dest, int val, size_t num)
                    | ((uint64_t)v8 << 32) | ((uint64_t)v8 << 40) | ((uint64_t)v8 << 48)
                    | ((uint64_t)v8 << 56);
     word_t *d64 = (word_t *)d8;
+    for (; num >= 64; num -= 64, d64 += 8) {
+        d64[0] = v64;
+        d64[1] = v64;
+        d64[2] = v64;
+        d64[3] = v64;
+        d64[4] = v64;
+        d64[5] = v64;
+        d64[6] = v64;
+        d64[7] = v64;
+    }
     while (num >= 8) {
         *d64++ = v64;
         num -= 8;
@@ -278,6 +303,9 @@ void *memcpy(void *dest, const void *src, size_t count)
     word_t *d64 = (word_t *)d8;
     const word_t *s64 = (const word_t *)s8;
 
+    for (; count >= 64; count -= 64, d64 += 8, s64 += 8) {
+        move_block(d64, s64);
+    }
     while (count >= 8) {
         *d64++ = *s64++;
         count -= 8;
@@ -300,6 +328,9 @@ void *memmove(void *dest, const void *src, size_t count)
     if (d8 < s8) {
         word_t *d64 = (word_t *)d8;
         const word_t *s64 = (const word_t *)s8;
+        for (; count >= 64; count -= 64, d64 += 8, s64 += 8) {
+            move_block(d64, s64);
+        }
         while (count >= 8) {
             *d64++ = *s64++;
             count -= 8;
@@ -314,6 +345,11 @@ void *memmove(void *dest, const void *src, size_t count)
         s8 += count;
         word_t *d64 = (word_t *)d8;
         const word_t *s64 = (const word_t *)s8;
+        for (; count >= 64; count -= 64) {
+            d64 -= 8;
+            s64 -= 8;
+            move_block(d64, s64);
+        }
         while (count >= 8) {
             *--d64 = *--s64;
             count -= 8;

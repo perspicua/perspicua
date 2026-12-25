@@ -307,6 +307,9 @@ static void run_in_shell(Command *cmd)
         g_last_status = 1;
     } else if (cmd->argc == 0) {
         g_last_status = 0;
+    } else if (is_output_builtin(cmd->argv[0])) {
+        run_output_builtin(cmd);
+        g_last_status = fflush(stdout) == 0 ? 0 : 1;
     } else {
         run_parent_builtin(cmd);
     }
@@ -363,7 +366,10 @@ static void execute_pipeline(char *pipe_string, int background)
         }
     }
 
-    if (num_cmds == 1 && !background && is_parent_builtin(cmds[0].argv[0])) {
+    // One that prints to a file still forks: a failed write would stay in the shell's stdout.
+    if (num_cmds == 1 && !background
+        && (is_parent_builtin(cmds[0].argv[0])
+            || (is_output_builtin(cmds[0].argv[0]) && cmds[0].nredirs == 0))) {
         run_in_shell(&cmds[0]);
         return;
     }

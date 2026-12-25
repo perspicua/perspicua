@@ -11,6 +11,11 @@
 
 static int reverse, numeric;
 
+struct line {
+    const char *text;
+    long number; // with -n, what it starts with
+};
+
 static char *text;
 static size_t text_len, text_cap;
 
@@ -65,16 +70,11 @@ static long leading_number(const char *s)
 
 static int compare(const void *a, const void *b)
 {
-    const char *x = *(const char *const *)a;
-    const char *y = *(const char *const *)b;
-    int c = 0;
-    if (numeric) {
-        long nx = leading_number(x);
-        long ny = leading_number(y);
-        c = nx < ny ? -1 : nx > ny;
-    }
+    const struct line *x = a;
+    const struct line *y = b;
+    int c = x->number < y->number ? -1 : x->number > y->number;
     if (c == 0) {
-        c = strcmp(x, y);
+        c = strcmp(x->text, y->text);
     }
     return reverse ? -c : c;
 }
@@ -112,7 +112,7 @@ int main(int argc, char **argv)
     for (size_t k = 0; k < text_len; k++) {
         count += text[k] == '\n';
     }
-    char **lines = malloc((count ? count : 1) * sizeof(char *));
+    struct line *lines = malloc((count ? count : 1) * sizeof(*lines));
     if (!lines) {
         fprintf(stderr, "sort: out of memory\n");
         return 1;
@@ -123,14 +123,14 @@ int main(int argc, char **argv)
     for (size_t k = 0; k < text_len; k++) {
         if (text[k] == '\n') {
             text[k] = '\0';
-            lines[n++] = start;
+            lines[n++] = (struct line){start, numeric ? leading_number(start) : 0};
             start = text + k + 1;
         }
     }
 
-    qsort(lines, n, sizeof(char *), compare);
+    qsort(lines, n, sizeof(*lines), compare);
     for (size_t k = 0; k < n; k++) {
-        printf("%s\n", lines[k]);
+        puts(lines[k].text);
     }
     return 0;
 }

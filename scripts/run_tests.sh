@@ -66,12 +66,12 @@ KERNEL_SUITES=(
     "MMU Dynamic Mapping:46"
     "MMU Per-Process Page Tables:86"
     "VFS:202"
-    "FAT32:225"
+    "FAT32:237"
     "FAT32 Corrupt Media:15"
-    "Pipe:45"
+    "Pipe:47"
     "Procfs:36"
     "Devices:47"
-    "Mutex:27"
+    "Mutex:29"
     "Semaphore:34"
     "Completion:39"
     "RWSEM:17"
@@ -88,7 +88,7 @@ KERNEL_SUITES=(
     "RWSEM-MultiTask:48"
     "Spinlock-MultiTask:3"
     "Per-CPU:6"
-    "TTY:16"
+    "TTY:21"
     "Kernel Timers:23"
     "Kernel Threads:17"
     "Hung Task:14"
@@ -110,11 +110,11 @@ LOCKDEP_MARKER="lockdep: initialized kernel lock dependency validator"
 USER_SUITES=(
     "test_restart:20"
     "test_tools:137"
-    "test_libc:458"
-    "test_syscall:240"
+    "test_libc:461"
+    "test_syscall:248"
     "test_fcntl:13"
     "test_stop_cont:39"
-    "test_sh:40"
+    "test_sh:50"
     "stress -s 1:1290"
 )
 
@@ -246,6 +246,12 @@ if [ "$suites_finished" -eq 1 ]; then
     printf '\032' >&3
     printf 'echo JC-CTRLZ\n' >&3
     wait_briefly '^JC-CTRLZ$' 10 || job_control_failures+=("Ctrl-Z at the prompt stopped the shell")
+
+    # Ctrl-C drops the line being typed, so what follows it is a command of its own.
+    printf 'echo JC-DROPPED' >&3
+    sleep 0.3
+    printf '\003echo JC-CTRLC-$?\n' >&3
+    wait_briefly '^JC-CTRLC-130$' 10 || job_control_failures+=("Ctrl-C at the prompt kept the typed line")
 
     # A terminal's size report that lands at the prompt is read whole and dropped, not typed.
     printf '\033[24;80Recho LE-CPR\n' >&3

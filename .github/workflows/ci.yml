@@ -95,7 +95,7 @@ jobs:
         include:
           - { name: RelWithDebInfo, type: RelWithDebInfo, args: "" }
           - { name: Release, type: Release, args: "" }
-          - { name: lockdep-off, type: RelWithDebInfo, args: "-DCONFIG_LOCKDEP=OFF" }
+          - { name: lockdep-on, type: RelWithDebInfo, args: "-DCONFIG_LOCKDEP=ON" }
 
     steps:
       - name: Install dependencies

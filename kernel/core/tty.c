@@ -306,10 +306,7 @@ int tty_write(struct tty *tty, const char *buf, size_t count)
     tty_pump_tx(tty);
     spin_unlock_irqrestore(&tty->lock, flags);
 
-    // A glyph at a time, after tty->lock is dropped, so no lock is held across the whole write.
-    for (size_t i = 0; i < queued; i++) {
-        fb_console_putc(buf[i]);
-    }
+    fb_console_write(buf, queued);
 
     return queued ? (int)queued : err;
 }

@@ -269,11 +269,11 @@ static int sign(int v)
 static void test_memory(void)
 {
     for (int i = 0; i < 100000; i++) {
-        unsigned char a[96], b[96];
+        unsigned char a[400], b[400];
         for (size_t k = 0; k < sizeof(a); k++) {
             a[k] = b[k] = (unsigned char)rnd();
         }
-        size_t dst = pick(16), src = pick(48), n = pick(40);
+        size_t dst = pick(16), src = pick(48), n = pick(i % 4 ? 40 : 300);
 
         memmove(a + dst, a + src, n);
         p_memmove(b + dst, b + src, n);
@@ -284,11 +284,11 @@ static void test_memory(void)
             mismatch("memmove", detail);
         }
 
-        unsigned char c[96], d[96];
+        unsigned char c[400], d[400];
         for (size_t k = 0; k < sizeof(c); k++) {
             c[k] = d[k] = (unsigned char)rnd();
         }
-        unsigned char from[96];
+        unsigned char from[400];
         for (size_t k = 0; k < sizeof(from); k++) {
             from[k] = (unsigned char)rnd();
         }

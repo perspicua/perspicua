@@ -35,7 +35,11 @@ char *sh_strdup(const char *s);
 char *sh_strndup(const char *s, size_t len);
 
 // edit.c
-#define KEY_EOF (-1) // end of input, or a read error that will not go away
+#define KEY_EOF  (-1) // end of input, or a read error that will not go away
+#define KEY_INTR (-2) // Ctrl-C
+
+// Catches Ctrl-C, which abandons the line being typed.
+void handle_sigint(int sig);
 int read_key(void);
 int sh_read_line(char *buf, size_t size);
 void add_to_history(const char *line);
