@@ -91,6 +91,9 @@ int main(void)
     EXPECT("echo nosuchlevel > /proc/loglevel; echo $?", "write error\n1\n", 0);
     EXPECT("cat < /bin/sh.elf > /proc/loglevel || echo failed", "write error\nfailed\n", 0);
 
+    EXPECT("echo hi > /bin; echo $?", "sh: /bin: Is a directory\n1\n", 0);
+    EXPECT("echo hi >> /proc; echo $?", "sh: /proc: Is a directory\n1\n", 0);
+
     // 127 for a command that is not there, 126 for one that is and will not run.
     EXPECT("echo hi > " SCRATCH "; " SCRATCH "; echo $?",
            "sh: " SCRATCH ": Exec format error\n126\n", 0);

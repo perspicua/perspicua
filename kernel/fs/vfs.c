@@ -967,6 +967,12 @@ struct vfs_file *vfs_open_file(const char *path, int flags, uint32_t pid, int *e
         }
     }
 
+    if (node->type == VFS_VNODE_TYPE_DIR && (flags & O_ACCMODE) != O_RDONLY) {
+        vfs_vnode_put(node);
+        *err = -EISDIR;
+        return NULL;
+    }
+
     if ((flags & O_TRUNC) && node->type == VFS_VNODE_TYPE_REGULAR
         && ((flags & O_ACCMODE) != O_RDONLY)) {
         int tres = vfs_vnode_truncate(node, 0);
