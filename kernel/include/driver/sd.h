@@ -16,4 +16,9 @@ unsigned int sd_get_irq(void);
  */
 int sd_handle_irq(void);
 
+#ifdef CONFIG_TESTS
+// Makes the next transfers report a bus error, whatever they moved.
+void sd_test_fail_next(int transfers);
+#endif
+
 #endif // PERSPICUA_DRIVER_SD_H

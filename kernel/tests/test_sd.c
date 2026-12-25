@@ -3,6 +3,7 @@
 
 #include "test.h"
 #include "driver/block.h"
+#include "driver/sd.h"
 #include "string.h"
 #include "uapi/fcntl.h"
 #include "sched/sched.h"
@@ -228,6 +229,20 @@ void test_sd(void)
         TEST_ASSERT("shared offset: no block is read twice", setup && shared_dupes == 0);
         TEST_ASSERT("shared offset: every block is read", setup && all);
         TEST_ASSERT("shared offset: blocks put back", restored);
+    }
+
+    // A bus error is tried again, up to three times in all.
+    {
+        size_t last = dev->block_count - 1;
+        sd_test_fail_next(2);
+        TEST_ASSERT_EQ("a read survives two bus errors", block_read(dev, buf2, 0, 1), 0);
+        TEST_ASSERT("with the right bytes", memcmp(buf, buf2, 512) == 0);
+        sd_test_fail_next(2);
+        TEST_ASSERT_EQ("so does a write", block_write(dev, orig, last, 1), 0);
+        sd_test_fail_next(3);
+        TEST_ASSERT_EQ("three in a row fail the request", block_read(dev, buf2, 0, 1), -EIO);
+        sd_test_fail_next(0);
+        TEST_ASSERT_EQ("and the next one works", block_read(dev, buf2, 0, 1), 0);
     }
 
     // The block layer refuses any request that leaves the device, before the driver sees it.
