@@ -1141,6 +1141,45 @@ static void test_short_sleep(void)
     CHECK(best <= 2500000);
 }
 
+static long ms_since(const struct timespec *from)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - from->tv_sec) * 1000 + (now.tv_nsec - from->tv_nsec) / 1000000;
+}
+
+static int fork_big_mmap(void)
+{
+    int pid = fork();
+    if (pid == 0) {
+        void *p =
+            mmap(NULL, 256UL << 20, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        _exit(p == MAP_FAILED);
+    }
+    return pid;
+}
+
+// SIGKILL does not wait for a large mapping to be zeroed.
+static void test_kill_during_mmap(void)
+{
+    struct timespec from;
+    int status = -1;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    waitpid(fork_big_mmap(), &status, 0);
+    long whole = ms_since(&from);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    int pid = fork_big_mmap();
+    usleep(10 * 1000);
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+    long killed = ms_since(&from);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGKILL);
+    printf("mmap of 256 MB: %ld ms, gone %ld ms after a kill\n", whole, killed);
+    CHECK(killed < whole * 7 / 10);
+}
+
 // Leads a group that keeps forking children which outlive a missed signal, until killed.
 static void fork_until_killed(void)
 {
@@ -1374,6 +1413,7 @@ int main(void)
     test_short_sleep();
     test_group_signal_during_fork();
     test_kill_during_gap_write();
+    test_kill_during_mmap();
     test_forged_sigreturn();
 
     return utest_summary("test_syscall");
