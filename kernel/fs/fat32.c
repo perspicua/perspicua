@@ -843,7 +843,8 @@ static int fat32_ensure_start_cluster(struct vfs_vnode *node)
 /*
  * fat32_write_page - Writes a 4KB page to the file's data clusters.
  *
- * Allocates new clusters as needed to accommodate the write position.
+ * Allocates new clusters as needed to accommodate the write position. The whole page is valid
+ * memory, zero past the end of the file, so the last sector is written whole.
  */
 static int fat32_write_page(struct vfs_vnode *node, size_t page_index, void *page_buffer,
                             size_t valid_bytes)
@@ -862,35 +863,19 @@ static int fat32_write_page(struct vfs_vnode *node, size_t page_index, void *pag
         return err;
     }
 
-    uint32_t full = valid_bytes / 512;
-    uint32_t tail = valid_bytes % 512;
     struct sector_run runs[PAGE_SECTORS];
-    int n = page_runs(cluster, (start_offset % bytes_per_cluster) / 512, full + (tail ? 1 : 0), 1,
-                      runs);
+    int n = page_runs(cluster, (start_offset % bytes_per_cluster) / 512, (valid_bytes + 511) / 512,
+                      1, runs);
     if (n < 0) {
         return n;
     }
 
     const uint8_t *src = page_buffer;
     for (int i = 0; i < n; i++) {
-        // Only the page's last sector can be partial, and it keeps the disk's bytes past valid_bytes.
-        uint32_t whole = (tail && i == n - 1) ? runs[i].count - 1 : runs[i].count;
-        if (whole && disk_write(src, runs[i].lba, whole) != 0) {
+        if (disk_write(src, runs[i].lba, runs[i].count) != 0) {
             return -EIO;
         }
-        src += whole * 512;
-
-        if (whole < runs[i].count) {
-            uint8_t sector[512];
-            uint32_t lba = runs[i].lba + whole;
-            if (data_read(sector, lba, 1) != 0) {
-                memset(sector, 0, sizeof(sector));
-            }
-            memcpy(sector, src, tail);
-            if (disk_write(sector, lba, 1) != 0) {
-                return -EIO;
-            }
-        }
+        src += runs[i].count * 512;
     }
 
     return (int)valid_bytes;

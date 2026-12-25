@@ -1118,6 +1118,23 @@ void test_fat32(void)
         TEST_ASSERT_EQ("a failed append never shares a cluster with a later file", shared, 0);
     }
 
+    // a write into part of a sector keeps the rest of it, whichever request fails
+    {
+        const char *path = "/tfailrmw.tmp";
+        int lost = 0;
+        unsigned long left = 0;
+        for (unsigned long nth = 1; nth <= 20 && left == 0; nth++) {
+            fill_file(path, 'a', 400, O_TRUNC);
+            block_test_fail_nth(nth);
+            fill_file(path, 'a', 10, 0);
+            left = block_test_fail_nth(0);
+            lost += !all_bytes(path, 'a', 400);
+        }
+        TEST_ASSERT("setup: the sweep covered the whole write", left != 0);
+        TEST_ASSERT_EQ("a failed request never zeroes the bytes around a write", lost, 0);
+        vfs_unlink(path);
+    }
+
     // two empty files have no cluster to tell them apart by
     {
         struct stat st;
