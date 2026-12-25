@@ -149,8 +149,52 @@ static void csi_dispatch(char final)
     }
 }
 
+// The character being received: its code so far, and the bytes still to come.
+static uint32_t utf8_code;
+static int utf8_left;
+
+static void put_cell(char c)
+{
+    cells[cursor_row][cursor_col] = c;
+    row_dirty[cursor_row] = 1;
+    if (++cursor_col == cols) {
+        next_line();
+    }
+}
+
+// The font is ASCII only: lines and arrows get a lookalike, everything else a blank.
+static char glyph_for(uint32_t code)
+{
+    switch (code) {
+        case 0x00B7:
+            return '.';
+        case 0x2190:
+            return '<';
+        case 0x2191:
+            return '^';
+        case 0x2192:
+            return '>';
+        case 0x2193:
+            return 'v';
+        case 0x2500:
+        case 0x2501:
+        case 0x2550:
+            return '-';
+        case 0x2502:
+        case 0x2503:
+        case 0x2551:
+            return '|';
+        default:
+            return code > 0x2500 && code < 0x2580 ? '+' : ' ';
+    }
+}
+
 static void put_char(char c)
 {
+    if (utf8_left > 0 && (c & 0xC0) != 0x80) {
+        utf8_left = 0;
+        put_cell(' ');
+    }
     if (ansi_state == 0) {
         if (c == '\033') {
             ansi_state = 1;
@@ -163,12 +207,15 @@ static void put_char(char c)
                 cursor_col--;
                 clear_cells(cursor_row, cursor_col, cursor_col + 1);
             }
-        } else if ((c & 0xC0) != 0x80) {
-            // The font has no glyph past ASCII, so a character of several bytes is one blank.
-            cells[cursor_row][cursor_col] = (unsigned char)c < 128 ? c : ' ';
-            row_dirty[cursor_row] = 1;
-            if (++cursor_col == cols) {
-                next_line();
+        } else if ((unsigned char)c < 0x80) {
+            put_cell(c);
+        } else if ((unsigned char)c >= 0xC0) {
+            utf8_left = (unsigned char)c >= 0xF0 ? 3 : (unsigned char)c >= 0xE0 ? 2 : 1;
+            utf8_code = (unsigned char)c & (0x3FU >> utf8_left);
+        } else if (utf8_left > 0) {
+            utf8_code = utf8_code << 6 | ((unsigned char)c & 0x3FU);
+            if (--utf8_left == 0) {
+                put_cell(glyph_for(utf8_code));
             }
         }
     } else if (ansi_state == 1) {
