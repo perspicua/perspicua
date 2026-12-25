@@ -1050,9 +1050,7 @@ static int fat32_vfs_write(struct vfs_file *file, const void *buffer, size_t siz
 
         memcpy((uint8_t *)page_data + offset_in_page, in_buf + bytes_written, to_copy);
 
-        pagecache_mark_dirty(file->node, page_index);
-
-        // Write through to disk immediately
+        // Written through at once and never marked dirty, so a sync finds no page to write late.
         size_t page_end = offset_in_page + to_copy;
         size_t valid_in_page = page_end;
         if ((page_index + 1) * PAGE_SIZE <= (size_t)file->node->file_size) {
@@ -1070,7 +1068,6 @@ static int fat32_vfs_write(struct vfs_file *file, const void *buffer, size_t siz
             break;
         }
 
-        pagecache_clear_dirty(file->node, page_index);
         pagecache_put_page(file->node, page_index);
 
         bytes_written += to_copy;
