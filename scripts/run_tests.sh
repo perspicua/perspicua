@@ -348,7 +348,6 @@ kill "$qemu_pid" 2>/dev/null
 wait "$qemu_pid" 2>/dev/null
 qemu_pid=""
 
-# The kernel keeps no FSInfo, so a wrong free-cluster summary is expected and anything else is not.
 card_report=""
 if command -v fsck.fat >/dev/null; then
     card_report="$(fsck.fat -n "$CARD" 2>&1)"
@@ -394,7 +393,7 @@ if grep -q "$PANIC_MARKER" "$LOG"; then
     status=1
 fi
 
-if printf '%s\n' "$card_report" | grep -qE 'Reclaimed|[Oo]rphan|[Cc]ross-linked|[Ll]ost'; then
+if printf '%s\n' "$card_report" | grep -qE 'Reclaimed|[Oo]rphan|[Cc]ross-linked|[Ll]ost|summary'; then
     echo "FAIL: the card image is inconsistent after the run"
     printf '%s\n' "$card_report" | sed 's/^/  /'
     status=1

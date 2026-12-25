@@ -1382,5 +1382,12 @@ void test_fat32(void)
         TEST_ASSERT_EQ("clean up", vfs_unlink("/tempty_b"), 0);
     }
 
+    // after everything above, failures included, the card's free count is what its FAT says
+    {
+        uint32_t recorded = 0, real = 0;
+        TEST_ASSERT_EQ("free count read", fat32_test_free_counts(&recorded, &real), 0);
+        TEST_ASSERT_EQ("the card records how many clusters are free", recorded, real);
+    }
+
     TEST_SUITE_END("FAT32");
 }

@@ -348,6 +348,73 @@ static uint32_t get_next_cluster(uint32_t cluster)
 }
 
 /*
+ * Where the search for a free cluster starts: past the last one found, so that filling a card
+ * does not scan again what is known to be full. Advisory: a wrong one costs a scan, no more.
+ */
+static uint32_t next_free_hint = 2;
+
+// The FSInfo sector as words: three signatures, the free count and the next-free hint.
+enum {
+    FSINFO_SIG1 = 0,
+    FSINFO_SIG2 = 121,
+    FSINFO_FREE = 122,
+    FSINFO_NEXT = 123,
+    FSINFO_SIG3 = 127
+};
+
+static int fsinfo_valid(const uint32_t sector[128])
+{
+    return sector[FSINFO_SIG1] == 0x41615252 && sector[FSINFO_SIG2] == 0x61417272
+           && sector[FSINFO_SIG3] == 0xAA550000;
+}
+
+// Counts clusters that the first FAT copy now shows as freed; negative for claimed.
+static void count_freed(int n)
+{
+    if (n == 0) {
+        return;
+    }
+    current_fs.fsinfo_behind = 1;
+    if (current_fs.free_clusters == FAT32_FREE_UNKNOWN) {
+        return;
+    }
+    int64_t now = (int64_t)current_fs.free_clusters + n;
+    // Below zero, the card's count was wrong to begin with.
+    current_fs.free_clusters = now >= 0 ? (uint32_t)now : FAT32_FREE_UNKNOWN;
+}
+
+// Writes the free count if it changed. A failure is retried at the next call.
+static void fsinfo_flush(void)
+{
+    uint32_t sector[128];
+    if (!current_fs.fsinfo_behind || current_fs.fsinfo_lba == 0
+        || meta_read(sector, current_fs.fsinfo_lba, 1) != 0) {
+        return;
+    }
+    sector[FSINFO_FREE] = current_fs.free_clusters;
+    sector[FSINFO_NEXT] = next_free_hint;
+    if (disk_write(sector, current_fs.fsinfo_lba, 1) == 0) {
+        current_fs.fsinfo_behind = 0;
+    }
+}
+
+// Ends an operation after which the card should be whole.
+static void unlock_flushed(void)
+{
+    fsinfo_flush();
+    kmutex_unlock(&fat32_lock);
+}
+
+// Sets one entry of a FAT sector in memory; returns how many clusters that frees, -1 for a claim.
+static int fat_set(uint32_t fat[128], uint32_t cluster, uint32_t value)
+{
+    uint32_t *entry = &fat[cluster % 128];
+    int was_free = (*entry & FAT32_CLUSTER_MASK) == 0;
+    *entry = value & FAT32_CLUSTER_MASK;
+    return (*entry == 0) - was_free;
+}
+
+/*
  * set_fat_entry - Writes a value to a FAT entry for a given cluster.
  *
  * Updates all FAT copies to maintain filesystem consistency.
@@ -360,7 +427,6 @@ static int set_fat_entry(uint32_t cluster, uint32_t value)
     }
 
     uint32_t fat_sector_offset = cluster / 128;
-    uint32_t fat_offset = cluster % 128;
     uint32_t fat_buffer[128];
 
     for (uint32_t i = 0; i < current_fs.num_fats; i++) {
@@ -371,28 +437,16 @@ static int set_fat_entry(uint32_t cluster, uint32_t value)
             return -EIO;
         }
 
-        fat_buffer[fat_offset] = value & FAT32_CLUSTER_MASK;
+        int freed = fat_set(fat_buffer, cluster, value);
 
         if (disk_write(fat_buffer, fat_sector, 1) != 0) {
             return -EIO;
         }
+        count_freed(i == 0 ? freed : 0);
     }
 
     return 0;
 }
-
-/*
- * Where the last search left off. Restarting from cluster 2 on every call
- * makes filling a disk quadratic: each allocation re-reads and re-scans every
- * FAT sector already known to be full. The hint is advisory -- a wrong value
- * costs a wasted scan, never a wrong answer -- so it needs no locking beyond
- * the fat32 mutex already held here, and nothing goes wrong if it is stale.
- *
- * FAT32 keeps the same hint on disk in the FSInfo sector; reading it at mount
- * would carry the benefit across boots. Writing it back is what makes that
- * safe, and that belongs with the rest of the FSInfo bookkeeping.
- */
-static uint32_t next_free_hint = 2;
 
 // Finds a free cluster without claiming it; 0 if none is left or the FAT cannot be read.
 static uint32_t find_free_cluster(void)
@@ -462,11 +516,11 @@ static int set_fat_entries(uint32_t a, uint32_t a_value, uint32_t b, uint32_t b_
         if (meta_read(fat_buffer, fat_sector, 1) != 0) {
             return -EIO;
         }
-        fat_buffer[a % 128] = a_value & FAT32_CLUSTER_MASK;
-        fat_buffer[b % 128] = b_value & FAT32_CLUSTER_MASK;
+        int freed = fat_set(fat_buffer, a, a_value) + fat_set(fat_buffer, b, b_value);
         if (disk_write(fat_buffer, fat_sector, 1) != 0) {
             return -EIO;
         }
+        count_freed(i == 0 ? freed : 0);
     }
     return 0;
 }
@@ -1024,13 +1078,15 @@ static int chain_append(uint32_t tail, uint32_t index, uint32_t count, uint64_t 
         uint32_t lba = current_fs.fat_lba_start + i * current_fs.sectors_per_fat + sector;
         err = meta_read(fat, lba, 1);
         if (err == 0) {
+            int freed = 0;
             for (uint32_t k = 0; k < n; k++) {
-                fat[fresh[k] % 128] = k + 1 < n ? fresh[k + 1] : FAT32_CLUSTER_EOC;
+                freed += fat_set(fat, fresh[k], k + 1 < n ? fresh[k + 1] : FAT32_CLUSTER_EOC);
             }
             if (tail / 128 == sector) {
-                fat[tail % 128] = first;
+                freed += fat_set(fat, tail, first);
             }
             err = disk_write(fat, lba, 1);
+            count_freed(i == 0 && err == 0 ? freed : 0);
         }
     }
     if (err == 0 && tail / 128 != sector) {
@@ -1902,12 +1958,14 @@ static int fat32_free_cluster_chain(uint32_t start_cluster)
             if (meta_read(fat, lba, 1) != 0) {
                 return -EIO;
             }
+            int count = 0;
             for (uint32_t k = 0; k < n; k++) {
-                fat[freed[k]] = 0;
+                count += fat_set(fat, freed[k], 0);
             }
             if (disk_write(fat, lba, 1) != 0) {
                 return -EIO;
             }
+            count_freed(i == 0 ? count : 0);
         }
     }
     return 0;
@@ -2785,7 +2843,7 @@ static int fat32_op_mkdir(struct vfs_vnode *parent, const char *name)
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_mkdir(parent, name);
-    kmutex_unlock(&fat32_lock);
+    unlock_flushed();
     return r;
 }
 
@@ -2793,7 +2851,7 @@ static int fat32_op_create(struct vfs_vnode *parent, const char *name)
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_create(parent, name);
-    kmutex_unlock(&fat32_lock);
+    unlock_flushed();
     return r;
 }
 
@@ -2801,7 +2859,7 @@ static int fat32_op_rmdir(struct vfs_vnode *parent, const char *name)
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_rmdir(parent, name);
-    kmutex_unlock(&fat32_lock);
+    unlock_flushed();
     return r;
 }
 
@@ -2809,7 +2867,7 @@ static int fat32_op_unlink(struct vfs_vnode *parent, const char *name)
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_unlink(parent, name);
-    kmutex_unlock(&fat32_lock);
+    unlock_flushed();
     return r;
 }
 
@@ -2819,7 +2877,7 @@ static int fat32_op_rename(struct vfs_vnode *old_parent, const char *old_name,
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_rename(old_parent, old_name, new_parent, new_name, stored);
-    kmutex_unlock(&fat32_lock);
+    unlock_flushed();
     return r;
 }
 
@@ -2882,7 +2940,7 @@ static int fat32_op_truncate(struct vfs_vnode *node, vfs_off_t length)
 {
     kmutex_lock(&fat32_lock);
     int r = fat32_truncate(node, length);
-    kmutex_unlock(&fat32_lock);
+    unlock_flushed();
     return r;
 }
 
@@ -2890,15 +2948,23 @@ static int fat32_op_fsync(struct vfs_vnode *node)
 {
     kmutex_lock(&fat32_lock);
     int r = node_data(node)->entry_behind ? fat32_update_dir_entry(node) : 0;
-    kmutex_unlock(&fat32_lock);
+    unlock_flushed();
     return r;
+}
+
+static int fat32_op_close(struct vfs_file *file)
+{
+    (void)file;
+    kmutex_lock(&fat32_lock);
+    unlock_flushed();
+    return 0;
 }
 
 static void fat32_op_release(struct vfs_vnode *node)
 {
     kmutex_lock(&fat32_lock);
     node_release(node);
-    kmutex_unlock(&fat32_lock);
+    unlock_flushed();
 }
 
 static struct vfs_vnode_ops fat32_vnode_ops = {
@@ -2906,6 +2972,7 @@ static struct vfs_vnode_ops fat32_vnode_ops = {
     .read_user = fat32_op_read_user,
     .write = fat32_op_write,
     .names_cached = 1,
+    .close = fat32_op_close,
     .release = fat32_op_release,
     .truncate = fat32_op_truncate,
     .stat = fat32_op_stat,
@@ -3073,6 +3140,19 @@ static int fat32_read_volume(struct block_device *dev, struct fat32_fs *out)
     }
 
     out->dev = dev;
+
+    // Advisory, so a volume without a usable one is mounted all the same.
+    out->free_clusters = FAT32_FREE_UNKNOWN;
+    uint32_t fsinfo[128];
+    if (bpb.fs_info_sector != 0 && bpb.fs_info_sector < bpb.reserved_sectors
+        && block_read(dev, fsinfo, partition_lba + bpb.fs_info_sector, 1) == 0
+        && fsinfo_valid(fsinfo)) {
+        out->fsinfo_lba = partition_lba + bpb.fs_info_sector;
+        out->next_free = fsinfo[FSINFO_NEXT];
+        if (fsinfo[FSINFO_FREE] < out->max_cluster) {
+            out->free_clusters = fsinfo[FSINFO_FREE];
+        }
+    }
     return 0;
 }
 
@@ -3097,6 +3177,23 @@ int fat32_test_dotdot(struct vfs_vnode *dir, uint32_t *out)
     }
     *out = ((uint32_t)sector[1].cluster_high << 16) | sector[1].cluster_low;
     return 0;
+}
+
+int fat32_test_free_counts(uint32_t *recorded, uint32_t *real)
+{
+    uint32_t sector[128];
+    kmutex_lock(&fat32_lock);
+    int err = meta_read(sector, current_fs.fsinfo_lba, 1);
+    *recorded = sector[FSINFO_FREE];
+    *real = 0;
+    for (uint32_t c = 2; c <= current_fs.max_cluster && err == 0; c++) {
+        if (c == 2 || c % 128 == 0) {
+            err = meta_read(sector, current_fs.fat_lba_start + c / 128, 1);
+        }
+        *real += (sector[c % 128] & FAT32_CLUSTER_MASK) == 0;
+    }
+    kmutex_unlock(&fat32_lock);
+    return err;
 }
 
 uint32_t fat32_test_cluster_bytes(void)
@@ -3179,6 +3276,7 @@ int fat32_init(const char *device_name)
 
     kmutex_lock(&fat32_lock);
     current_fs = fs;
+    next_free_hint = fs.next_free;
     kmutex_unlock(&fat32_lock);
 
     pr_info("fat32: partition at LBA %u, %u clusters of %u sectors\n", fs.partition_lba_start,
