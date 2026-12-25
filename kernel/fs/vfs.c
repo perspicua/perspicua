@@ -987,17 +987,6 @@ struct vfs_file *vfs_open_file(const char *path, int flags, uint32_t pid, int *e
         *err = -EISDIR;
         return NULL;
     }
-
-    if ((flags & O_TRUNC) && node->type == VFS_VNODE_TYPE_REGULAR
-        && ((flags & O_ACCMODE) != O_RDONLY)) {
-        int tres = vfs_vnode_truncate(node, 0);
-        if (tres != 0 && tres != -ENOTSUP) {
-            vfs_vnode_put(node);
-            *err = tres;
-            return NULL;
-        }
-    }
-
     struct vfs_file *new_file = vfs_file_alloc();
     if (!new_file) {
         vfs_vnode_put(node);
@@ -1010,35 +999,54 @@ struct vfs_file *vfs_open_file(const char *path, int flags, uint32_t pid, int *e
     return new_file;
 }
 
-int vfs_open_pid(const char *path, int flags, uint32_t pid)
+// Gives file the lowest free descriptor; with file NULL, only looks for one.
+static int fd_install(struct process *p, struct vfs_file *file, int flags)
 {
-    int error = 0;
-    struct vfs_file *new_file = vfs_open_file(path, flags, pid, &error);
-    if (!new_file) {
-        return error;
-    }
-    struct process *p = process_find(pid);
-    if (!p) {
-        vfs_file_put(new_file);
-        return -ESRCH;
-    }
-
-    int slot = -1;
-    unsigned long fdflags = spin_lock_irqsave(&p->fd_lock);
-    for (size_t i = 0; i < VFS_MAX_FDS; i++) {
+    int slot = -ENFILE;
+    unsigned long irq = spin_lock_irqsave(&p->fd_lock);
+    for (int i = 0; i < VFS_MAX_FDS && slot < 0; i++) {
         if (!p->fd_table[i]) {
-            p->fd_table[i] = new_file;
-            p->fd_flags[i] = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
-            slot = (int)i;
-            break;
+            slot = i;
         }
     }
-    spin_unlock_irqrestore(&p->fd_lock, fdflags);
+    if (slot >= 0 && file) {
+        p->fd_table[slot] = file;
+        p->fd_flags[slot] = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
+    }
+    spin_unlock_irqrestore(&p->fd_lock, irq);
+    return slot;
+}
 
-    if (slot == -1) {
-        // Releasing the file drops its vnode reference too.
-        vfs_file_put(new_file);
-        return -ENFILE;
+int vfs_open_pid(const char *path, int flags, uint32_t pid)
+{
+    struct process *p = process_find(pid);
+    if (!p) {
+        return -ESRCH;
+    }
+    // An open that is going to fail creates no file and empties none.
+    int slot = fd_install(p, NULL, 0);
+    if (slot < 0) {
+        return slot;
+    }
+
+    int error = 0;
+    struct vfs_file *file = vfs_open_file(path, flags, pid, &error);
+    if (!file) {
+        return error;
+    }
+
+    if ((flags & O_TRUNC) && file->node->type == VFS_VNODE_TYPE_REGULAR
+        && (flags & O_ACCMODE) != O_RDONLY) {
+        error = vfs_vnode_truncate(file->node, 0);
+        if (error != 0 && error != -ENOTSUP) {
+            vfs_file_put(file);
+            return error;
+        }
+    }
+
+    slot = fd_install(p, file, flags);
+    if (slot < 0) {
+        vfs_file_put(file);
     }
     return slot;
 }
