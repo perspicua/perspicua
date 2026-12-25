@@ -294,7 +294,7 @@ void test_elf(void)
         while (nheld < VFS_MAX_FDS && (fd = vfs_open("/", O_RDONLY)) >= 0) {
             held[nheld++] = fd;
         }
-        TEST_ASSERT("setup: the descriptor table is full", vfs_open("/", O_RDONLY) == -ENFILE);
+        TEST_ASSERT("setup: the descriptor table is full", vfs_open("/", O_RDONLY) == -EMFILE);
 
         unsigned long *pgd = mmu_create_user_pgd();
         uint64_t entry = 0;
