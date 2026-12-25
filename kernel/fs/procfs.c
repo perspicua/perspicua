@@ -434,6 +434,19 @@ static int procfs_pid_maps_read(struct vfs_file *file, void *buffer, size_t size
     return ret;
 }
 
+// What a live process is doing, by its task's state.
+static const char *task_state_name(const struct task *t)
+{
+    switch (t ? __atomic_load_n(&t->state, __ATOMIC_RELAXED) : SCHED_TASK_DEAD) {
+        case SCHED_TASK_BLOCKED:
+            return "blocked";
+        case SCHED_TASK_STOPPED:
+            return "stopped";
+        default:
+            return "running";
+    }
+}
+
 static int procfs_pid_status_read(struct vfs_file *file, void *buffer, size_t size,
                                   vfs_off_t *offset)
 {
@@ -449,7 +462,7 @@ static int procfs_pid_status_read(struct vfs_file *file, void *buffer, size_t si
     const char *state_str = "unknown";
     switch (p->state) {
         case PROCESS_STATE_RUNNING:
-            state_str = "running";
+            state_str = task_state_name(p->main_task);
             break;
         case PROCESS_STATE_ZOMBIE:
             state_str = "zombie";
