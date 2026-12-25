@@ -16,6 +16,7 @@
 #ifdef __KERNEL__
     #include "arch/cpu.h"
     #include "arch/irq.h"
+    #include "core/klog.h"
     #include "core/lock.h"
     #include "core/timer.h"
     #include "panic.h"
@@ -573,13 +574,24 @@ int printf(const char *fmt, ...)
 }
 
 #ifdef __KERNEL__
-int printk(const char *fmt, ...)
+static int vprintk(int to_console, const char *fmt, va_list args)
 {
+    // Logged before the wait for the console, which a stuck core may hold.
+    char text[KLOG_PAYLOAD_MAX + 1];
+    va_list log_args;
+    va_copy(log_args, args);
+    int len = vsnprintf(text, sizeof(text), fmt, log_args);
+    va_end(log_args);
+    uint64_t ticks = klog_write(KLOG_TEXT, text, (size_t)len);
+
+    if (!to_console) {
+        return 0;
+    }
+
     int taken = printf_lock_take();
 
-    unsigned long ms = timer_get_system_time();
-    unsigned long sec = ms / 1000;
-    unsigned long rem_ms = ms % 1000;
+    // The record's own time, so a console line and its copy in the log agree.
+    unsigned long us = timer_ticks_to_us(ticks);
 
     char stack_buf[PRINTF_BUF_SIZE];
     struct fmt_buf fb = {
@@ -592,21 +604,41 @@ int printk(const char *fmt, ...)
 
     // Shares the body's sink so the line reaches the UART as a single write.
     char ts_buf[32];
-    snprintf(ts_buf, sizeof(ts_buf), "[%5lu.%06lu] ", sec, rem_ms * 1000);
+    snprintf(ts_buf, sizeof(ts_buf), "[%5lu.%06lu] ", us / 1000000, us % 1000000);
     for (const char *t = ts_buf; *t; t++) {
         fb_putc(&fb, *t);
     }
     size_t ts_len = fb.total;
 
-    va_list args;
-    va_start(args, fmt);
     fmt_core(&fb, fmt, args);
-    va_end(args);
 
     fb_flush(&fb);
 
     printf_lock_drop(taken);
 
     return (int)(fb.total - ts_len);
+}
+
+int printk(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    int ret = vprintk(1, fmt, args);
+    va_end(args);
+    return ret;
+}
+
+int printk_level(enum klog_level level, const char *fmt, ...)
+{
+    enum klog_level shown = klog_get_level();
+    if (level > shown && level > KLOG_INFO) {
+        return 0;
+    }
+
+    va_list args;
+    va_start(args, fmt);
+    int ret = vprintk(level <= shown, fmt, args);
+    va_end(args);
+    return ret;
 }
 #endif

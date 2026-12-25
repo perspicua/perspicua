@@ -18,10 +18,12 @@
 #include "arch/irq.h"
 
 #include "build_info.h"
+#include "core/klog.h"
 #include "core/lock.h"
 #include "core/timer.h"
 #include "core/tty.h"
 #include "devicetree/fdt.h"
+#include "driver/block.h"
 #include "driver/fb.h"
 #include "driver/mailbox.h"
 #include "driver/uart.h"
@@ -37,42 +39,8 @@ static struct vfs_vnode *procfs_root_vnode = &root_vnode_struct;
 
 static size_t procfs_get_vnode_path(struct vfs_vnode *node, char *buf, size_t size)
 {
-    if (!node || !buf || size == 0) {
-        return 0;
-    }
-
-    char *ptr = buf + size - 1;
-    *ptr = '\0';
-
-    struct vfs_vnode *curr = node;
-
-    if (!curr->parent && curr->name[0] == '\0') {
-        if (size < 2) {
-            return 0;
-        }
-        ptr--;
-        *ptr = '/';
-    } else {
-        while (curr && curr->parent) {
-            size_t nlen = strlen(curr->name);
-            if ((size_t)(ptr - buf) < nlen + 1) {
-                break;
-            }
-            ptr -= nlen;
-            memcpy(ptr, curr->name, nlen);
-            ptr--;
-            *ptr = '/';
-            curr = curr->parent;
-        }
-    }
-
-    size_t len = strlen(ptr);
-    if (len > 0) {
-        memmove(buf, ptr, len + 1);
-    } else {
-        buf[0] = '\0';
-    }
-    return len;
+    int len = vfs_vnode_path(node, buf, size);
+    return len > 0 ? (size_t)len : 0;
 }
 
 // *pos advances only by what landed, so it stays below size and a generator can return it.
@@ -112,6 +80,20 @@ static int procfs_copy_out(vfs_off_t *offset, void *buffer, size_t size, const c
 // Renders a whole /proc file into buf and returns its length; one consistent sample per read.
 typedef int (*procfs_generate_fn)(char *buf, int size);
 
+// Copies what a program wrote to a control file into word, less a final newline, as echo adds one.
+static int procfs_written_word(const void *buffer, size_t size, char *word, size_t cap)
+{
+    if (size > 0 && ((const char *)buffer)[size - 1] == '\n') {
+        size--;
+    }
+    if (size == 0 || size >= cap) {
+        return -EINVAL;
+    }
+    memcpy(word, buffer, size);
+    word[size] = '\0';
+    return 0;
+}
+
 static int procfs_gen_version(char *buf, int size)
 {
     int pos = 0;
@@ -145,7 +127,7 @@ static int procfs_gen_meminfo(char *buf, int size)
 static int procfs_gen_interrupts(char *buf, int size)
 {
     int pos = 0;
-    procfs_append(buf, &pos, size, "           ");
+    procfs_append(buf, &pos, size, "%-13s", "");
     for (int i = 0; i < CPU_MAX_CORES; i++) {
         procfs_append(buf, &pos, size, "CPU%-10d", i);
     }
@@ -157,9 +139,9 @@ static int procfs_gen_interrupts(char *buf, int size)
             continue;
         }
 
-        procfs_append(buf, &pos, size, "%-4u%-7s", irq, desc->name);
+        procfs_append(buf, &pos, size, "%-4u%-8s ", irq, desc->name);
         for (int i = 0; i < CPU_MAX_CORES; i++) {
-            procfs_append(buf, &pos, size, "%-13lu", desc->count[i]);
+            procfs_append(buf, &pos, size, "%-13lu", irq_get_count(irq, i));
         }
         procfs_append(buf, &pos, size, "\n");
     }
@@ -171,22 +153,43 @@ static int procfs_gen_schedstat(char *buf, int size)
     int pos = 0;
     procfs_append(buf, &pos, size, "cpu  context_switches  idle_entries\n");
     for (int i = 0; i < CPU_MAX_CORES; i++) {
-        procfs_append(buf, &pos, size, "%-5d%-18lu%-13lu\n", i,
-                      core_sched_stats[i].context_switches, core_sched_stats[i].idle_count);
+        struct sched_stats stats = sched_core_stats(i);
+        procfs_append(buf, &pos, size, "%-5d%-18lu%-13lu\n", i, stats.context_switches,
+                      stats.idle_count);
+    }
+    return pos;
+}
+
+static int procfs_gen_block(char *buf, int size)
+{
+    struct block_flight flights[16];
+    const size_t max = sizeof(flights) / sizeof(flights[0]);
+    const char *name;
+    int pos = 0;
+    int n;
+
+    for (size_t i = 0; (n = block_in_flight(i, &name, flights, max)) >= 0; i++) {
+        procfs_append(buf, &pos, size, "%s in_flight %d\n", name, n);
+        uint64_t now = timer_ticks();
+        for (size_t r = 0; r < (size_t)n && r < max; r++) {
+            const struct block_flight *f = &flights[r];
+            uint64_t age = now > f->submitted ? now - f->submitted : 0;
+            procfs_append(buf, &pos, size, "  %s first %lu count %lu age_ms %lu\n",
+                          f->op == BLOCK_READ ? "read" : "write", f->first, f->count,
+                          timer_ticks_to_ms(age));
+        }
     }
     return pos;
 }
 
 static int procfs_gen_mounts(char *buf, int size)
 {
-    char path[VFS_MAX_MOUNT_PATH];
+    char path[256];
+    const char *fs_name;
 
     int pos = 0;
-    for (size_t i = 0;; i++) {
-        if (vfs_get_mount(i, path, sizeof(path)) != 0) {
-            break;
-        }
-        procfs_append(buf, &pos, size, "none %s procfs rw 0 0\n", path);
+    for (size_t i = 0; vfs_get_mount(i, path, sizeof(path), &fs_name) == 0; i++) {
+        procfs_append(buf, &pos, size, "none %s %s rw 0 0\n", path, fs_name);
     }
     return pos;
 }
@@ -271,11 +274,44 @@ static int procfs_gen_tty(char *buf, int size)
     return pos;
 }
 
+static const char *const log_level_names[] = {
+    [KLOG_ERR] = "err",
+    [KLOG_WARN] = "warn",
+    [KLOG_INFO] = "info",
+    [KLOG_DEBUG] = "debug",
+};
+
+static int procfs_gen_loglevel(char *buf, int size)
+{
+    int pos = 0;
+    procfs_append(buf, &pos, size, "%s\n", log_level_names[klog_get_level()]);
+    return pos;
+}
+
+static int procfs_loglevel_write(struct vfs_file *file, const void *buffer, size_t size,
+                                 vfs_off_t *offset)
+{
+    (void)file;
+    (void)offset;
+    char word[8];
+    int err = procfs_written_word(buffer, size, word, sizeof(word));
+    if (err != 0) {
+        return err;
+    }
+    for (int i = KLOG_ERR; i <= KLOG_DEBUG; i++) {
+        if (strcmp(word, log_level_names[i]) == 0) {
+            klog_set_level((enum klog_level)i);
+            return (int)size;
+        }
+    }
+    return -EINVAL;
+}
+
 static int procfs_gen_stat(char *buf, int size)
 {
     uint64_t total_ctx = 0;
     for (int i = 0; i < CPU_MAX_CORES; i++) {
-        total_ctx += core_sched_stats[i].context_switches;
+        total_ctx += sched_core_stats(i).context_switches;
     }
 
     unsigned long forks = __atomic_load_n(&process_forks, __ATOMIC_RELAXED);
@@ -321,9 +357,56 @@ _Static_assert(USER_VA_MAX_REGIONS
                    <= PROCFS_CONTENT_MAX,
                "a maps line per region must fit");
 
+// The decimal number s is, below 100000, or -1.
+static int parse_number(const char *s)
+{
+    int n = 0;
+    if (*s == '\0') {
+        return -1;
+    }
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9' || n >= 10000) {
+            return -1;
+        }
+        n = n * 10 + (*s - '0');
+    }
+    return n;
+}
+
+// The process a node under /proc/<pid> is about, or NULL once it is reaped. The node's reference
+// keeps the pid from naming another meanwhile. Caller holds process_table_lock.
+static struct process *node_process_locked(struct vfs_vnode *node)
+{
+    struct process *p = (struct process *)node->internal_info;
+    return process_find(p->pid) == p ? p : NULL;
+}
+
+static void procfs_pid_release(struct vfs_vnode *node)
+{
+    process_put((struct process *)node->internal_info);
+}
+
+static struct vfs_vnode *procfs_pid_node(struct vfs_vnode *dir, const char *name,
+                                         enum vfs_vnode_type type, struct vfs_vnode_ops *ops,
+                                         struct process *p)
+{
+    struct vfs_vnode *node = (struct vfs_vnode *)slab_alloc(sizeof(struct vfs_vnode));
+    if (!node) {
+        return NULL;
+    }
+    memset(node, 0, sizeof(struct vfs_vnode));
+    node->type = type;
+    node->ops = ops;
+    atomic_set(&node->refcount, 1);
+    node->internal_info = process_get(p);
+    node->parent = dir;
+    atomic_inc(&dir->refcount);
+    strncpy(node->name, name, sizeof(node->name) - 1);
+    return node;
+}
+
 static int procfs_pid_maps_read(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *offset)
 {
-    uintptr_t pid = (uintptr_t)file->node->internal_info;
     char *buf = heap_malloc(PROCFS_CONTENT_MAX);
     if (!buf) {
         return -ENOMEM;
@@ -331,14 +414,15 @@ static int procfs_pid_maps_read(struct vfs_file *file, void *buffer, size_t size
 
     int pos = 0;
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    if (!process_table[pid]) {
+    struct process *p = node_process_locked(file->node);
+    if (!p) {
         spin_unlock_irqrestore(&process_table_lock, flags);
         heap_free(buf);
         return 0;
     }
 
-    for (size_t i = 0; i < process_table[pid]->va.count; i++) {
-        struct va_region *r = &process_table[pid]->va.regions[i];
+    for (size_t i = 0; i < p->va.count; i++) {
+        struct va_region *r = &p->va.regions[i];
         procfs_append(buf, &pos, PROCFS_CONTENT_MAX, "%016lx-%016lx %lu pages\n", r->base,
                       r->base + r->pages * PAGE_SIZE, r->pages);
     }
@@ -350,22 +434,35 @@ static int procfs_pid_maps_read(struct vfs_file *file, void *buffer, size_t size
     return ret;
 }
 
+// What a live process is doing, by its task's state.
+static const char *task_state_name(const struct task *t)
+{
+    switch (t ? __atomic_load_n(&t->state, __ATOMIC_RELAXED) : SCHED_TASK_DEAD) {
+        case SCHED_TASK_BLOCKED:
+            return "blocked";
+        case SCHED_TASK_STOPPED:
+            return "stopped";
+        default:
+            return "running";
+    }
+}
+
 static int procfs_pid_status_read(struct vfs_file *file, void *buffer, size_t size,
                                   vfs_off_t *offset)
 {
-    uintptr_t pid = (uintptr_t)file->node->internal_info;
     char buf[512];
 
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    if (!process_table[pid]) {
+    struct process *p = node_process_locked(file->node);
+    if (!p) {
         spin_unlock_irqrestore(&process_table_lock, flags);
         return 0;
     }
 
     const char *state_str = "unknown";
-    switch (process_table[pid]->state) {
+    switch (p->state) {
         case PROCESS_STATE_RUNNING:
-            state_str = "running";
+            state_str = task_state_name(p->main_task);
             break;
         case PROCESS_STATE_ZOMBIE:
             state_str = "zombie";
@@ -378,17 +475,16 @@ static int procfs_pid_status_read(struct vfs_file *file, void *buffer, size_t si
     }
 
     unsigned long vm_size = 0;
-    for (size_t i = 0; i < process_table[pid]->va.count; i++) {
-        vm_size += process_table[pid]->va.regions[i].pages * 4;
+    for (size_t i = 0; i < p->va.count; i++) {
+        vm_size += p->va.regions[i].pages * 4;
     }
 
-    struct task *main_task = process_table[pid]->main_task;
-    uint64_t cpu_ticks =
-        main_task ? sched_task_cpu_ticks(main_task) : process_table[pid]->cpu_ticks;
+    struct task *main_task = p->main_task;
+    uint64_t cpu_ticks = main_task ? sched_task_cpu_ticks(main_task) : p->cpu_ticks;
 
     snprintf(buf, sizeof(buf),
              "Name:   %s\n"
-             "Pid:    %lu\n"
+             "Pid:    %u\n"
              "PPid:   %u\n"
              "State:  %s\n"
              "VmSize: %lu kB\n"
@@ -396,11 +492,9 @@ static int procfs_pid_status_read(struct vfs_file *file, void *buffer, size_t si
              "StartTicks: %lu\n"
              "SigPnd: %08x\n"
              "SigBlk: %08x\n",
-             process_table[pid]->name, pid, process_table[pid]->parent_pid, state_str, vm_size,
-             (unsigned long)timer_ticks_to_ms(cpu_ticks),
-             (unsigned long)process_table[pid]->start_ticks,
-             (unsigned int)process_table[pid]->pending_signals,
-             (unsigned int)process_table[pid]->blocked_signals);
+             p->name, p->pid, p->parent_pid, state_str, vm_size,
+             (unsigned long)timer_ticks_to_ms(cpu_ticks), (unsigned long)p->start_ticks,
+             (unsigned int)p->pending_signals, (unsigned int)p->blocked_signals);
     spin_unlock_irqrestore(&process_table_lock, flags);
 
     size_t len = strlen(buf);
@@ -410,26 +504,60 @@ static int procfs_pid_status_read(struct vfs_file *file, void *buffer, size_t si
 static int procfs_pid_cmdline_read(struct vfs_file *file, void *buffer, size_t size,
                                    vfs_off_t *offset)
 {
-    uintptr_t pid = (uintptr_t)file->node->internal_info;
     char buf[128];
 
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    if (!process_table[pid]) {
+    struct process *p = node_process_locked(file->node);
+    if (!p) {
         spin_unlock_irqrestore(&process_table_lock, flags);
         return 0;
     }
-    snprintf(buf, sizeof(buf), "%s\n", process_table[pid]->name);
+    snprintf(buf, sizeof(buf), "%s\n", p->name);
     spin_unlock_irqrestore(&process_table_lock, flags);
 
     size_t len = strlen(buf);
     return procfs_copy_out(offset, buffer, size, buf, len);
 }
 
-// Locks pid's cwd and fd table under process_table_lock too, so no reaper frees the PCB; else NULL.
-static struct process *pid_lock_fds(uint32_t pid, unsigned long *flags, unsigned long *fdflags)
+static int procfs_pid_trace_read(struct vfs_file *file, void *buffer, size_t size,
+                                 vfs_off_t *offset)
+{
+    unsigned long flags = spin_lock_irqsave(&process_table_lock);
+    struct process *p = node_process_locked(file->node);
+    int traced = p && p->trace_syscalls;
+    spin_unlock_irqrestore(&process_table_lock, flags);
+
+    return p ? procfs_copy_out(offset, buffer, size, traced ? "1\n" : "0\n", 2) : 0;
+}
+
+static int procfs_pid_trace_write(struct vfs_file *file, const void *buffer, size_t size,
+                                  vfs_off_t *offset)
+{
+    (void)offset;
+    char word[2];
+    int err = procfs_written_word(buffer, size, word, sizeof(word));
+    if (err != 0) {
+        return err;
+    }
+    if (word[0] != '0' && word[0] != '1') {
+        return -EINVAL;
+    }
+
+    unsigned long flags = spin_lock_irqsave(&process_table_lock);
+    struct process *p = node_process_locked(file->node);
+    if (p) {
+        __atomic_store_n(&p->trace_syscalls, word[0] == '1', __ATOMIC_RELAXED);
+    }
+    spin_unlock_irqrestore(&process_table_lock, flags);
+    return p ? (int)size : -ESRCH;
+}
+
+// Locks the cwd and fd table of node's process, under process_table_lock too; NULL once reaped.
+static struct process *pid_lock_fds(struct vfs_vnode *node, unsigned long *flags,
+                                    unsigned long *fdflags)
 {
     *flags = spin_lock_irqsave(&process_table_lock);
-    struct process *p = process_slot(pid);
+    struct process *p = node_process_locked(node);
     if (!p) {
         spin_unlock_irqrestore(&process_table_lock, *flags);
         return NULL;
@@ -446,11 +574,10 @@ static void pid_unlock_fds(struct process *p, unsigned long flags, unsigned long
 
 static int procfs_pid_cwd_read(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *offset)
 {
-    uint32_t pid = (uint32_t)(uintptr_t)file->node->internal_info;
     struct vfs_vnode *cwd_node = NULL;
 
     unsigned long flags, fdflags;
-    struct process *p = pid_lock_fds(pid, &flags, &fdflags);
+    struct process *p = pid_lock_fds(file->node, &flags, &fdflags);
     if (!p) {
         return 0;
     }
@@ -479,18 +606,12 @@ static int procfs_pid_cwd_read(struct vfs_file *file, void *buffer, size_t size,
 static int procfs_pid_fd_entry_read(struct vfs_file *file, void *buffer, size_t size,
                                     vfs_off_t *offset)
 {
-    uintptr_t info = (uintptr_t)file->node->internal_info;
-    uint32_t pid = (info >> 16) & 0xFFFF;
-    uint32_t fd = info & 0xFFFF;
-
-    if (pid >= PROCESS_TABLE_SIZE || fd >= VFS_MAX_FDS) {
-        return -EINVAL;
-    }
-
+    // The lookup that made the node took only a descriptor's number for a name.
+    int fd = parse_number(file->node->name);
     struct vfs_vnode *target_node = NULL;
 
     unsigned long flags, fdflags;
-    struct process *p = pid_lock_fds(pid, &flags, &fdflags);
+    struct process *p = pid_lock_fds(file->node, &flags, &fdflags);
     if (!p) {
         return 0;
     }
@@ -516,24 +637,95 @@ static int procfs_pid_fd_entry_read(struct vfs_file *file, void *buffer, size_t 
     return procfs_copy_out(offset, buffer, size, path_buf, len);
 }
 
+// A /proc/kmsg offset is a log position, a bit for KMSG_GAP going first, and the bytes already read.
+#define KMSG_USED_BITS 9
+#define KMSG_GAP_BIT   (1UL << KMSG_USED_BITS)
+#define KMSG_POS_SHIFT (KMSG_USED_BITS + 1)
+#define KMSG_GAP       "(records lost: overwritten before they were read)\n"
+
+_Static_assert(sizeof(KMSG_GAP) + KLOG_LINE_MAX <= KMSG_GAP_BIT,
+               "an offset must reach any byte of a line and the notice before it");
+
+// A reader that falls behind is told so, and goes on from the oldest record left.
+static int procfs_kmsg_read(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *offset)
+{
+    (void)file;
+    struct klog_record rec;
+    char payload[KLOG_PAYLOAD_MAX];
+    char text[sizeof(KMSG_GAP) + KLOG_LINE_MAX];
+
+    uint64_t want = (uint64_t)*offset >> KMSG_POS_SHIFT;
+    uint64_t gap = (uint64_t)*offset & KMSG_GAP_BIT;
+    size_t used = (size_t)*offset & (KMSG_GAP_BIT - 1);
+
+    uint64_t pos = klog_seek(want);
+    if (pos != want) {
+        used = 0;
+        gap = want != 0 && pos == klog_seek(0) ? KMSG_GAP_BIT : 0;
+    }
+
+    uint64_t next;
+    size_t done = 0;
+    while (done < size) {
+        want = pos;
+        if (!klog_read(&pos, &next, &rec, payload, sizeof(payload))) {
+            break;
+        }
+        if (pos != want) {
+            used = 0;
+            gap = KMSG_GAP_BIT;
+        }
+
+        size_t len = gap ? sizeof(KMSG_GAP) - 1 : 0;
+        memcpy(text, KMSG_GAP, len);
+        len += klog_format(&rec, payload, text + len);
+
+        // Only a buffer too small for one line splits it, as its rest may be overwritten meanwhile.
+        size_t left = used < len ? len - used : 0;
+        if (left > size - done && done > 0) {
+            break;
+        }
+        size_t n = left < size - done ? left : size - done;
+        memcpy((char *)buffer + done, text + used, n);
+        done += n;
+        if (n < left) {
+            used += n;
+            break;
+        }
+        pos = next;
+        used = 0;
+        gap = 0;
+    }
+
+    *offset = (vfs_off_t)(pos << KMSG_POS_SHIFT | gap | used);
+    return (int)done;
+}
+
 static struct vfs_vnode_ops procfs_generated_ops = {.read = procfs_generated_read};
+static struct vfs_vnode_ops procfs_kmsg_ops = {.read = procfs_kmsg_read};
+static struct vfs_vnode_ops procfs_loglevel_ops = {.read = procfs_generated_read,
+                                                   .write = procfs_loglevel_write};
 
 // The files directly under /proc: adding one is adding a row, generator and vnode share its index.
 static const struct procfs_static_file {
     const char *name;
-    procfs_generate_fn generate;
+    procfs_generate_fn generate; // NULL for kmsg, which is read from the log's records
+    struct vfs_vnode_ops *ops;
 } procfs_static_files[] = {
-    {"version", procfs_gen_version},
-    {"uptime", procfs_gen_uptime},
-    {"meminfo", procfs_gen_meminfo},
-    {"interrupts", procfs_gen_interrupts},
-    {"schedstat", procfs_gen_schedstat},
-    {"mounts", procfs_gen_mounts},
-    {"cpuinfo", procfs_gen_cpuinfo},
-    {"stat", procfs_gen_stat},
-    {"clock", procfs_gen_clock},
-    {"fb", procfs_gen_fb},
-    {"tty", procfs_gen_tty},
+    {"version", procfs_gen_version, &procfs_generated_ops},
+    {"uptime", procfs_gen_uptime, &procfs_generated_ops},
+    {"meminfo", procfs_gen_meminfo, &procfs_generated_ops},
+    {"interrupts", procfs_gen_interrupts, &procfs_generated_ops},
+    {"schedstat", procfs_gen_schedstat, &procfs_generated_ops},
+    {"mounts", procfs_gen_mounts, &procfs_generated_ops},
+    {"block", procfs_gen_block, &procfs_generated_ops},
+    {"cpuinfo", procfs_gen_cpuinfo, &procfs_generated_ops},
+    {"stat", procfs_gen_stat, &procfs_generated_ops},
+    {"clock", procfs_gen_clock, &procfs_generated_ops},
+    {"fb", procfs_gen_fb, &procfs_generated_ops},
+    {"tty", procfs_gen_tty, &procfs_generated_ops},
+    {"kmsg", NULL, &procfs_kmsg_ops},
+    {"loglevel", procfs_gen_loglevel, &procfs_loglevel_ops},
 };
 
 #define PROCFS_STATIC_COUNT (sizeof(procfs_static_files) / sizeof(procfs_static_files[0]))
@@ -544,22 +736,29 @@ int procfs_test_generate(size_t index, char *buf, int size)
     if (index >= PROCFS_STATIC_COUNT) {
         return -ENOENT;
     }
-    return procfs_static_files[index].generate(buf, size);
+    procfs_generate_fn generate = procfs_static_files[index].generate;
+    return generate ? generate(buf, size) : 0;
 }
 #endif
 
 static struct vfs_vnode procfs_static_vnodes[PROCFS_STATIC_COUNT];
 
-static struct vfs_vnode_ops procfs_pid_status_ops = {.read = procfs_pid_status_read};
-static struct vfs_vnode_ops procfs_pid_maps_ops = {.read = procfs_pid_maps_read};
-static struct vfs_vnode_ops procfs_pid_cmdline_ops = {.read = procfs_pid_cmdline_read};
-static struct vfs_vnode_ops procfs_pid_cwd_ops = {.read = procfs_pid_cwd_read};
-static struct vfs_vnode_ops procfs_pid_fd_entry_ops = {.read = procfs_pid_fd_entry_read};
+static struct vfs_vnode_ops procfs_pid_status_ops = {.release = procfs_pid_release,
+                                                     .read = procfs_pid_status_read};
+static struct vfs_vnode_ops procfs_pid_maps_ops = {.release = procfs_pid_release,
+                                                   .read = procfs_pid_maps_read};
+static struct vfs_vnode_ops procfs_pid_cmdline_ops = {.release = procfs_pid_release,
+                                                      .read = procfs_pid_cmdline_read};
+static struct vfs_vnode_ops procfs_pid_cwd_ops = {.release = procfs_pid_release,
+                                                  .read = procfs_pid_cwd_read};
+static struct vfs_vnode_ops procfs_pid_trace_ops = {
+    .release = procfs_pid_release, .read = procfs_pid_trace_read, .write = procfs_pid_trace_write};
+static struct vfs_vnode_ops procfs_pid_fd_entry_ops = {.release = procfs_pid_release,
+                                                       .read = procfs_pid_fd_entry_read};
 
 static int procfs_pid_fd_readdir(struct vfs_file *file, void *buffer, size_t count)
 {
     struct dirent *vfs_buffer = (struct dirent *)buffer;
-    uint32_t pid = (uint32_t)(uintptr_t)file->node->internal_info;
     size_t max_entries = count / sizeof(struct dirent);
     int entries_written = 0;
 
@@ -568,7 +767,7 @@ static int procfs_pid_fd_readdir(struct vfs_file *file, void *buffer, size_t cou
         int found = 0;
 
         unsigned long flags, fdflags;
-        struct process *p = pid_lock_fds(pid, &flags, &fdflags);
+        struct process *p = pid_lock_fds(file->node, &flags, &fdflags);
         if (!p) {
             break;
         }
@@ -596,68 +795,53 @@ static int procfs_pid_fd_readdir(struct vfs_file *file, void *buffer, size_t cou
 
 static struct vfs_vnode *procfs_pid_fd_lookup(struct vfs_vnode *dir, const char *filename)
 {
-    uint32_t pid = (uint32_t)(uintptr_t)dir->internal_info;
-    uint32_t fd = 0;
-    const char *p = filename;
-
-    if (*p == '\0') {
-        return NULL;
-    }
-    while (*p) {
-        if (*p < '0' || *p > '9') {
-            return NULL;
-        }
-        fd = fd * 10 + (*p - '0');
-        p++;
-    }
-
-    if (fd >= VFS_MAX_FDS) {
+    int fd = parse_number(filename);
+    if (fd < 0 || fd >= VFS_MAX_FDS) {
         return NULL;
     }
 
-    unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    if (!process_table[pid]) {
-        spin_unlock_irqrestore(&process_table_lock, flags);
+    unsigned long flags, fdflags;
+    struct process *p = pid_lock_fds(dir, &flags, &fdflags);
+    if (!p) {
         return NULL;
     }
+    int is_open = p->fd_table[fd] != NULL;
+    pid_unlock_fds(p, flags, fdflags);
 
-    unsigned long fdflags = spin_lock_irqsave(&process_table[pid]->fd_lock);
-    if (!process_table[pid]->fd_table[fd]) {
-        spin_unlock_irqrestore(&process_table[pid]->fd_lock, fdflags);
-        spin_unlock_irqrestore(&process_table_lock, flags);
-        return NULL;
-    }
-    spin_unlock_irqrestore(&process_table[pid]->fd_lock, fdflags);
-    spin_unlock_irqrestore(&process_table_lock, flags);
-
-    struct vfs_vnode *node = (struct vfs_vnode *)slab_alloc(sizeof(struct vfs_vnode));
-    if (!node) {
-        return NULL;
-    }
-    memset(node, 0, sizeof(struct vfs_vnode));
-    node->type = VFS_VNODE_TYPE_REGULAR;
-    node->ops = &procfs_pid_fd_entry_ops;
-    atomic_set(&node->refcount, 1);
-    node->internal_info = (void *)(uintptr_t)((pid << 16) | fd);
-    node->parent = dir;
-    atomic_inc(&dir->refcount);
-    strncpy(node->name, filename, sizeof(node->name) - 1);
-    return node;
+    return is_open ? procfs_pid_node(dir, filename, VFS_VNODE_TYPE_REGULAR,
+                                     &procfs_pid_fd_entry_ops, dir->internal_info)
+                   : NULL;
 }
 
-static struct vfs_vnode_ops procfs_pid_fd_dir_ops = {.lookup = procfs_pid_fd_lookup,
+static struct vfs_vnode_ops procfs_pid_fd_dir_ops = {.release = procfs_pid_release,
+                                                     .lookup = procfs_pid_fd_lookup,
                                                      .readdir = procfs_pid_fd_readdir};
+
+// What every /proc/<pid> holds.
+static const struct procfs_pid_file {
+    const char *name;
+    struct vfs_vnode_ops *ops;
+    enum vfs_vnode_type type;
+} procfs_pid_files[] = {
+    {"status", &procfs_pid_status_ops, VFS_VNODE_TYPE_REGULAR},
+    {"maps", &procfs_pid_maps_ops, VFS_VNODE_TYPE_REGULAR},
+    {"cmdline", &procfs_pid_cmdline_ops, VFS_VNODE_TYPE_REGULAR},
+    {"cwd", &procfs_pid_cwd_ops, VFS_VNODE_TYPE_REGULAR},
+    {"trace", &procfs_pid_trace_ops, VFS_VNODE_TYPE_REGULAR},
+    {"fd", &procfs_pid_fd_dir_ops, VFS_VNODE_TYPE_DIR},
+};
+
+#define PROCFS_PID_COUNT (sizeof(procfs_pid_files) / sizeof(procfs_pid_files[0]))
 
 static int procfs_pid_readdir(struct vfs_file *file, void *buffer, size_t count)
 {
     struct dirent *vfs_buffer = (struct dirent *)buffer;
-    const char *static_entries[] = {"status", "maps", "cmdline", "cwd", "fd"};
     size_t max_entries = count / sizeof(struct dirent);
     int entries_written = 0;
 
-    while ((size_t)entries_written < max_entries && file->offset < 5) {
+    while ((size_t)entries_written < max_entries && file->offset < (vfs_off_t)PROCFS_PID_COUNT) {
         vfs_buffer[entries_written].d_ino = file->offset + 10;
-        strcpy(vfs_buffer[entries_written].d_name, static_entries[file->offset]);
+        strcpy(vfs_buffer[entries_written].d_name, procfs_pid_files[file->offset].name);
         file->offset++;
         entries_written++;
     }
@@ -666,36 +850,17 @@ static int procfs_pid_readdir(struct vfs_file *file, void *buffer, size_t count)
 
 static struct vfs_vnode *procfs_pid_lookup(struct vfs_vnode *dir, const char *filename)
 {
-    const char *names[] = {"status", "maps", "cmdline", "cwd", "fd"};
-    struct vfs_vnode_ops *ops[] = {&procfs_pid_status_ops, &procfs_pid_maps_ops,
-                                   &procfs_pid_cmdline_ops, &procfs_pid_cwd_ops,
-                                   &procfs_pid_fd_dir_ops};
-    enum vfs_vnode_type types[] = {VFS_VNODE_TYPE_REGULAR, VFS_VNODE_TYPE_REGULAR,
-                                   VFS_VNODE_TYPE_REGULAR, VFS_VNODE_TYPE_REGULAR,
-                                   VFS_VNODE_TYPE_DIR};
-
-    for (size_t i = 0; i < 5; i++) {
-        if (strcmp(filename, names[i]) == 0) {
-            struct vfs_vnode *node = (struct vfs_vnode *)slab_alloc(sizeof(struct vfs_vnode));
-            if (!node) {
-                return NULL;
-            }
-            memset(node, 0, sizeof(struct vfs_vnode));
-            node->type = types[i];
-            node->ops = ops[i];
-            atomic_set(&node->refcount, 1);
-            node->internal_info = dir->internal_info;
-            node->parent = dir;
-            atomic_inc(&dir->refcount);
-            strcpy(node->name, names[i]);
-            return node;
+    for (size_t i = 0; i < PROCFS_PID_COUNT; i++) {
+        const struct procfs_pid_file *f = &procfs_pid_files[i];
+        if (strcmp(filename, f->name) == 0) {
+            return procfs_pid_node(dir, f->name, f->type, f->ops, dir->internal_info);
         }
     }
     return NULL;
 }
 
-static struct vfs_vnode_ops procfs_pid_dir_ops = {.lookup = procfs_pid_lookup,
-                                                  .readdir = procfs_pid_readdir};
+static struct vfs_vnode_ops procfs_pid_dir_ops = {
+    .release = procfs_pid_release, .lookup = procfs_pid_lookup, .readdir = procfs_pid_readdir};
 
 static int procfs_root_readdir(struct vfs_file *file, void *buffer, size_t count)
 {
@@ -717,27 +882,19 @@ static int procfs_root_readdir(struct vfs_file *file, void *buffer, size_t count
             file->offset++;
             entries_written++;
         } else {
-            int pid_idx = (int)file->offset - static_count;
-            int found = 0;
+            int from = (int)file->offset - static_count;
+            unsigned long flags = spin_lock_irqsave(&process_table_lock);
+            int pid = process_next_pid_locked((uint32_t)from);
+            spin_unlock_irqrestore(&process_table_lock, flags);
 
-            for (int i = pid_idx; i < PROCESS_TABLE_SIZE; i++) {
-                unsigned long flags = spin_lock_irqsave(&process_table_lock);
-                if (process_table[i]) {
-                    vfs_buffer[entries_written].d_ino = (ino_t)(100 + i);
-                    snprintf(vfs_buffer[entries_written].d_name,
-                             sizeof(vfs_buffer[entries_written].d_name), "%d", i);
-                    spin_unlock_irqrestore(&process_table_lock, flags);
-                    file->offset = (vfs_off_t)(static_count + i + 1);
-                    found = 1;
-                    break;
-                }
-                spin_unlock_irqrestore(&process_table_lock, flags);
-            }
-
-            if (!found) {
-                file->offset = (vfs_off_t)(static_count + PROCESS_TABLE_SIZE);
+            if (pid < 0) {
+                file->offset = (vfs_off_t)(static_count + PROCESS_PID_MAX);
                 break;
             }
+            vfs_buffer[entries_written].d_ino = (ino_t)(100 + pid);
+            snprintf(vfs_buffer[entries_written].d_name, sizeof(vfs_buffer[entries_written].d_name),
+                     "%d", pid);
+            file->offset = (vfs_off_t)(static_count + pid + 1);
             entries_written++;
         }
     }
@@ -753,60 +910,30 @@ static struct vfs_vnode *procfs_root_lookup(struct vfs_vnode *dir, const char *f
         }
     }
     if (strcmp(filename, "self") == 0) {
-        int pid = process_current_pid();
-        if (pid < 0) {
-            return NULL;
-        }
-        struct vfs_vnode *node = (struct vfs_vnode *)slab_alloc(sizeof(struct vfs_vnode));
-        if (!node) {
-            return NULL;
-        }
-        memset(node, 0, sizeof(struct vfs_vnode));
-        node->type = VFS_VNODE_TYPE_DIR;
-        node->ops = &procfs_pid_dir_ops;
-        atomic_set(&node->refcount, 1);
-        node->internal_info = (void *)(uintptr_t)pid;
-        node->parent = dir;
-        atomic_inc(&dir->refcount);
-        strcpy(node->name, "self");
-        return node;
+        struct process *self = process_current();
+        return self ? procfs_pid_node(dir, "self", VFS_VNODE_TYPE_DIR, &procfs_pid_dir_ops, self)
+                    : NULL;
     }
 
-    long pid = -1;
-    const char *p = filename;
-    if (*p >= '0' && *p <= '9') {
-        pid = 0;
-        while (*p >= '0' && *p <= '9') {
-            pid = pid * 10 + (*p - '0');
-            p++;
-        }
-        if (*p != '\0') {
-            pid = -1;
-        }
+    int pid = parse_number(filename);
+    if (pid < 0) {
+        return NULL;
     }
 
-    if (pid >= 0 && pid < PROCESS_TABLE_SIZE) {
-        unsigned long flags = spin_lock_irqsave(&process_table_lock);
-        if (process_table[pid]) {
-            spin_unlock_irqrestore(&process_table_lock, flags);
-            struct vfs_vnode *node = (struct vfs_vnode *)slab_alloc(sizeof(struct vfs_vnode));
-            if (!node) {
-                return NULL; // process_table_lock already released above
-            }
-            memset(node, 0, sizeof(struct vfs_vnode));
-            node->type = VFS_VNODE_TYPE_DIR;
-            node->ops = &procfs_pid_dir_ops;
-            atomic_set(&node->refcount, 1);
-            node->internal_info = (void *)(uintptr_t)pid;
-            node->parent = dir;
-            atomic_inc(&dir->refcount);
-            snprintf(node->name, sizeof(node->name), "%ld", pid);
-            return node;
-        }
-        spin_unlock_irqrestore(&process_table_lock, flags);
+    unsigned long flags = spin_lock_irqsave(&process_table_lock);
+    struct process *p = process_find((uint32_t)pid);
+    if (p) {
+        process_get(p);
+    }
+    spin_unlock_irqrestore(&process_table_lock, flags);
+    if (!p) {
+        return NULL;
     }
 
-    return NULL;
+    struct vfs_vnode *node =
+        procfs_pid_node(dir, filename, VFS_VNODE_TYPE_DIR, &procfs_pid_dir_ops, p);
+    process_put(p);
+    return node;
 }
 
 static struct vfs_vnode_ops procfs_root_ops = {.readdir = procfs_root_readdir,
@@ -826,7 +953,7 @@ void procfs_init(void)
 
         memset(node, 0, sizeof(*node));
         node->type = VFS_VNODE_TYPE_REGULAR;
-        node->ops = &procfs_generated_ops;
+        node->ops = procfs_static_files[i].ops;
         node->internal_info = (void *)(uintptr_t)procfs_static_files[i].generate;
         atomic_set(&node->refcount, 1);
         node->parent = procfs_root_vnode;
@@ -834,7 +961,8 @@ void procfs_init(void)
         strcpy(node->name, procfs_static_files[i].name);
     }
 
-    vfs_mount("/proc", procfs_root_vnode);
+    static const struct vfs_fs procfs_type = {.name = "procfs"};
+    vfs_mount("/proc", &procfs_type, NULL, procfs_root_vnode);
 
     pr_info("procfs: mounted at /proc\n");
 }

@@ -5,12 +5,10 @@
 #ifndef PERSPICUA_FS_PIPE_H
 #define PERSPICUA_FS_PIPE_H
 
-#include <limits.h>
-
 struct vfs_vnode;
 
-// Capacity, and the largest write that is never interleaved with another: POSIX's PIPE_BUF.
-#define PIPE_BUF_SIZE PIPE_BUF
+// What a pipe holds. A write of up to PIPE_BUF bytes is never interleaved with another.
+#define PIPE_CAPACITY (16 * 1024)
 
 // pipe(): a shared buffer and a read and a write descriptor for the current process.
 int pipe_create(int pipefd[2]);

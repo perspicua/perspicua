@@ -25,9 +25,10 @@ SOURCE TREE
                         irq.c (interrupt masking and the IRQ handler table).
     core/               Cross-cutting services: syscall dispatch, signals, the
                         tty (raw input; ^C, ^\ and ^Z raise SIGINT, SIGQUIT and
-                        SIGTSTP), timer, ELF loader, spinlock; the
+                        SIGTSTP), timer, IPIs, ELF loader, spinlock; the
                         sleeping locks kmutex, ksem, completion and rwsem;
-                        lockdep; and the in-kernel debugger (kdb).
+                        lockdep; the kernel log (klog) and the syscall
+                        trace in it; and the in-kernel debugger (kdb).
     mm/                 Memory management: pmm (physical page allocator), mmu
                         (page tables, map/unmap, CoW faults), heap and slab
                         (kernel allocators), asid (address-space ID pool).
@@ -35,11 +36,11 @@ SOURCE TREE
                         process model (address space, fd table, exec/exit).
     fs/                 VFS core plus the concrete filesystems and helpers:
                         fat32, devfs, procfs, the pipe implementation, and the
-                        page cache.
+                        page cache, the one cache of disk contents.
     driver/             Device drivers: uart, gic (interrupt controller), gpio,
                         mailbox, framebuffer (fb) + fb_console + graphics, sd
-                        (card) + block (block cache), and the device/probe
-                        model.
+                        (card) + block (registry and range checks), and the
+                        device/probe model.
     devicetree/         The flattened-devicetree (FDT) parser used at boot.
     init/               main.c — the kernel entry point and init sequence.
     tests/              In-kernel test suites (compiled in only under
@@ -125,7 +126,11 @@ Memory
   Physical memory is handed out in 4KB pages by the pmm. The mmu builds 39-bit
   virtual address spaces (kernel high-half + per-process user map) and handles
   copy-on-write faults. Kernel dynamic allocation goes through the slab (for
-  fixed-size objects) and the heap (general purpose). Each address space carries
+  fixed-size objects) and the heap (general purpose). About one allocation in
+  1024 comes from the guard pool (mm/guard_pool.h) instead: it ends at an
+  unmapped page and its own page is unmapped when it is freed, so an overflow or
+  a use after free faults at once, and the report names who allocated and who
+  freed the object. Each address space carries
   an ASID from a small pool so TLB entries don't have to be flushed wholesale on
   every switch.
   Kernel allocations at runtime unwind on failure and return -ENOMEM rather than
@@ -134,47 +139,106 @@ Memory
   and terminates the faulting process with SIGKILL to avoid unbounded fault loops.
 
 Scheduling and processes
-  Per-core runqueues with round-robin selection; a task can be on a runqueue and
-  a sleep queue through SEPARATE links on the task (conflating them was a past
-  source of list corruption). A task can be switched out anywhere except while
-  it holds a spinlock; a reschedule refused then is remembered in need_resched
-  and served at the last unlock, the next interrupt exit, or the return to user
-  mode. lockdep panics if sched_schedule is ever entered with a spinlock held.
-  Wait queues (sched/wait.h) link an entry on the waiting task's stack instead,
-  so a task is never linked into one directly. A task never overwrites its own
-  READY: going BLOCKED, STOPPED or DEAD is a CAS from RUNNING, so a wake that
-  lands before the switch is kept. The sleeping locks are built on wait queues.
-  lockdep tracks them per task, because a holder can resume on another core;
-  it refuses a sleeping lock taken under a spinlock or in an IRQ handler, or
-  one still held at return to EL0 or at task exit.
+  Per-core runqueues with round-robin selection. A task's timed wakeup is a
+  kernel timer embedded in it (sleep_timer), separate from its runqueue link
+  (conflating the two was a past source of list corruption). A task can be
+  switched out anywhere except while it holds a spinlock; a reschedule refused
+  then is remembered in need_resched and served at the last unlock, the next
+  interrupt exit, or the return to user mode. lockdep panics if sched_schedule
+  is ever entered with a spinlock held.
+  Per-core state is declared with DEFINE_PER_CPU (core/percpu.h) and
+  reached through this_cpu() and per_cpu(), which lockdep refuses with
+  preemption on.
+  Wait queues (sched/wait.h) link an entry on the waiting task's stack, so a
+  task is never linked into one directly. A task never overwrites its own READY: going BLOCKED, STOPPED or
+  DEAD is a CAS from RUNNING, so a wake that lands before the switch is kept.
+  The sleeping locks are built on wait queues. lockdep tracks them per task,
+  because a holder can resume on another core; it refuses a sleeping lock taken
+  under a spinlock or in an IRQ handler, or one still held at return to EL0 or
+  at task exit.
+  Kernel timers (core/ktimer.h) are per-core queues of (deadline, callback)
+  sorted by absolute generic-timer count. The timer interrupt fires at the
+  earlier of the 100 Hz tick and the first deadline and runs callbacks with
+  IRQs masked. Kernel threads (sched/kthread.h) take an argument, can be
+  pinned to a core, and are stopped and joined through a handle.
+  The hung-task detector (sched/hung_task.h) is a kernel thread that wakes once
+  a second. It reports a task that has spent 10 s in an uninterruptible wait
+  with no timeout, with its backtrace, and a core whose tick count stopped
+  moving. A check that finds every core ticking pets the hardware watchdog, so
+  the board resets about 20 s after a core stalls, or 10 s after the detector
+  itself does. It starts after the boot-time test suites: its task stays on the
+  heap, and the heap suite's placement checks depend on the layout boot leaves.
+  A task that becomes runnable kicks an idle core with an IPI, so it runs at
+  once rather than at that core's next tick; a busy core is left its slice. The
+  IPIs are named in core/ipi.h, which also has smp_call, to run a function on
+  another core and wait for it.
   A process owns an address space, a file-descriptor table, and signal state;
   exec loads an ELF, exit tears the process down. Signals are POSIX-style,
   including job-control stops (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) and SIGCONT;
   waitpid reports stops with WUNTRACED, and a session's stopped orphans get
   SIGHUP and SIGCONT when it ends. WCONTINUED is not supported.
+  Tasks and processes are reference counted: whoever stores a pointer to one
+  outside the scheduler takes a reference, and the last put frees it. Pids come
+  from a counter, and one is not reused while anything still refers to it.
 
 Filesystems
-  A VFS sits in front of every filesystem: nodes expose an ops table, and paths
-  resolve through mounts. FAT32 is the on-disk root and is serialized under a
+  A VFS sits in front of every filesystem: nodes expose an ops table, and a file
+  has one node (struct vfs_vnode) however many times it is opened. A path walk
+  goes on from a mounted filesystem's root when it reaches the directory the
+  mount covers. What lookups found, missing names included, is kept in a small
+  name cache, and every change to a directory goes through vfs_tree_mutex and
+  drops what it made stale. FAT32 is the on-disk root and is serialized under a
   sleeping mutex (recursive because page-cache eviction re-enters write_page).
-  devfs exposes device nodes (console, fb0, block devices); procfs exposes
-  kernel state as text; pipes round out the set. File data flows through a page
-  cache; block I/O flows through a block cache in the sd/block drivers. The page
-  cache pins a page while a caller holds it; the block cache is write-through
-  and copies blocks in and out under its lock.
+  devfs exposes device nodes (console, null, fb0, block devices); procfs exposes
+  kernel state as text; pipes round out the set. One page cache (fs/pagecache.h)
+  holds every cached byte of disk: a file's pages, and a block device's pages for
+  the FAT, directories and raw /dev access, on one LRU under one 4 MB cap. File
+  data is read straight from the card into the file's page, so it is cached once.
+  Device-page writes go through to the card before they return, so the card is
+  never behind the cache. A page is pinned while a caller holds it; eviction
+  takes only clean, unpinned pages and never writes back, so it is safe under a
+  filesystem's lock. All disk I/O is a struct block_request handed to the block
+  layer (driver/block.h), which keeps it on its device's in-flight list, shown in
+  /proc/block, until the driver completes it. A request that leaves its device
+  fails with -EIO before the driver sees it, since block numbers are often worked
+  out from untrusted disk contents. FAT32 keeps a cursor into each open file's
+  cluster chain, so reading a file in order walks each link once.
+
+Kernel log
+  printk writes each message to a 64 KB ring of records (core/klog.h) before it
+  waits for the console. A record is a fixed header (timer ticks, core, type,
+  length) and a payload. /proc/kmsg and kdb's dmesg render the records as text,
+  from the first message of the boot until newer ones overwrite it.
+  /proc/loglevel sets the least important message the console shows: err, warn,
+  info or debug. /proc/<pid>/trace set to 1 records that process's system calls
+  in the same ring, as binary entry and exit records that are only turned into
+  text when read; `strace cmd` runs a command that way and prints its calls.
 
 Drivers and interrupts
-  The GIC routes interrupts; drivers register handlers through a probe model
-  driven by the devicetree. The UART is the serial console and is decoupled from
+  The GIC routes interrupts. Each enabled devicetree node a driver matches is a
+  struct device (driver/device.h), which records the registers, IRQ lines,
+  memory and timers the driver takes for it. A driver with a remove hook can be
+  unbound while the kernel runs, which gives all of them back, and bound again.
+  The UART is the serial console and is decoupled from
   the tty (the tty registers callbacks with it). The framebuffer
   stack is fb (mailbox-allocated surface) -> graphics (primitives) -> fb_console
   (an 8x8-font text console).
+  The BCM2711 PM block's watchdog (driver/watchdog.h) is armed only when the
+  boot command line (cmdline.txt, or QEMU's -append) contains watchdog=on.
+  Before a deliberate reset the kernel writes why into a record at physical
+  0x7f000 (core/reboot.h), and the next boot prints it. With watchdog=on a
+  panic resets through the watchdog: at once with CONFIG_KDB_ON_PANIC off, and
+  with it on after 10 s without a key press, which opens KDB instead. Without
+  watchdog=on it halts or waits in KDB, so a panic that recurs on every boot
+  stays on screen instead of resetting forever.
 
 The user/kernel boundary
   Userspace talks to the kernel only through the syscall numbers and struct
   layouts in uapi/. Kernel code never trusts a user pointer: the uaccess helpers
-  (arch/uaccess.S) copy to/from user memory with fault fixup so a bad pointer
-  returns an error instead of faulting the kernel.
+  (arch/uaccess.c, uaccess.S) check the range and copy with fault fixup, so a bad
+  pointer returns an error instead of faulting the kernel. Only the copy itself
+  decides whether a pointer was good. A file read copies straight from its cache
+  page to user memory; pipes and ttys go through a kernel buffer.
 
 
 ================================================================================

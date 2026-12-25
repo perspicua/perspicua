@@ -36,7 +36,7 @@ void wq_prepare(struct wait_queue *wq, struct wait_entry *e)
         e->queue = wq;
         e->next = NULL;
         e->woken = 0;
-        e->task = curr;
+        e->task = sched_task_get(curr);
         if (wq->tail) {
             wq->tail->next = e;
             wq->tail = e;
@@ -79,6 +79,7 @@ void wq_finish(struct wait_queue *wq, struct wait_entry *e)
         }
         e->queue = NULL;
         e->next = NULL;
+        sched_task_put(e->task);
     } else if (e->queue != NULL) {
         PANIC("wq_finish: entry linked to unexpected queue");
     }
@@ -96,9 +97,14 @@ void wq_finish(struct wait_queue *wq, struct wait_entry *e)
 int wq_wake_one(struct wait_queue *wq)
 {
     unsigned long flags = spin_lock_irqsave(&wq->lock);
+    int woke = wq_wake_one_locked(wq);
+    spin_unlock_irqrestore(&wq->lock, flags);
+    return woke;
+}
 
+int wq_wake_one_locked(struct wait_queue *wq)
+{
     if (!wq->head) {
-        spin_unlock_irqrestore(&wq->lock, flags);
         return 0;
     }
 
@@ -112,16 +118,21 @@ int wq_wake_one(struct wait_queue *wq)
     e->queue = NULL;
     e->woken = 1;
 
+    // Before the lock is dropped: e is on the waiter's stack, and wq_finish takes the lock.
     sched_unblock(e->task);
-
-    spin_unlock_irqrestore(&wq->lock, flags);
+    sched_task_put(e->task);
     return 1;
 }
 
 void wq_wake_all(struct wait_queue *wq)
 {
     unsigned long flags = spin_lock_irqsave(&wq->lock);
+    wq_wake_all_locked(wq);
+    spin_unlock_irqrestore(&wq->lock, flags);
+}
 
+void wq_wake_all_locked(struct wait_queue *wq)
+{
     struct wait_entry *curr = wq->head;
     wq->head = NULL;
     wq->tail = NULL;
@@ -132,10 +143,9 @@ void wq_wake_all(struct wait_queue *wq)
         curr->queue = NULL;
         curr->woken = 1;
         sched_unblock(curr->task);
+        sched_task_put(curr->task);
         curr = next;
     }
-
-    spin_unlock_irqrestore(&wq->lock, flags);
 }
 
 int wq_signal_pending(void)
@@ -162,4 +172,18 @@ void wq_timeout_arm(unsigned long deadline)
 void wq_timeout_cancel(void)
 {
     sched_timeout_cancel(sched_current_task());
+}
+
+void wq_uninterruptible_begin(void)
+{
+    struct task *t = sched_current_task();
+    t->hung_reported = 0;
+    // Never 0, which means "not in such a wait", even in the first millisecond after boot.
+    unsigned long now = timer_get_system_time();
+    __atomic_store_n(&t->uninterruptible_since, now ? now : 1, __ATOMIC_RELEASE);
+}
+
+void wq_uninterruptible_end(void)
+{
+    __atomic_store_n(&sched_current_task()->uninterruptible_since, 0, __ATOMIC_RELEASE);
 }

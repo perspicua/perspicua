@@ -187,7 +187,7 @@ int elf_load(const char *path, unsigned long *pgd, uint64_t *entry_point)
                     goto out;
                 }
                 // Zeroed here: the bytes past filesz are the segment's BSS.
-                memset(kernel_vaddr, 0, PAGE_SIZE);
+                pmm_clear_pages(kernel_vaddr, 1);
                 if (mmu_user_map_page(pgd, page, V2P(kernel_vaddr), mmu_flags) != 0) {
                     pmm_free_page(kernel_vaddr);
                     rc = -ENOMEM;

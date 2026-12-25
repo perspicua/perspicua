@@ -79,7 +79,7 @@ class TasksCommand(gdb.Command):
         super().__init__("tasks", gdb.COMMAND_USER)
 
     def invoke(self, arg, from_tty):
-        cores = array_len("core_sched_stats")
+        cores = array_len("percpu_core_sched_stats")
 
         # Each core is a gdb thread; TPIDR_EL1 holds its current task.
         gdb.write("=== Per-Core Current Tasks ===\n")
@@ -108,7 +108,7 @@ class TasksCommand(gdb.Command):
         gdb.write("\n=== Ready Queues ===\n")
         for core in range(cores):
             try:
-                t = gdb.parse_and_eval(f"sched_rq_head[{core}]")
+                t = gdb.parse_and_eval(f"percpu_sched_rq[{core}].value.head")
                 if int(t) == 0:
                     continue
                 gdb.write(f"  CPU{core}: ")
@@ -123,26 +123,29 @@ class TasksCommand(gdb.Command):
             except gdb.error:
                 pass
 
-        gdb.write("\n=== Sleep Queue ===\n")
-        try:
-            t = gdb.parse_and_eval("sched_sleep_head")
-            if int(t) == 0:
-                gdb.write("  (empty)\n")
-            while int(t) != 0:
-                tid = int(t["id"])
-                pid = int(t["pid"])
-                wake = int(t["wake_time"])
-                gdb.write(f"  T{tid}(pid={pid}) wake_at={wake}\n")
-                t = t["sleep_next"]
-        except gdb.error:
-            gdb.write("  (unavailable)\n")
+        # A sleeping task is the argument of its own timer; every other timer is named by callback.
+        gdb.write("\n=== Kernel Timers ===\n")
+        for core in range(cores):
+            try:
+                t = gdb.parse_and_eval(f"percpu_ktimer_queues[{core}].value.head")
+                while int(t) != 0:
+                    fn = gdb.block_for_pc(int(t["fn"]))
+                    name = fn.function.name if fn and fn.function else f"{int(t['fn']):#x}"
+                    what = name
+                    if name == "sleep_timer_fire":
+                        task = t["arg"].cast(gdb.lookup_type("struct task").pointer())
+                        what = f"wake T{int(task['id'])}(pid={int(task['pid'])})"
+                    gdb.write(f"  CPU{core}: {what} at={int(t['deadline'])}\n")
+                    t = t["next"]
+            except gdb.error:
+                gdb.write(f"  CPU{core}: (unavailable)\n")
 
         gdb.write("\n=== Scheduler Stats ===\n")
         gdb.write(f"{'Core':<6} {'Switches':<12} {'Idle':<12}\n")
         gdb.write("-" * 30 + "\n")
         for core in range(cores):
             try:
-                stats = gdb.parse_and_eval(f"core_sched_stats[{core}]")
+                stats = gdb.parse_and_eval(f"percpu_core_sched_stats[{core}].value")
                 switches = int(stats["context_switches"])
                 idle = int(stats["idle_count"])
                 gdb.write(f"{core:<6} {switches:<12} {idle:<12}\n")
@@ -210,11 +213,8 @@ class PageTableCommand(gdb.Command):
         pid = int(arg.strip())
 
         try:
-            if not 0 <= pid < array_len("process_table"):
-                gdb.write(f"PID {pid}: out of range\n")
-                return
-            p = process_at(pid)
-            if p is None:
+            p = process_at(pid % array_len("process_table"))
+            if p is None or int(p["pid"]) != pid:
                 gdb.write(f"PID {pid}: not active\n")
                 return
 

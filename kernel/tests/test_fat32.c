@@ -27,6 +27,10 @@
 // Comfortably larger than any plausible cluster size for a 32 MB volume.
 #define BIG_SIZE 16384
 
+// Long enough that walking the chain from its start for every page would show.
+#define SEQ_FILE "/tfatseq.tmp"
+#define SEQ_SIZE (64 * 1024)
+
 static uint8_t big_pattern[BIG_SIZE];
 static uint8_t big_readback[BIG_SIZE];
 
@@ -87,6 +91,88 @@ static int write_file(const char *path, const char *text)
     int n = vfs_write(fd, text, (size_t)len);
     vfs_close(fd);
     return n == len ? 0 : -1;
+}
+
+// What a stat returns while every read of the card fails, with nothing cached.
+static int stat_unreadable(const char *path)
+{
+    struct block_device *dev = block_device_lookup("sd0");
+    struct stat st;
+    vfs_test_drop_names();
+    pagecache_drop_device(dev);
+    size_t blocks = dev->block_count;
+    dev->block_count = 0;
+    int res = vfs_stat(path, &st);
+    dev->block_count = blocks;
+    return res;
+}
+
+// Whether every byte of path is c, read from the card.
+static int all_bytes(const char *path, char c, size_t size)
+{
+    int fd = vfs_open(path, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    pagecache_invalidate(vfs_test_file_at(fd)->node);
+    int same = vfs_read(fd, big_readback, BIG_SIZE) == (int)size;
+    for (size_t i = 0; same && i < size; i++) {
+        same = big_readback[i] == (uint8_t)c;
+    }
+    vfs_close(fd);
+    return same;
+}
+
+// all_bytes for a file longer than the test's buffer.
+static int all_bytes_long(const char *path, char c, size_t size)
+{
+    int fd = vfs_open(path, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    pagecache_invalidate(vfs_test_file_at(fd)->node);
+    size_t total = 0;
+    int same = 1, n;
+    while (same && (n = vfs_read(fd, big_readback, BIG_SIZE)) > 0) {
+        for (int i = 0; same && i < n; i++) {
+            same = big_readback[i] == (uint8_t)c;
+        }
+        total += (size_t)n;
+    }
+    vfs_close(fd);
+    return same && total == size;
+}
+
+static int fill_file(const char *path, char c, size_t size, int flags)
+{
+    memset(big_pattern, c, size);
+    int fd = vfs_open(path, O_WRONLY | O_CREAT | flags);
+    int n = fd < 0 ? fd : vfs_write(fd, big_pattern, size);
+    if (fd >= 0) {
+        vfs_close(fd);
+    }
+    return n;
+}
+
+// Appends to a file with the nth card request failing, then looks for a cluster it shares with
+// a file made after a reboot, when the search for a free one starts over.
+static int append_failing_at(unsigned long nth, unsigned long *left)
+{
+    const char *one = "/tfailone.tmp";
+    const char *two = "/tfailtwo.tmp";
+    fill_file(one, 'a', 4096, O_TRUNC);
+
+    block_test_fail_nth(nth);
+    fill_file(one, 'a', 4096, O_APPEND);
+    *left = block_test_fail_nth(0);
+
+    fat32_test_set_alloc_hint(2);
+    fill_file(two, 'b', 8192, O_TRUNC);
+    fill_file(one, 'a', 4096, O_APPEND);
+    int ok = all_bytes(two, 'b', 8192);
+    vfs_unlink(one);
+    vfs_unlink(two);
+    return ok;
 }
 
 void test_fat32(void)
@@ -198,6 +284,24 @@ void test_fat32(void)
         TEST_ASSERT("max cluster is bounded by the device",
                     fs.max_cluster >= 2 && fs.max_cluster < blocks);
 
+        // another partition may follow, so the volume's own size bounds it, not the device's
+        const uint32_t part = 2048, part_blocks = 16384;
+        struct fat32_bpb small = bpb;
+        small.total_sectors_32 = part_blocks;
+        TEST_ASSERT_EQ("BPB of a small partition accepted",
+                       fat32_test_geometry_from_bpb(&small, part, blocks, &fs), 0);
+        TEST_ASSERT_EQ("the last cluster ends inside the partition", (long)fs.max_cluster,
+                       (part_blocks - (32 + 2 * 128)) / 8 + 1);
+        small.total_sectors_32 = 0;
+        small.total_sectors_16 = part_blocks;
+        TEST_ASSERT_EQ("the 16-bit sector count works too",
+                       fat32_test_geometry_from_bpb(&small, part, blocks, &fs), 0);
+        TEST_ASSERT_EQ("and bounds the volume the same", (long)fs.max_cluster,
+                       (part_blocks - (32 + 2 * 128)) / 8 + 1);
+        small.total_sectors_16 = 32 + 2 * 128;
+        TEST_ASSERT("a volume with no room for data refused",
+                    fat32_test_geometry_from_bpb(&small, part, blocks, &fs) != 0);
+
         // sectors_per_cluster is a divisor: zero must never reach it
         struct fat32_bpb bad = bpb;
         bad.sectors_per_cluster = 0;
@@ -260,7 +364,7 @@ void test_fat32(void)
         TEST_ASSERT("root node exists", root != NULL);
         TEST_ASSERT_EQ("root node is a directory", root->type, VFS_VNODE_TYPE_DIR);
         TEST_ASSERT("root node has ops", root->ops != NULL);
-        slab_free(root);
+        vfs_vnode_put(root);
     }
 
     /*
@@ -294,7 +398,7 @@ void test_fat32(void)
         if (f) {
             pagecache_invalidate(f->node);
         }
-        block_cache_invalidate();
+        pagecache_drop_device(block_device_lookup("sd0"));
 
         memset(big_readback, 0, BIG_SIZE);
         int got = vfs_read(fd, big_readback, BIG_SIZE);
@@ -302,6 +406,87 @@ void test_fat32(void)
         TEST_ASSERT("chain data intact", memcmp(big_readback, big_pattern, BIG_SIZE) == 0);
 
         vfs_close(fd);
+    }
+
+    // One cache: a file's bytes live in its own pages only, and reading it again from the card
+    // fills no device page. The FAT sectors its chain needs were cached by the read above.
+    {
+        int fd = vfs_open(BIG_FILE, O_RDONLY);
+        struct vfs_file *f = fd >= 0 ? vfs_test_file_at(fd) : NULL;
+        int read_ok = 0;
+        unsigned long fills = 0, card_reads = 0;
+        if (f) {
+            pagecache_invalidate(f->node);
+            unsigned long fills_before = pagecache_test_device_fills;
+            unsigned long reads_before = block_test_reads;
+            read_ok = vfs_read(fd, big_readback, BIG_SIZE) == BIG_SIZE;
+            fills = pagecache_test_device_fills - fills_before;
+            card_reads = block_test_reads - reads_before;
+        }
+        if (fd >= 0) {
+            vfs_close(fd);
+        }
+        TEST_ASSERT("unified: a file read reaches the card but fills no device page",
+                    read_ok && card_reads > 0 && fills == 0);
+    }
+
+    // A directory scan the cache already holds reads nothing from the card the second time.
+    {
+        struct stat st;
+        pagecache_drop_device(block_device_lookup("sd0"));
+        unsigned long reads_before = block_test_reads;
+        int first = vfs_stat("/tfatnone.tmp", &st);
+        unsigned long first_reads = block_test_reads - reads_before;
+        vfs_test_drop_names();
+        reads_before = block_test_reads;
+        int second = vfs_stat("/tfatnone.tmp", &st);
+        unsigned long second_reads = block_test_reads - reads_before;
+        TEST_ASSERT("unified: a second directory scan reads nothing from the card",
+                    first == -ENOENT && second == -ENOENT && first_reads > 0 && second_reads == 0);
+    }
+
+    // A sequential read walks each cluster link about once, not once per page from the start.
+    {
+        static uint8_t seq[SEQ_SIZE], seq_back[SEQ_SIZE];
+        for (size_t i = 0; i < SEQ_SIZE; i++) {
+            seq[i] = (uint8_t)(i * 13 + i / 4096);
+        }
+        int fd = vfs_open(SEQ_FILE, O_RDWR | O_CREAT | O_TRUNC);
+        int written = fd >= 0 && vfs_write(fd, seq, SEQ_SIZE) == SEQ_SIZE;
+        struct vfs_file *f = fd >= 0 ? vfs_test_file_at(fd) : NULL;
+
+        int read_ok = 0;
+        unsigned long lookups = 0;
+        if (written && f) {
+            pagecache_invalidate(f->node);
+            vfs_lseek(fd, 0, SEEK_SET);
+            unsigned long before = fat32_test_fat_lookups();
+            read_ok = vfs_read(fd, seq_back, SEQ_SIZE) == SEQ_SIZE
+                      && memcmp(seq, seq_back, SEQ_SIZE) == 0;
+            lookups = fat32_test_fat_lookups() - before;
+        }
+        unsigned long clusters = SEQ_SIZE / fat32_test_cluster_bytes();
+        TEST_ASSERT("cursor: a sequential read returns every byte", read_ok);
+        TEST_ASSERT("cursor: a sequential read looks up each link about once",
+                    read_ok && lookups <= 2 * clusters);
+
+        // Cut the chain under the cursor, regrow it, and read it all back from the card.
+        int regrown = 0;
+        if (written && f) {
+            memset(seq + 1000, 0x6B, SEQ_SIZE - 1000);
+            regrown = vfs_ftruncate(fd, 1000) == 0 && vfs_lseek(fd, 1000, SEEK_SET) == 1000
+                      && vfs_write(fd, seq + 1000, SEQ_SIZE - 1000) == SEQ_SIZE - 1000;
+            pagecache_invalidate(f->node);
+            vfs_lseek(fd, 0, SEEK_SET);
+            regrown = regrown && vfs_read(fd, seq_back, SEQ_SIZE) == SEQ_SIZE
+                      && memcmp(seq, seq_back, SEQ_SIZE) == 0;
+        }
+        TEST_ASSERT("cursor: a file cut and regrown reads back whole", regrown);
+
+        if (fd >= 0) {
+            vfs_close(fd);
+        }
+        vfs_unlink(SEQ_FILE);
     }
 
     // seeking into a later cluster must land on the right bytes
@@ -314,7 +499,7 @@ void test_fat32(void)
         if (f) {
             pagecache_invalidate(f->node);
         }
-        block_cache_invalidate();
+        pagecache_drop_device(block_device_lookup("sd0"));
 
         const int offset = 8192;
         vfs_off_t pos = vfs_lseek(fd, offset, SEEK_SET);
@@ -351,7 +536,7 @@ void test_fat32(void)
         struct vfs_file *f = vfs_test_file_at(fd);
         TEST_ASSERT("run file has an open-file object", f != NULL);
         pagecache_invalidate(f->node);
-        block_cache_invalidate();
+        pagecache_drop_device(block_device_lookup("sd0"));
 
         memset(back, 0, sizeof(back));
         TEST_ASSERT_EQ("rewind run file", (int)vfs_lseek(fd, 0, SEEK_SET), 0);
@@ -552,27 +737,24 @@ void test_fat32(void)
         TEST_ASSERT("nested tree removed", vfs_stat(NEST_DIR, &st) != 0);
     }
 
-    /*
-     * The root vnode is handed out from raw slab memory, so every field it does
-     * not set explicitly must still read as zero. Dirty a same-sized slab object
-     * first: the allocator reuses it, so an unzeroed field shows up as 0xAB.
-     */
+    // the root is one vnode however often it is asked for, and the one that is mounted
     {
-        struct vfs_vnode *dirt = slab_alloc(sizeof(struct vfs_vnode));
-        TEST_ASSERT("slab object for root-node poison", dirt != NULL);
-        if (dirt) {
-            memset(dirt, 0xAB, sizeof(*dirt));
-            slab_free(dirt);
-        }
-
+        int err = 0;
+        struct vfs_vnode *mounted = vfs_resolve_path("/", NULL, &err);
         struct vfs_vnode *root = fat32_get_root_node();
-        TEST_ASSERT("root node allocated", root != NULL);
-        if (root) {
-            TEST_ASSERT_EQ("root node refcount is one", root->refcount.counter, 1);
-            TEST_ASSERT("root node has no parent", root->parent == NULL);
-            TEST_ASSERT("root node name is empty", root->name[0] == '\0');
-            slab_free(root);
-        }
+        TEST_ASSERT("root node found", root != NULL);
+        TEST_ASSERT("it is the mounted one", root == mounted);
+        int refs = root ? root->refcount.counter : 0;
+        TEST_ASSERT("asking for it takes a reference", ({
+                        int more =
+                            fat32_get_root_node() == root ? root->refcount.counter - refs : 0;
+                        vfs_vnode_put(root);
+                        more == 1;
+                    }));
+        TEST_ASSERT("root node has no parent", root && root->parent == NULL);
+        TEST_ASSERT("root node name is empty", root && root->name[0] == '\0');
+        vfs_vnode_put(root);
+        vfs_vnode_put(mounted);
     }
 
     /*
@@ -683,6 +865,32 @@ void test_fat32(void)
         TEST_ASSERT("the file is gone", vfs_stat(name, &st) != 0);
     }
 
+    // a name in capitals is listed that way, whether made or given by a rename
+    {
+        TEST_ASSERT_EQ("mkdir in capitals", vfs_mkdir("/TFCAPS"), 0);
+        TEST_ASSERT_EQ("listed in capitals", count_listed("/", "TFCAPS"), 1);
+        TEST_ASSERT_EQ("rename to small letters", vfs_rename("/TFCAPS", "/tfcaps"), 0);
+        TEST_ASSERT_EQ("listed in small letters", count_listed("/", "tfcaps"), 1);
+        TEST_ASSERT_EQ("and no longer in capitals", count_listed("/", "TFCAPS"), 0);
+        TEST_ASSERT_EQ("cleanup the capitals", vfs_rmdir("/tfcaps"), 0);
+
+        struct fat32_dir_entry entry = {0};
+        memcpy(entry.name, "README  ", 8);
+        memcpy(entry.ext, "TXT", 3);
+        const struct {
+            uint8_t flags;
+            const char *shown;
+        } cases[] = {
+            {0, "README.TXT"}, {0x08, "readme.TXT"}, {0x10, "README.txt"}, {0x18, "readme.txt"}};
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char shown[256];
+            entry.case_flags = cases[i].flags;
+            fat32_test_entry_name(&entry, shown);
+            TEST_ASSERT("a short name is shown in the case it records",
+                        strcmp(shown, cases[i].shown) == 0);
+        }
+    }
+
     // rename replaces an existing target of the same kind, and refuses the rest
     {
         const char *src = "/tfrsrc.tmp";
@@ -762,15 +970,16 @@ void test_fat32(void)
             big_pattern[i] = (uint8_t)(i * 7);
         }
 
-        for (unsigned long nth = 1; nth <= 24 && ok; nth++) {
+        for (unsigned long nth = 1; nth <= 48 && ok; nth++) {
             int fd = vfs_open(BIG_FILE, O_RDWR | O_CREAT | O_TRUNC);
             if (fd < 0) {
                 ok = 0;
                 break;
             }
 
-            pmm_test_fail_nth(nth);
-            int r = vfs_write(fd, big_pattern, (size_t)len);
+            // An unaligned buffer is written page by page, an aligned one in one request.
+            pmm_test_fail_nth((nth + 1) / 2);
+            int r = vfs_write(fd, big_pattern + nth % 2, (size_t)len);
             pmm_test_fail_nth(0);
 
             long off = vfs_lseek(fd, 0, SEEK_CUR);
@@ -905,7 +1114,7 @@ void test_fat32(void)
         struct vfs_file *f = fd >= 0 ? vfs_test_file_at(fd) : NULL;
         if (f) {
             pagecache_invalidate(f->node);
-            block_cache_invalidate();
+            pagecache_drop_device(block_device_lookup("sd0"));
             vfs_lseek(fd, 0, SEEK_SET);
             zeros = vfs_read(fd, back, sizeof(back)) == (int)sizeof(back);
             for (size_t i = 0; zeros && i < sizeof(back); i++) {
@@ -921,7 +1130,7 @@ void test_fat32(void)
         TEST_ASSERT("tail: write, shrink and extend", tails);
         if (f) {
             pagecache_invalidate(f->node);
-            block_cache_invalidate();
+            pagecache_drop_device(block_device_lookup("sd0"));
             vfs_lseek(fd, 0, SEEK_SET);
             tails = vfs_read(fd, back, 5001) == 5001 && back[5000] == 'y';
             for (size_t i = 10; tails && i < 5000; i++) {
@@ -933,6 +1142,269 @@ void test_fat32(void)
             vfs_close(fd);
         }
         vfs_unlink("/tm2gap.tmp");
+    }
+
+    // a card that cannot be read is an error, and not remembered as a missing file
+    {
+        struct stat st;
+        TEST_ASSERT_EQ("setup: make a file", write_file("/tunread.txt", "x"), 0);
+        TEST_ASSERT_EQ("an unreadable directory", stat_unreadable("/tunread.txt"), -EIO);
+        TEST_ASSERT_EQ("the file is there once it reads", vfs_stat("/tunread.txt", &st), 0);
+        TEST_ASSERT_EQ("clean up", vfs_unlink("/tunread.txt"), 0);
+    }
+
+    // an append that fails at any request leaves no cluster in two files
+    {
+        unsigned long left = 0;
+        int shared = 0;
+        unsigned long nth = 1;
+        for (; nth <= 200 && left == 0; nth++) {
+            shared += !append_failing_at(nth, &left);
+        }
+        TEST_ASSERT("setup: the sweep covered the whole append", nth > 5 && left != 0);
+        TEST_ASSERT_EQ("a failed append never shares a cluster with a later file", shared, 0);
+    }
+
+    // a write into part of a sector keeps the rest of it, whichever request fails
+    {
+        const char *path = "/tfailrmw.tmp";
+        int lost = 0;
+        unsigned long left = 0;
+        for (unsigned long nth = 1; nth <= 20 && left == 0; nth++) {
+            fill_file(path, 'a', 400, O_TRUNC);
+            block_test_fail_nth(nth);
+            fill_file(path, 'a', 10, 0);
+            left = block_test_fail_nth(0);
+            lost += !all_bytes(path, 'a', 400);
+        }
+        TEST_ASSERT("setup: the sweep covered the whole write", left != 0);
+        TEST_ASSERT_EQ("a failed request never zeroes the bytes around a write", lost, 0);
+        vfs_unlink(path);
+    }
+
+    // a write reports a size that did not reach the card, and fsync or close puts it there
+    {
+        const char *path = "/tfailsize.tmp";
+        int silent = 0, unsynced = 0, unclosed = 0;
+        unsigned long left = 0;
+        for (unsigned long nth = 1; nth <= 20 && left == 0; nth++) {
+            for (int sync = 0; sync < 2; sync++) {
+                fill_file(path, 'a', 400, O_TRUNC);
+                int fd = vfs_open(path, O_WRONLY | O_APPEND);
+                block_test_fail_nth(nth);
+                int n = vfs_write(fd, "a", 1);
+                left = block_test_fail_nth(0);
+                struct stat st;
+                vfs_fstat(fd, &st);
+                int synced = sync ? vfs_fsync(fd) : 0;
+                size_t size = (size_t)st.st_size;
+                if (sync) {
+                    unsynced += synced != 0 || fat32_test_entry_size(vfs_test_file_at(fd)) != size;
+                }
+                vfs_close(fd);
+                silent += left == 0 && n == 1;
+                unclosed += !all_bytes(path, 'a', size);
+            }
+        }
+        TEST_ASSERT("setup: the sweep covered the whole append", left != 0);
+        TEST_ASSERT_EQ("a write whose size did not land fails", silent, 0);
+        TEST_ASSERT_EQ("fsync writes the size", unsynced, 0);
+        TEST_ASSERT_EQ("close writes the size", unclosed, 0);
+        vfs_unlink(path);
+    }
+
+    // a write far past the end that fails gives back the clusters it had added
+    {
+        int fd = vfs_open("/tfailgap.tmp", O_RDWR | O_CREAT | O_TRUNC);
+        TEST_ASSERT_EQ("setup: one byte", vfs_write(fd, "a", 1), 1);
+        block_test_fail_nth(60);
+        int n = vfs_pwrite(fd, "b", 1, 64L * 1024);
+        TEST_ASSERT_EQ("setup: the failure landed in the gap", block_test_fail_nth(0), 0);
+        TEST_ASSERT("the write fails", n < 0);
+        TEST_ASSERT_EQ("and the file has one cluster",
+                       fat32_test_chain_length(vfs_test_file_at(fd)), 1);
+        TEST_ASSERT_EQ("the same write works", vfs_pwrite(fd, "b", 1, 64L * 1024), 1);
+        vfs_close(fd);
+        vfs_unlink("/tfailgap.tmp");
+    }
+
+    // an empty file holds no cluster: new, after a write that failed, and once truncated
+    {
+        int fd = vfs_open("/tnoclust.tmp", O_RDWR | O_CREAT | O_TRUNC);
+        struct vfs_file *file = vfs_test_file_at(fd);
+        TEST_ASSERT_EQ("a new file has no cluster", fat32_test_chain_length(file), 0);
+        block_test_fail_nth(60);
+        int n = vfs_pwrite(fd, "b", 1, 64L * 1024);
+        TEST_ASSERT_EQ("setup: the write failed part-way", block_test_fail_nth(0), 0);
+        TEST_ASSERT("the write fails", n < 0);
+        TEST_ASSERT_EQ("and leaves it none", fat32_test_chain_length(file), 0);
+        TEST_ASSERT_EQ("then one is written", vfs_pwrite(fd, "abc", 3, 0), 3);
+        TEST_ASSERT_EQ("which takes a cluster", fat32_test_chain_length(file), 1);
+        TEST_ASSERT_EQ("truncate it", vfs_ftruncate(fd, 0), 0);
+        TEST_ASSERT_EQ("and the cluster is given back", fat32_test_chain_length(file), 0);
+        vfs_close(fd);
+        vfs_unlink("/tnoclust.tmp");
+    }
+
+    // on a card that fills up, a write lands what fits and leaves the chain that long
+    {
+        const uint32_t cluster = fat32_test_cluster_bytes();
+        const size_t fits = 4 * cluster - 100;
+        memset(big_pattern, 'f', BIG_SIZE);
+        fat32_test_set_alloc_hint(2);
+        int fd = vfs_open("/tfull.tmp", O_RDWR | O_CREAT | O_TRUNC);
+        TEST_ASSERT_EQ("setup: a first cluster", vfs_write(fd, big_pattern, 100), 100);
+
+        fat32_test_leave_free(3);
+        int landed = vfs_write(fd, big_pattern, BIG_SIZE);
+        int refused = vfs_write(fd, big_pattern, 100);
+        int gap = vfs_pwrite(fd, "g", 1, 10 * (vfs_off_t)cluster);
+        fat32_test_leave_free(0);
+
+        // With one cluster left a directory gets it, and the next gets none.
+        fat32_test_leave_free(1);
+        int last_dir = vfs_mkdir("/tfulla");
+        int no_dir = vfs_mkdir("/tfullb");
+        fat32_test_leave_free(0);
+        TEST_ASSERT_EQ("full card: the last cluster makes a directory", last_dir, 0);
+        TEST_ASSERT_EQ("full card: then mkdir finds no space", no_dir, -ENOSPC);
+        vfs_rmdir("/tfulla");
+
+        TEST_ASSERT_EQ("full card: what fits is written", landed, (int)fits);
+        TEST_ASSERT_EQ("full card: then nothing is", refused, -ENOSPC);
+        TEST_ASSERT_EQ("full card: nor past a gap", gap, -ENOSPC);
+        TEST_ASSERT_EQ("full card: the chain holds the file and no more",
+                       fat32_test_chain_length(vfs_test_file_at(fd)), 4);
+        vfs_close(fd);
+        TEST_ASSERT("full card: the bytes are there",
+                    all_bytes("/tfull.tmp", 'f', 4 * (size_t)cluster));
+        vfs_unlink("/tfull.tmp");
+    }
+
+    // a write over scattered free clusters, and over a FAT sector's edge, reads back whole
+    {
+        const int rounds = 40;
+        const uint32_t hints[] = {2, 128 * 9 - 2};
+        for (size_t h = 0; h < sizeof(hints) / sizeof(hints[0]); h++) {
+            const uint32_t cluster = fat32_test_cluster_bytes();
+            fat32_test_set_alloc_hint(hints[h]);
+            memset(big_pattern, 'x', BIG_SIZE);
+            int a = vfs_open("/tfrag_a.tmp", O_WRONLY | O_CREAT | O_TRUNC);
+            int b = vfs_open("/tfrag_b.tmp", O_WRONLY | O_CREAT | O_TRUNC);
+            for (int i = 0; i < rounds; i++) {
+                vfs_write(a, big_pattern, cluster);
+                vfs_write(b, big_pattern, cluster);
+            }
+            vfs_close(a);
+            vfs_close(b);
+            vfs_unlink("/tfrag_a.tmp");
+
+            fat32_test_set_alloc_hint(hints[h]);
+            int whole = 1;
+            int fd = vfs_open("/tfrag_c.tmp", O_RDWR | O_CREAT | O_TRUNC);
+            for (int i = 0; i < 6; i++) {
+                memset(big_pattern, 'a' + i, BIG_SIZE);
+                whole &= vfs_write(fd, big_pattern, BIG_SIZE - 7) == BIG_SIZE - 7;
+            }
+            pagecache_invalidate(vfs_test_file_at(fd)->node);
+            vfs_lseek(fd, 0, SEEK_SET);
+            for (int i = 0; i < 6; i++) {
+                whole &= vfs_read(fd, big_readback, BIG_SIZE - 7) == BIG_SIZE - 7;
+                for (int k = 0; whole && k < BIG_SIZE - 7; k++) {
+                    whole = big_readback[k] == 'a' + i;
+                }
+            }
+            vfs_close(fd);
+            TEST_ASSERT("scattered: every byte reads back", whole);
+            size_t left = (size_t)rounds * cluster;
+            TEST_ASSERT("scattered: the file between them is untouched",
+                        all_bytes_long("/tfrag_b.tmp", 'x', left));
+            vfs_unlink("/tfrag_b.tmp");
+            vfs_unlink("/tfrag_c.tmp");
+        }
+    }
+
+    // whatever request fails, a file that then grows shows none of what the card held before
+    {
+        int stale = 0;
+        unsigned long left = 0, nth = 1;
+        for (; nth <= 60 && left == 0; nth++) {
+            fat32_test_set_alloc_hint(2);
+            fill_file("/tstale_old.tmp", 'x', BIG_SIZE, O_TRUNC);
+            vfs_unlink("/tstale_old.tmp");
+            int fd = vfs_open("/tstale.tmp", O_RDWR | O_CREAT | O_TRUNC);
+            fat32_test_set_alloc_hint(2);
+            memset(big_pattern, 'y', BIG_SIZE);
+            block_test_fail_nth(nth);
+            int n = vfs_pwrite(fd, big_pattern, 9000, 0);
+            left = block_test_fail_nth(0);
+            size_t end = n > 0 ? (size_t)n : 0;
+            struct stat st;
+            vfs_fstat(fd, &st);
+            end = (size_t)st.st_size > end ? (size_t)st.st_size : end;
+            vfs_pwrite(fd, "z", 1, BIG_SIZE - 1);
+            pagecache_invalidate(vfs_test_file_at(fd)->node);
+            vfs_lseek(fd, 0, SEEK_SET);
+            int got = vfs_read(fd, big_readback, BIG_SIZE);
+            stale += got != BIG_SIZE;
+            for (size_t i = 0; i < BIG_SIZE - 1; i++) {
+                stale += big_readback[i] != (i < end ? 'y' : 0);
+            }
+            vfs_close(fd);
+            vfs_unlink("/tstale.tmp");
+        }
+        TEST_ASSERT("setup: the sweep covered the whole write", left != 0 && nth > 4);
+        TEST_ASSERT_EQ("a failed write leaves nothing stale past the end", stale, 0);
+    }
+
+    // whichever request of a rename fails, lookups agree with the card on where the file is
+    {
+        int wrong = 0, failed = 0;
+        unsigned long left = 0;
+        for (unsigned long nth = 1; nth <= 40 && left == 0; nth++) {
+            struct stat st;
+            vfs_close(vfs_open("/TRENOLD.TMP", O_WRONLY | O_CREAT));
+            vfs_stat("/TRENNEW.TMP", &st); // remembered as absent
+            block_test_fail_nth(nth);
+            failed += vfs_rename("/TRENOLD.TMP", "/TRENNEW.TMP") != 0;
+            left = block_test_fail_nth(0);
+            int old_seen = vfs_stat("/TRENOLD.TMP", &st);
+            int new_seen = vfs_stat("/TRENNEW.TMP", &st);
+            vfs_test_drop_names();
+            wrong += vfs_stat("/TRENOLD.TMP", &st) != old_seen;
+            wrong += vfs_stat("/TRENNEW.TMP", &st) != new_seen;
+            vfs_unlink("/TRENOLD.TMP");
+            vfs_unlink("/TRENNEW.TMP");
+        }
+        TEST_ASSERT("setup: the sweep covered the whole rename", left != 0 && failed > 0);
+        TEST_ASSERT_EQ("a failed rename leaves no stale name", wrong, 0);
+    }
+
+    // two empty files have no cluster to tell them apart by
+    {
+        struct stat st;
+        int a = vfs_open("/tempty_a", O_RDWR | O_CREAT);
+        int b = vfs_open("/tempty_b", O_RDWR | O_CREAT);
+        TEST_ASSERT("empty files opened", a >= 0 && b >= 0);
+        TEST_ASSERT("they have a vnode each",
+                    vfs_test_file_at(a)->node != vfs_test_file_at(b)->node);
+        TEST_ASSERT_EQ("an empty file is renamed over the other",
+                       vfs_rename("/tempty_a", "/tempty_b"), 0);
+        TEST_ASSERT_EQ("write to the renamed one", vfs_write(a, "aaaa", 4), 4);
+        TEST_ASSERT_EQ("write to the replaced one", vfs_write(b, "b", 1), 1);
+        vfs_close(b);
+        vfs_test_drop_names();
+        TEST_ASSERT_EQ("the name is the renamed file", vfs_stat("/tempty_b", &st), 0);
+        TEST_ASSERT_EQ("with what was written to it", st.st_size, 4);
+        vfs_close(a);
+        TEST_ASSERT_EQ("clean up", vfs_unlink("/tempty_b"), 0);
+    }
+
+    // after everything above, failures included, the card's free count is what its FAT says
+    {
+        uint32_t recorded = 0, real = 0;
+        TEST_ASSERT_EQ("free count read", fat32_test_free_counts(&recorded, &real), 0);
+        TEST_ASSERT_EQ("the card records how many clusters are free", recorded, real);
     }
 
     TEST_SUITE_END("FAT32");

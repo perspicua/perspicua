@@ -7,10 +7,14 @@
 
 #include "test.h"
 
+#include "stdio.h"
 #include "string.h"
 
 #include "uapi/errno.h"
 
+#include "driver/block.h"
+#include "fs/fat32.h"
+#include "fs/pagecache.h"
 #include "fs/vfs.h"
 #include "mm/slab.h"
 #include "sched/sched.h"
@@ -70,6 +74,437 @@ static void release_deep_chain(void)
 {
     vfs_vnode_put(deep_leaf);
     deep_done = 1;
+}
+
+// A filesystem of one directory whose lookups each make a vnode, and which only knows "file".
+static int mfs_unmounted;
+static struct vfs_vnode mfs_root;
+
+static int mfs_read(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *offset)
+{
+    (void)file;
+    if (*offset != 0 || size < 3) {
+        return 0;
+    }
+    memcpy(buffer, "mfs", 3);
+    *offset = 3;
+    return 3;
+}
+
+static struct vfs_vnode_ops mfs_file_ops = {.read = mfs_read};
+
+static struct vfs_vnode *mfs_lookup(struct vfs_vnode *dir, const char *name)
+{
+    if (strcmp(name, "broken") == 0) {
+        return VFS_LOOKUP_ERROR(-EIO);
+    }
+    struct vfs_vnode *node = strcmp(name, "file") == 0 ? slab_alloc(sizeof(*node)) : NULL;
+    if (node) {
+        memset(node, 0, sizeof(*node));
+        node->ops = &mfs_file_ops;
+        node->parent = dir;
+        atomic_inc(&dir->refcount);
+        atomic_set(&node->refcount, 1);
+    }
+    return node;
+}
+
+static int mfs_readdir(struct vfs_file *file, void *buffer, size_t count)
+{
+    (void)file;
+    (void)buffer;
+    (void)count;
+    return 0;
+}
+
+static void mfs_unmount(struct vfs_mount *m)
+{
+    mfs_unmounted += m->fs_private == &mfs_unmounted;
+}
+
+static struct vfs_vnode_ops mfs_dir_ops = {.lookup = mfs_lookup, .readdir = mfs_readdir};
+static const struct vfs_fs mfs = {.name = "mfs", .unmounted = mfs_unmount};
+static struct vfs_vnode mfs_root = {
+    .type = VFS_VNODE_TYPE_DIR, .ops = &mfs_dir_ops, .refcount = ATOMIC_INIT(1)};
+
+static int make_file(const char *path, const char *text)
+{
+    int fd = vfs_open(path, O_RDWR | O_CREAT | O_TRUNC);
+    if (fd < 0) {
+        return fd;
+    }
+    int n = vfs_write(fd, text, strlen(text));
+    vfs_close(fd);
+    return n;
+}
+
+// What path reads as, up to a small limit; "" when it does not open.
+static const char *read_file(const char *path)
+{
+    static char text[32];
+    memset(text, 0, sizeof(text));
+    int fd = vfs_open(path, O_RDONLY);
+    if (fd >= 0) {
+        vfs_read(fd, text, sizeof(text) - 1);
+        vfs_close(fd);
+    }
+    return text;
+}
+
+static int times_listed(const char *path, const char *name)
+{
+    static struct dirent batch[4];
+    int found = 0, n;
+    int fd = vfs_open(path, O_RDONLY);
+    while (fd >= 0 && (n = vfs_readdir(fd, batch, sizeof(batch))) > 0) {
+        for (int i = 0; i < n; i++) {
+            found += strcmp(batch[i].d_name, name) == 0;
+        }
+    }
+    vfs_close(fd);
+    return found;
+}
+
+static struct vfs_vnode *resolve(const char *path)
+{
+    int err;
+    return vfs_resolve_path(path, NULL, &err);
+}
+
+// Whether both paths lead to one vnode.
+static int same_vnode(const char *a, const char *b)
+{
+    struct vfs_vnode *na = resolve(a), *nb = resolve(b);
+    int same = na && na == nb;
+    vfs_vnode_put(na);
+    vfs_vnode_put(nb);
+    return same;
+}
+
+static const char *cwd(void)
+{
+    static char path[128];
+    return vfs_getcwd(path, sizeof(path)) == 0 ? path : "";
+}
+
+static void test_vnode_identity(void)
+{
+    struct stat st;
+    vfs_mkdir("/tident");
+    vfs_mkdir("/tident/sub");
+    TEST_ASSERT_EQ("identity: file made", make_file("/tident/Mixed Case.txt", "one"), 3);
+
+    TEST_ASSERT("identity: one file, one vnode",
+                same_vnode("/tident/Mixed Case.txt", "/tident/Mixed Case.txt"));
+    TEST_ASSERT("identity: by any path to it",
+                same_vnode("/tident/sub/../mixed case.TXT", "/tident/Mixed Case.txt"));
+    TEST_ASSERT("identity: a directory too", same_vnode("/tident/sub", "/tident/sub/."));
+    TEST_ASSERT("identity: not another file", !same_vnode("/tident", "/tident/sub"));
+    TEST_ASSERT("identity: nor when the cache is empty between them", ({
+                    struct vfs_vnode *a = resolve("/tident/sub");
+                    vfs_test_drop_names();
+                    struct vfs_vnode *b = resolve("/tident/sub");
+                    int same = a && a == b;
+                    vfs_vnode_put(a);
+                    vfs_vnode_put(b);
+                    same;
+                }));
+    TEST_ASSERT("identity: a vnode a filesystem makes per lookup",
+                same_vnode("/proc/0/status", "/proc/0/status"));
+
+    // The name is the directory's spelling, whatever was typed.
+    vfs_chdir("/TIDENT/SUB");
+    TEST_ASSERT("identity: getcwd spells the name as it is stored",
+                strcmp(cwd(), "/tident/sub") == 0);
+
+    // a second lookup does not walk the directory, whether or not the name was there
+    vfs_test_drop_names();
+    vfs_stat("/tident/Mixed Case.txt", &st);
+    vfs_stat("/tident/none", &st);
+    unsigned long walks = fat32_test_dir_walks();
+    int hit = vfs_stat("/tident/Mixed Case.txt", &st);
+    int miss = vfs_stat("/tident/none", &st);
+    TEST_ASSERT_EQ("names: a second lookup walks no directory", fat32_test_dir_walks(), walks);
+    TEST_ASSERT_EQ("names: and finds the file", hit, 0);
+    TEST_ASSERT_EQ("names: and still misses the other", miss, -ENOENT);
+
+    // every change to a directory is seen by the next lookup in it
+    TEST_ASSERT_EQ("names: create a name known missing", make_file("/tident/none", "two"), 3);
+    TEST_ASSERT("names: it is there", strcmp(read_file("/tident/none"), "two") == 0);
+    vfs_stat("/tident/NONE", &st);
+    TEST_ASSERT_EQ("names: unlink it", vfs_unlink("/tident/none"), 0);
+    TEST_ASSERT_EQ("names: gone", vfs_stat("/tident/none", &st), -ENOENT);
+    TEST_ASSERT_EQ("names: gone under its other spelling", vfs_stat("/tident/NONE", &st), -ENOENT);
+    vfs_stat("/tident/dir", &st);
+    TEST_ASSERT_EQ("names: mkdir a name known missing", vfs_mkdir("/tident/dir"), 0);
+    TEST_ASSERT_EQ("names: it is there", vfs_stat("/tident/dir", &st), 0);
+    vfs_stat("/tident/dir/inner", &st);
+    TEST_ASSERT_EQ("names: rmdir it", vfs_rmdir("/tident/dir"), 0);
+    TEST_ASSERT_EQ("names: gone", vfs_stat("/tident/dir", &st), -ENOENT);
+
+    // more names than the cache holds
+    char path[48];
+    int right = 0;
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < 300; i++) {
+            snprintf(path, sizeof(path), "/tident/absent%d", i);
+            right += vfs_stat(path, &st) == -ENOENT;
+        }
+    }
+    TEST_ASSERT_EQ("names: a full cache still answers right", right, 600);
+    TEST_ASSERT_EQ("names: and still finds what is there", vfs_stat("/tident/sub", &st), 0);
+
+    // an open file and a working directory follow a rename
+    int fd = vfs_open("/tident/Mixed Case.txt", O_RDWR);
+    TEST_ASSERT_EQ("rename: file", vfs_rename("/tident/Mixed Case.txt", "/tident/sub/moved.txt"),
+                   0);
+    TEST_ASSERT_EQ("rename: old name gone", vfs_stat("/tident/Mixed Case.txt", &st), -ENOENT);
+    TEST_ASSERT("rename: an open file keeps its vnode", ({
+                    struct vfs_vnode *n = resolve("/tident/sub/moved.txt");
+                    int same = n && n == vfs_test_file_at(fd)->node;
+                    vfs_vnode_put(n);
+                    same;
+                }));
+    vfs_lseek(fd, 0, SEEK_END);
+    vfs_write(fd, "+more", 5);
+    vfs_test_drop_names();
+    TEST_ASSERT_EQ("rename: a write through it", vfs_stat("/tident/sub/moved.txt", &st), 0);
+    TEST_ASSERT_EQ("rename: reaches the entry under the new name", st.st_size, 8);
+    TEST_ASSERT_EQ("rename: the directory it is in", vfs_rename("/tident/sub", "/tident/was"), 0);
+    TEST_ASSERT("rename: getcwd follows", strcmp(cwd(), "/tident/was") == 0);
+    TEST_ASSERT_EQ("rename: to upper case", vfs_rename("/tident/was", "/tident/UP"), 0);
+    TEST_ASSERT_EQ("rename: is listed in upper", times_listed("/tident", "UP"), 1);
+    TEST_ASSERT("rename: getcwd agrees", strcmp(cwd(), "/tident/UP") == 0);
+    TEST_ASSERT_EQ("rename: and back", vfs_rename("/tident/up", "/tident/was"), 0);
+    TEST_ASSERT("rename: a relative path still works",
+                strcmp(read_file("moved.txt"), "one+more") == 0);
+
+    // replacing a file leaves the old one to whoever has it open
+    make_file("/tident/new", "new");
+    TEST_ASSERT_EQ("replace: rename over an open file",
+                   vfs_rename("/tident/new", "/tident/was/moved.txt"), 0);
+    char text[16] = {0};
+    TEST_ASSERT_EQ("replace: the old file still reads", vfs_pread(fd, text, 15, 0), 8);
+    TEST_ASSERT("replace: as itself", strcmp(text, "one+more") == 0);
+    TEST_ASSERT_EQ("replace: and can be cut", vfs_ftruncate(fd, 2), 0);
+    TEST_ASSERT("replace: the name leads to the new one",
+                strcmp(read_file("/tident/was/moved.txt"), "new") == 0);
+    vfs_close(fd);
+    TEST_ASSERT("replace: which outlives the old one's close",
+                strcmp(read_file("/tident/was/moved.txt"), "new") == 0);
+
+    // a removed directory takes no new files, though something still has it open
+    vfs_unlink("/tident/was/moved.txt");
+    TEST_ASSERT_EQ("removed: rmdir the working directory", vfs_rmdir("/tident/was"), 0);
+    TEST_ASSERT_EQ("removed: no file is created in it", vfs_open("x", O_RDWR | O_CREAT), -ENOENT);
+    TEST_ASSERT_EQ("removed: nor directory", vfs_mkdir("d"), -ENOENT);
+    vfs_chdir("/");
+
+    TEST_ASSERT_EQ("dot names cannot be removed", vfs_rmdir("/tident/."), -EINVAL);
+    TEST_ASSERT_EQ("identity: clean up", vfs_rmdir("/tident"), 0);
+}
+
+static void test_mounts(void)
+{
+    struct stat st;
+    char path[64];
+    const char *type = "";
+    int fds = 0;
+
+    vfs_mkdir("/tmnt");
+    vfs_mkdir("/tmnt/at");
+    make_file("/tmnt/at/file", "covered");
+
+    mfs_unmounted = 0;
+    TEST_ASSERT_EQ("mount: on a file is refused", vfs_mount("/tmnt/at/file", &mfs, NULL, &mfs_root),
+                   -ENOTDIR);
+    TEST_ASSERT_EQ("mount: below a missing directory is refused",
+                   vfs_mount("/tmnt/no/at", &mfs, NULL, &mfs_root), -ENOENT);
+    TEST_ASSERT_EQ("mount: below a subdirectory",
+                   vfs_mount("/tmnt/at", &mfs, &mfs_unmounted, &mfs_root), 0);
+    TEST_ASSERT_EQ("mount: twice on one place", vfs_mount("/tmnt/at", &mfs, NULL, &mfs_root),
+                   -EEXIST);
+    TEST_ASSERT_EQ("mount: one root in two places", vfs_mount("/tmnt", &mfs, NULL, &mfs_root),
+                   -EBUSY);
+
+    TEST_ASSERT("mount: reached by an absolute path",
+                strcmp(read_file("/tmnt/at/file"), "mfs") == 0);
+    vfs_chdir("/tmnt");
+    TEST_ASSERT("mount: reached by a relative one", strcmp(read_file("at/file"), "mfs") == 0);
+    TEST_ASSERT("mount: and by the filesystem's other spelling",
+                strcmp(read_file("/TMNT/AT/file"), "mfs") == 0);
+    vfs_test_drop_names();
+    TEST_ASSERT("mount: with nothing cached", strcmp(read_file("at/file"), "mfs") == 0);
+    vfs_chdir("at");
+    TEST_ASSERT("mount: getcwd inside it", strcmp(cwd(), "/tmnt/at") == 0);
+    TEST_ASSERT("mount: .. leaves it", same_vnode("/tmnt/at/..", "/tmnt"));
+    TEST_ASSERT("mount: its lookups share a vnode", same_vnode("/tmnt/at/file", "/tmnt/at/file"));
+    TEST_ASSERT_EQ("mount: a lookup's error is not a missing file",
+                   vfs_open("/tmnt/at/broken", O_RDWR | O_CREAT), -EIO);
+    vfs_chdir("/");
+
+    TEST_ASSERT_EQ("mount: its directory is listed once", times_listed("/tmnt", "at"), 1);
+    TEST_ASSERT_EQ("mount: rmdir of a mount point", vfs_rmdir("/tmnt/at"), -EBUSY);
+    TEST_ASSERT_EQ("mount: rename of a mount point", vfs_rename("/tmnt/at", "/tmnt/b"), -EBUSY);
+    vfs_mkdir("/tmnt/dir");
+    TEST_ASSERT_EQ("mount: rename onto one", vfs_rename("/tmnt/dir", "/tmnt/at"), -EBUSY);
+    TEST_ASSERT_EQ("mount: rename of what it is in", vfs_rename("/tmnt", "/tmnt2"), 0);
+    TEST_ASSERT("mount: moves it", strcmp(read_file("/tmnt2/at/file"), "mfs") == 0);
+    int listed = 0;
+    for (size_t i = 0; vfs_get_mount(i, path, sizeof(path), &type) == 0; i++) {
+        listed += strcmp(path, "/tmnt2/at") == 0 && strcmp(type, "mfs") == 0;
+    }
+    TEST_ASSERT_EQ("mount: and the list of mounts says so", listed, 1);
+
+    fds = vfs_open("/tmnt2/at/file", O_RDONLY);
+    TEST_ASSERT_EQ("unmount: not from inside it", vfs_unmount("/tmnt2/at/file"), -ENOENT);
+    TEST_ASSERT_EQ("unmount", vfs_unmount("/tmnt2/at"), 0);
+    TEST_ASSERT_EQ("unmount: the filesystem is told once", mfs_unmounted, 1);
+    TEST_ASSERT_EQ("unmount: an open file still reads", vfs_read(fds, path, 3), 3);
+    vfs_close(fds);
+    TEST_ASSERT_EQ("unmount: every reference is returned", mfs_root.refcount.counter, 1);
+    TEST_ASSERT("unmount: what was covered is back",
+                strcmp(read_file("/tmnt2/at/file"), "covered") == 0);
+
+    // a name the filesystem does not have can be a mount point too
+    TEST_ASSERT_EQ("made point: mount", vfs_mount("/tmnt2/made", &mfs, NULL, &mfs_root), 0);
+    TEST_ASSERT("made point: reached", strcmp(read_file("/tmnt2/made/file"), "mfs") == 0);
+    TEST_ASSERT_EQ("made point: listed", times_listed("/tmnt2", "made"), 1);
+    TEST_ASSERT_EQ("made point: mkdir finds it there", vfs_mkdir("/tmnt2/made"), -EEXIST);
+    TEST_ASSERT_EQ("made point: rmdir", vfs_rmdir("/tmnt2/made"), -EBUSY);
+    TEST_ASSERT_EQ("made point: the root cannot go first", vfs_unmount("/"), -EBUSY);
+    TEST_ASSERT_EQ("made point: unmount", vfs_unmount("/tmnt2/made"), 0);
+    TEST_ASSERT_EQ("made point: gone", vfs_stat("/tmnt2/made", &st), -ENOENT);
+
+    vfs_unlink("/tmnt2/at/file");
+    vfs_rmdir("/tmnt2/at");
+    vfs_rmdir("/tmnt2/dir");
+    TEST_ASSERT_EQ("mount: clean up", vfs_rmdir("/tmnt2"), 0);
+}
+
+// A filesystem in which "late" is made by someone else while the first lookup of it runs.
+static int late_lookups;
+static int late_made;
+
+static struct vfs_vnode *late_lookup(struct vfs_vnode *dir, const char *name)
+{
+    if (strcmp(name, "late") != 0) {
+        return NULL;
+    }
+    if (late_made) {
+        return mfs_lookup(dir, "file");
+    }
+    if (late_lookups++ == 0) {
+        vfs_mkdir("/tlate/late");
+    }
+    return NULL;
+}
+
+static int late_mkdir(struct vfs_vnode *parent, const char *name)
+{
+    (void)parent;
+    (void)name;
+    late_made = 1;
+    return 0;
+}
+
+static struct vfs_vnode_ops late_ops = {
+    .lookup = late_lookup, .mkdir = late_mkdir, .readdir = mfs_readdir, .names_cached = 1};
+static struct vfs_vnode late_root = {
+    .type = VFS_VNODE_TYPE_DIR, .ops = &late_ops, .refcount = ATOMIC_INIT(1)};
+
+static volatile int racers_stop;
+static volatile int racers_running;
+
+static void look_up_until_stopped(void)
+{
+    while (!racers_stop) {
+        vfs_vnode_put(resolve("/trace_dir/name"));
+        vfs_vnode_put(resolve("/trace_dir/other"));
+        sched_schedule();
+    }
+    __atomic_fetch_sub(&racers_running, 1, __ATOMIC_RELEASE);
+}
+
+// A lookup that ran while a name changed must not leave its answer behind.
+static void test_lookup_races(void)
+{
+    struct stat st;
+    late_lookups = late_made = 0;
+    TEST_ASSERT_EQ("races: mount", vfs_mount("/tlate", &mfs, NULL, &late_root), 0);
+    TEST_ASSERT_EQ("races: a lookup overtaken by a mkdir", vfs_stat("/tlate/late", &st), -ENOENT);
+    TEST_ASSERT_EQ("races: is not remembered", vfs_stat("/tlate/late", &st), 0);
+    TEST_ASSERT_EQ("races: unmount", vfs_unmount("/tlate"), 0);
+
+    int wrong = 0;
+    vfs_mkdir("/trace_dir");
+    racers_stop = 0;
+    racers_running = 2;
+    sched_create_task(look_up_until_stopped);
+    sched_create_task(look_up_until_stopped);
+
+    for (int i = 0; i < 40; i++) {
+        make_file("/trace_dir/name", "x");
+        wrong += vfs_stat("/trace_dir/name", &st) != 0;
+        vfs_rename("/trace_dir/name", "/trace_dir/other");
+        wrong += vfs_stat("/trace_dir/name", &st) != -ENOENT;
+        wrong += vfs_stat("/trace_dir/other", &st) != 0;
+        vfs_unlink("/trace_dir/other");
+        wrong += vfs_stat("/trace_dir/other", &st) != -ENOENT;
+    }
+    racers_stop = 1;
+    WAIT_UNTIL(racers_running == 0);
+    TEST_ASSERT_EQ("races: every change is seen at once", wrong, 0);
+    TEST_ASSERT_EQ("races: the lookups ended", racers_running, 0);
+    TEST_ASSERT_EQ("races: clean up", vfs_rmdir("/trace_dir"), 0);
+}
+
+// Slab use with nothing cached: neither names nor the device pages a directory was read from.
+static unsigned long slab_used_uncached(void)
+{
+    vfs_test_drop_names();
+    pagecache_drop_device(block_device_lookup("sd0"));
+    return slab_get_used();
+}
+
+// Every vnode and name a change to the tree makes is given back.
+// Paths whose last component is empty never reach a filesystem as a name.
+static void test_empty_names(void)
+{
+    struct stat st;
+    int before = times_listed("/", "");
+    TEST_ASSERT_EQ("empty: mkdir /", vfs_mkdir("/"), -EEXIST);
+    TEST_ASSERT_EQ("empty: mkdir //", vfs_mkdir("//"), -EEXIST);
+    TEST_ASSERT_EQ("empty: mkdir nothing", vfs_mkdir(""), -ENOENT);
+    TEST_ASSERT_EQ("empty: open nothing", vfs_open("", O_RDONLY), -ENOENT);
+    TEST_ASSERT_EQ("empty: create nothing", vfs_open("", O_RDWR | O_CREAT), -ENOENT);
+    TEST_ASSERT_EQ("empty: stat nothing", vfs_stat("", &st), -ENOENT);
+    TEST_ASSERT_EQ("empty: chdir nothing", vfs_chdir(""), -ENOENT);
+    vfs_mkdir("/tempty");
+    TEST_ASSERT_EQ("empty: rename to nothing", vfs_rename("/tempty", ""), -ENOENT);
+    TEST_ASSERT_EQ("empty: rename to /", vfs_rename("/tempty", "/"), -EINVAL);
+    TEST_ASSERT_EQ("empty: doubled slashes still work", vfs_mkdir("//tempty//in"), 0);
+    TEST_ASSERT_EQ("empty: clean up inside", vfs_rmdir("/tempty/in"), 0);
+    TEST_ASSERT_EQ("empty: clean up", vfs_rmdir("/tempty"), 0);
+    TEST_ASSERT_EQ("empty: no nameless entry was made", vfs_stat("/_~1", &st), -ENOENT);
+    TEST_ASSERT_EQ("empty: none is listed", times_listed("/", ""), before);
+}
+
+static void test_vnode_leaks(void)
+{
+    unsigned long before = slab_used_uncached();
+    for (int i = 0; i < 3; i++) {
+        vfs_mkdir("/tleak");
+        make_file("/tleak/a", "x");
+        vfs_rename("/tleak/a", "/tleak/b");
+        read_file("/proc/0/status");
+        vfs_mount("/tleak/m", &mfs, NULL, &mfs_root);
+        read_file("/tleak/m/file");
+        vfs_unmount("/tleak/m");
+        vfs_unlink("/tleak/b");
+        vfs_rmdir("/tleak");
+    }
+    TEST_ASSERT_EQ("nothing the tree held is left", slab_used_uncached(), before);
 }
 
 void test_vfs(void)
@@ -132,6 +567,26 @@ void test_vfs(void)
         memset(&st, 0, sizeof(st));
         TEST_ASSERT_EQ("stat scratch file", vfs_stat(SCRATCH_FILE, &st), 0);
         TEST_ASSERT_EQ("stat reports size", (int)st.st_size, 29);
+    }
+
+    // an open with no descriptor left leaves the file as it was, and makes none
+    {
+        int fds[VFS_MAX_FDS];
+        int n = 0;
+        while (n < VFS_MAX_FDS && (fds[n] = vfs_open(SCRATCH_FILE, O_RDONLY)) >= 0) {
+            n++;
+        }
+        int refused = vfs_open(SCRATCH_FILE, O_WRONLY | O_TRUNC);
+        int no_new = vfs_open("/tnofd.tmp", O_WRONLY | O_CREAT);
+        while (n > 0) {
+            vfs_close(fds[--n]);
+        }
+        struct stat st = {0};
+        TEST_ASSERT_EQ("no descriptor: open fails", refused, -ENFILE);
+        TEST_ASSERT_EQ("no descriptor: and does not truncate",
+                       vfs_stat(SCRATCH_FILE, &st) == 0 ? (int)st.st_size : -1, 29);
+        TEST_ASSERT_EQ("no descriptor: nor create", no_new, -ENFILE);
+        TEST_ASSERT_EQ("no descriptor: no file was made", vfs_stat("/tnofd.tmp", &st), -ENOENT);
     }
 
     // reopening must see the persisted contents, not a fresh file
@@ -329,8 +784,7 @@ void test_vfs(void)
         vfs_close(fd);
     }
 
-    // Two descriptors, two vnodes, one file: without revalidate the second
-    // writer records its own end-of-file over the first's.
+    // Two descriptors on one file agree on its size, so the second writer does not shrink it.
     {
         const char *f = "/tcoh.tmp";
         vfs_unlink(f);
@@ -556,6 +1010,12 @@ void test_vfs(void)
         TEST_ASSERT_EQ("a deep chain is released whole", deep_released, built);
         TEST_ASSERT_EQ("setup: the chain was built", built, DEEP_CHAIN);
     }
+
+    test_vnode_identity();
+    test_mounts();
+    test_lookup_races();
+    test_empty_names();
+    test_vnode_leaks();
 
     TEST_SUITE_END("VFS");
 }

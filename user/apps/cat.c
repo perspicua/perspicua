@@ -20,7 +20,11 @@ static int cat_file(int fd, const char *name)
     }
     int bytes_read;
     while ((bytes_read = read(fd, buf, 4096)) > 0) {
-        fwrite(buf, 1, (size_t)bytes_read, stdout);
+        // exit() reports it; reading on would only drop the rest.
+        if (fwrite(buf, 1, (size_t)bytes_read, stdout) != (size_t)bytes_read) {
+            free(buf);
+            return 1;
+        }
     }
     free(buf);
     if (bytes_read < 0) {

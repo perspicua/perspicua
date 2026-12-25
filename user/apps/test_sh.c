@@ -62,6 +62,11 @@ int main(void)
     EXPECT("echo one > " SCRATCH "; echo two >> " SCRATCH "; cat < " SCRATCH, "one\ntwo\n", 0);
     EXPECT("cd /bin; pwd", "/bin\n", 0);
 
+    // The shell runs these itself, and what they print is out before it exits or runs a program.
+    EXPECT("echo hi; exit", "hi\n", 0);
+    EXPECT("false; echo a; echo $?; sh -c 'echo b'; echo c", "a\n0\nb\nc\n", 0);
+    EXPECT("echo a & sleep 1; echo b", "a\nb\n", 0);
+
     // A shell reading a pipe or a file runs it as a script and exits at its end.
     EXPECT("echo 'echo inner-ran' | sh", "inner-ran\n", 0);
     EXPECT("echo 'echo l1' > " SCRATCH "; echo 'echo l2; false' >> " SCRATCH "; sh < " SCRATCH
@@ -85,6 +90,26 @@ int main(void)
     // The shell's own complaints go to stderr, never down the pipe.
     EXPECT("cat < /tsh_missing | wc -l > " SCRATCH "; cat " SCRATCH,
            "sh: /tsh_missing: No such file or directory\n       0\n", 0);
+
+    // Output the file refuses is an error, whether a program or a builtin wrote it.
+    EXPECT("seq 1 3 > /proc/loglevel; echo $?", "write error\n1\n", 0);
+    EXPECT("echo nosuchlevel > /proc/loglevel; echo $?", "write error\n1\n", 0);
+    EXPECT("cat < /bin/sh.elf > /proc/loglevel || echo failed", "write error\nfailed\n", 0);
+
+    // /dev/null takes any output, holds none of it, and reads as an empty file.
+    EXPECT("seq 1 5000 > /dev/null; echo $?; cat /dev/null; wc -c < /dev/null", "0\n       0\n", 0);
+    EXPECT("nosuchcmd > /dev/null 2>&1; echo $?; echo a >> /dev/null; echo $?", "127\n0\n", 0);
+
+    EXPECT("echo hi > /bin; echo $?", "sh: /bin: Is a directory\n1\n", 0);
+    EXPECT("echo hi >> /proc; echo $?", "sh: /proc: Is a directory\n1\n", 0);
+
+    // A redirection applies to a builtin the shell runs itself, and to no command at all.
+    EXPECT("echo data > " SCRATCH "; > " SCRATCH "; echo $?; wc -c < " SCRATCH, "0\n       0\n", 0);
+    EXPECT("echo data > " SCRATCH "; : > " SCRATCH "; wc -c < " SCRATCH, "       0\n", 0);
+    EXPECT("cd /nosuch 2> " SCRATCH "; echo $?; cat " SCRATCH,
+           "1\nsh: cd: /nosuch: No such file or directory\n", 0);
+    EXPECT("true > /nosuch/f; echo $?", "sh: /nosuch/f: No such file or directory\n1\n", 0);
+    EXPECT("false > " SCRATCH "; echo $?; echo still here", "1\nstill here\n", 0);
 
     // 127 for a command that is not there, 126 for one that is and will not run.
     EXPECT("echo hi > " SCRATCH "; " SCRATCH "; echo $?",

@@ -5,15 +5,6 @@
 #ifndef PERSPICUA_DRIVER_SD_H
 #define PERSPICUA_DRIVER_SD_H
 
-#include <stddef.h>
-
-#include "driver/block.h"
-
-int sd_read_blocks(struct block_device *dev, void *buffer, size_t start_block, size_t num_blocks);
-
-int sd_write_blocks(struct block_device *dev, const void *buffer, size_t start_block,
-                    size_t num_blocks);
-
 unsigned int sd_get_irq(void);
 
 /*
@@ -24,5 +15,10 @@ unsigned int sd_get_irq(void);
  * Returns 1 if a blocked task was woken (caller should call sched_schedule()), 0 otherwise.
  */
 int sd_handle_irq(void);
+
+#ifdef CONFIG_TESTS
+// Makes the next transfers report a bus error, whatever they moved.
+void sd_test_fail_next(int transfers);
+#endif
 
 #endif // PERSPICUA_DRIVER_SD_H

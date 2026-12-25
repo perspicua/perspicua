@@ -58,12 +58,29 @@ RUNNING THE TESTS
   just crash-test [kind] Build a crash-test kernel into build-crash/ with
                          deliberate crash injection (default kind: stack), boot
                          headless in QEMU, and assert expected panic output via
-                         scripts/run_crash_test.sh.
+                         scripts/run_crash_test.sh. The kind ubsan shifts
+                         out of range in a CONFIG_UBSAN kernel. The kind heap
+                         reads freed objects until one is a guard-pool
+                         sample, which faults. The kind
+                         watchdog runs the reset probe: every boot reports
+                         which RAM pages kept the last boot's pattern, then
+                         hangs until the watchdog resets the board; the test
+                         checks the second boot's report.
 
 Override configuration the same way as a normal build, e.g.:
   just cmake_args="-DCONFIG_SMP=OFF -DCONFIG_LOCKDEP=OFF" test
 An override lasts for that one command; the next `just test` without it builds
 the defaults again. `just config build-test` shows what the tree last built.
+lockdep is on by default in test builds only. To boot a normal build with it:
+  just cmake_args="-DCONFIG_LOCKDEP=ON" run
+
+UNDEFINED BEHAVIOUR. -DCONFIG_UBSAN=ON builds the kernel and its C library with
+-fsanitize=undefined, and CI runs the suites that way too:
+  just cmake_args="-DCONFIG_UBSAN=ON" test
+A failed check panics with "UBSan: <what>" and the file and line it happened on
+(kernel/core/ubsan.c). Userspace is not instrumented. Before the UART is probed
+no panic report can be printed: a run that shows only KDB's help stopped there,
+and a breakpoint on panic_full has the location.
 
 --------------------------------------------------------------------------------
 WHAT A RUN LOOKS LIKE
@@ -87,7 +104,8 @@ when ALL of the following are true:
   - The kernel printed none of FAIL_MARKERS, the errors that do not panic.
   - Job control and line editing at the live prompt held: Ctrl-Z at an idle
     prompt and a background `sh &` leave the shell reading, `fg` on a stopped
-    pipeline waits for every stage, and a terminal size report, the Delete key
+    pipeline waits for every stage, Ctrl-C ends a whole line, the cursor keys,
+    Ctrl-U and Ctrl-D edit or leave, and a terminal size report, the Delete key
     and a lone Esc leave no stray bytes on the command line.
   - Every line of the console burst, typed without waiting for each echo, came
     back intact. On a failure the harness prints /proc/tty's drop and error

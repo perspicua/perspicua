@@ -93,6 +93,18 @@ static int reserved_range_overlaps(unsigned long a_start, unsigned long a_end,
     return a_start < b_end && b_start < a_end;
 }
 
+int pmm_range_is_reserved(unsigned long phys_start, unsigned long size)
+{
+    for (unsigned int i = 0; i < pmm_reserved_range_count; i++) {
+        if (reserved_range_overlaps(phys_start, phys_start + size,
+                                    pmm_reserved_ranges[i].start_phys,
+                                    pmm_reserved_ranges[i].end_phys)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int range_overlaps_reserved_pfns(unsigned long start_pfn, unsigned long end_pfn)
 {
     for (unsigned int i = 0; i < pmm_reserved_range_count; i++) {
@@ -507,13 +519,93 @@ void *pmm_alloc_pages_nozero(unsigned long count)
     return (void *)P2V(pfn * PAGE_SIZE);
 }
 
+void pmm_clear_pages(void *vaddr, unsigned long count)
+{
+    unsigned long dczid;
+    asm volatile("mrs %0, dczid_el0" : "=r"(dczid));
+    if (dczid & (1UL << 4)) { // dc zva is switched off
+        memset(vaddr, 0, count * PAGE_SIZE);
+        return;
+    }
+
+    unsigned long block = 4UL << (dczid & 0xF);
+    unsigned long end = (unsigned long)vaddr + count * PAGE_SIZE;
+    for (unsigned long va = (unsigned long)vaddr; va < end; va += block) {
+        asm volatile("dc zva, %0" : : "r"(va) : "memory");
+    }
+}
+
 void *pmm_alloc_pages(unsigned long count)
 {
     void *vaddr = pmm_alloc_pages_nozero(count);
     if (vaddr) {
-        memset(vaddr, 0, (size_t)(1UL << get_order(count)) * PAGE_SIZE);
+        pmm_clear_pages(vaddr, 1UL << get_order(count));
     }
     return vaddr;
+}
+
+// Drops a reference with pmm_lock held; what is wrong with the page if it cannot.
+static const char *put_locked(unsigned long pfn)
+{
+    struct pmm_page *p = pfn_to_page(pfn);
+    if (p->is_free) {
+        return "pmm: double free";
+    }
+    if (p->refcount == 0) {
+        return "pmm: free with zero refcount";
+    }
+
+    p->refcount--;
+    if (p->refcount > 0) {
+        return NULL;
+    }
+    if (p->order > PMM_MAX_ORDER) {
+        return "pmm: corrupt page metadata";
+    }
+
+    pmm_free_pages_count += (1UL << p->order);
+    pmm_free_buddy_internal(pfn, p->order);
+    return NULL;
+}
+
+// Takes a reference with pmm_lock held; what is wrong with the page if it cannot.
+static const char *hold_locked(unsigned long pfn)
+{
+    struct pmm_page *p = pfn_to_page(pfn);
+    if (p->is_free) {
+        return "pmm: hold on free page";
+    }
+    if (p->refcount == (uint16_t)-1) {
+        return "pmm: refcount overflow";
+    }
+    p->refcount++;
+    return NULL;
+}
+
+static void each_locked(const unsigned long *phys, size_t n, const char *(*op)(unsigned long pfn))
+{
+    const char *bad = NULL;
+    unsigned long irq = spin_lock_irqsave(&pmm_lock);
+    for (size_t i = 0; i < n && !bad; i++) {
+        unsigned long pfn = phys[i] / PAGE_SIZE;
+        if (pfn < pmm_num_pages && !pfn_is_reserved(pfn)) {
+            bad = op(pfn);
+        }
+    }
+    spin_unlock_irqrestore(&pmm_lock, irq);
+    if (bad) {
+        PANIC(bad);
+    }
+}
+
+void pmm_hold_many(const unsigned long *phys, size_t n)
+{
+    each_locked(phys, n, hold_locked);
+}
+
+void pmm_free_many(const unsigned long *phys, size_t n)
+{
+    each_locked(phys, n, put_locked);
 }
 
 void pmm_free_pages(void *ptr)
@@ -526,67 +618,16 @@ void pmm_free_pages(void *ptr)
         PANIC("pmm: invalid pointer in free");
     }
 
-    unsigned long pfn = V2P((unsigned long)ptr) / PAGE_SIZE;
-    if (pfn >= pmm_num_pages || pfn_is_reserved(pfn)) {
-        return;
-    }
-
-    unsigned long irq = spin_lock_irqsave(&pmm_lock);
-    struct pmm_page *p = pfn_to_page(pfn);
-
-    if (p->is_free) {
-        spin_unlock_irqrestore(&pmm_lock, irq);
-        PANIC("pmm: double free");
-    }
-    if (p->refcount == 0) {
-        spin_unlock_irqrestore(&pmm_lock, irq);
-        PANIC("pmm: free with zero refcount");
-    }
-
-    p->refcount--;
-    if (p->refcount > 0) {
-        spin_unlock_irqrestore(&pmm_lock, irq);
-        return;
-    }
-
-    unsigned int order = p->order;
-    if (order > PMM_MAX_ORDER) {
-        spin_unlock_irqrestore(&pmm_lock, irq);
-        PANIC("pmm: corrupt page metadata");
-    }
-
-    pmm_free_pages_count += (1UL << order);
-    pmm_free_buddy_internal(pfn, order);
-
-    spin_unlock_irqrestore(&pmm_lock, irq);
+    unsigned long phys = V2P((unsigned long)ptr);
+    pmm_free_many(&phys, 1);
 }
 
 void pmm_hold_page(void *ptr)
 {
-    if (!ptr) {
-        return;
+    if (ptr) {
+        unsigned long phys = V2P((unsigned long)ptr);
+        pmm_hold_many(&phys, 1);
     }
-
-    unsigned long pfn = V2P((unsigned long)ptr) / PAGE_SIZE;
-    if (pfn >= pmm_num_pages || pfn_is_reserved(pfn)) {
-        return;
-    }
-
-    unsigned long irq = spin_lock_irqsave(&pmm_lock);
-    struct pmm_page *p = &pmm_page_array[pfn];
-
-    if (p->is_free) {
-        spin_unlock_irqrestore(&pmm_lock, irq);
-        PANIC("pmm: hold on free page");
-    }
-
-    if (p->refcount == (uint16_t)-1) {
-        spin_unlock_irqrestore(&pmm_lock, irq);
-        PANIC("pmm: refcount overflow");
-    }
-
-    p->refcount++;
-    spin_unlock_irqrestore(&pmm_lock, irq);
 }
 
 unsigned int pmm_page_refcount(void *ptr)

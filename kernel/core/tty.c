@@ -46,7 +46,7 @@ static size_t tty_tx_send_locked(struct tty *tty)
         }
         while (room-- > 0 && tail != head) {
             uart_tx_put(tty->tx_buffer[tail]);
-            tail = (tail + 1) % TTY_BUFFER_SIZE;
+            tail = (tail + 1) % TTY_TX_SIZE;
             sent++;
         }
     }
@@ -107,12 +107,12 @@ static void tty_pump_tx(struct tty *tty)
 static size_t tty_tx_space(const struct tty *tty)
 {
     size_t tail = __atomic_load_n(&tty->tx_tail, __ATOMIC_ACQUIRE);
-    return (tail + TTY_BUFFER_SIZE - tty->tx_head - 1) % TTY_BUFFER_SIZE;
+    return (tail + TTY_TX_SIZE - tty->tx_head - 1) % TTY_TX_SIZE;
 }
 
 static void tty_put_tx_char(struct tty *tty, char c)
 {
-    size_t next_tx_head = (tty->tx_head + 1) % TTY_BUFFER_SIZE;
+    size_t next_tx_head = (tty->tx_head + 1) % TTY_TX_SIZE;
     if (next_tx_head != __atomic_load_n(&tty->tx_tail, __ATOMIC_ACQUIRE)) {
         tty->tx_buffer[tty->tx_head] = c;
         __atomic_store_n(&tty->tx_head, next_tx_head, __ATOMIC_RELEASE);
@@ -127,11 +127,11 @@ static int tty_rx_ready(struct tty *tty)
 
 void tty_init(struct tty *tty)
 {
-    memset(tty->rx_buffer, 0, TTY_BUFFER_SIZE);
+    memset(tty->rx_buffer, 0, TTY_RX_SIZE);
     tty->rx_head = 0;
     tty->rx_tail = 0;
 
-    memset(tty->tx_buffer, 0, TTY_BUFFER_SIZE);
+    memset(tty->tx_buffer, 0, TTY_TX_SIZE);
     tty->tx_head = 0;
     tty->tx_tail = 0;
 
@@ -220,7 +220,7 @@ void tty_handle_rx(struct tty *tty, char c)
         return;
     }
 
-    size_t next_rx_head = (tty->rx_head + 1) % TTY_BUFFER_SIZE;
+    size_t next_rx_head = (tty->rx_head + 1) % TTY_RX_SIZE;
     if (next_rx_head != tty->rx_tail) {
         tty->rx_buffer[tty->rx_head] = c;
         tty->rx_head = next_rx_head;
@@ -265,7 +265,7 @@ int tty_read(struct tty *tty, struct vfs_file *file, char *buf, size_t count)
     size_t n = 0;
     while (tty->rx_head != tty->rx_tail && n < count) {
         buf[n++] = tty->rx_buffer[tty->rx_tail];
-        tty->rx_tail = (tty->rx_tail + 1) % TTY_BUFFER_SIZE;
+        tty->rx_tail = (tty->rx_tail + 1) % TTY_RX_SIZE;
     }
 
     spin_unlock_irqrestore(&tty->lock, flags);
@@ -306,10 +306,7 @@ int tty_write(struct tty *tty, const char *buf, size_t count)
     tty_pump_tx(tty);
     spin_unlock_irqrestore(&tty->lock, flags);
 
-    // A glyph at a time, after tty->lock is dropped, so no lock is held across the whole write.
-    for (size_t i = 0; i < queued; i++) {
-        fb_console_putc(buf[i]);
-    }
+    fb_console_write(buf, queued);
 
     return queued ? (int)queued : err;
 }

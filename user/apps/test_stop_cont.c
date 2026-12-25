@@ -3,6 +3,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <syscall.h>
 #include <wait.h>
@@ -55,6 +56,42 @@ static int drain(int fd)
         total += n;
     }
     return total;
+}
+
+// Polls /proc for up to a second until pid is in state.
+static int reaches_state(int pid, const char *state)
+{
+    char path[32], buf[512], line[32];
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    snprintf(line, sizeof(line), "State:  %s\n", state);
+    for (int i = 0; i < 100; i++) {
+        int fd = open(path, O_RDONLY);
+        int n = fd < 0 ? 0 : read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        buf[n > 0 ? n : 0] = '\0';
+        if (strstr(buf, line)) {
+            return 1;
+        }
+        usleep(10 * 1000);
+    }
+    return 0;
+}
+
+static void test_state_in_proc(void)
+{
+    int pid = fork();
+    if (pid == 0) {
+        while (1) {
+            usleep(1000 * 1000);
+        }
+    }
+    CHECK(reaches_state(pid, "blocked"));
+    kill(pid, SIGSTOP);
+    CHECK(reaches_state(pid, "stopped"));
+    kill(pid, SIGCONT);
+    CHECK(reaches_state(pid, "blocked"));
+    kill_and_reap(pid);
+    CHECK(reaches_state(getpid(), "running"));
 }
 
 static void test_observable_stop_cont(void)
@@ -249,6 +286,7 @@ static void test_orphaned_stopped_group(void)
 
 int main(void)
 {
+    test_state_in_proc();
     test_observable_stop_cont();
     test_kill_stopped_task();
     test_cont_racing_stop();

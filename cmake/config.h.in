@@ -14,7 +14,7 @@
 #cmakedefine CONFIG_LOCKDEP
 #cmakedefine CONFIG_KDB_ON_PANIC
 #cmakedefine CONFIG_TESTS
-#cmakedefine CONFIG_DEBUG_LOG
+#cmakedefine CONFIG_UBSAN
 
 #define CONFIG_CRASH_TEST    "@CONFIG_CRASH_TEST@"
 #define CONFIG_NR_CPUS       @CONFIG_NR_CPUS@

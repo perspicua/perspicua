@@ -27,6 +27,7 @@ jobs:
           - { name: smp-off, type: RelWithDebInfo, args: "-DCONFIG_SMP=OFF" }
           - { name: lockdep-off, type: RelWithDebInfo, args: "-DCONFIG_LOCKDEP=OFF" }
           - { name: debug, type: Debug, args: "" }
+          - { name: ubsan, type: RelWithDebInfo, args: "-DCONFIG_UBSAN=ON" }
 
     steps:
       # git before checkout, or checkout fetches a tarball and the kernel's version reads "unknown".
@@ -62,6 +63,20 @@ jobs:
         if: matrix.name == 'default'
         run: just crash_timeout=120 crash-test
 
+      - name: Guard Pool Crash Test
+        if: matrix.name == 'default'
+        run: just crash_timeout=120 crash-test heap
+
+      # A hang resets the board, and the next boot says that is why.
+      - name: Watchdog Crash Test
+        if: matrix.name == 'default'
+        run: just crash_timeout=120 crash-test watchdog
+
+      # The suites pass just as well if the handlers are never reached.
+      - name: UBSan Crash Test
+        if: matrix.name == 'ubsan'
+        run: just crash_timeout=120 crash-test ubsan
+
       # The library's own sources, built for the host and compared with the host's libc.
       - name: Host libc comparison
         if: matrix.name == 'default'
@@ -69,7 +84,7 @@ jobs:
 
   # The kernel that ships has no test code compiled in, so it is built on its own.
   build:
-    name: build (${{ matrix.type }}, CONFIG_TESTS=OFF)
+    name: build (${{ matrix.name }}, CONFIG_TESTS=OFF)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     container:
@@ -77,7 +92,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        type: [ RelWithDebInfo, Release ]
+        include:
+          - { name: RelWithDebInfo, type: RelWithDebInfo, args: "" }
+          - { name: Release, type: Release, args: "" }
+          - { name: lockdep-on, type: RelWithDebInfo, args: "-DCONFIG_LOCKDEP=ON" }
 
     steps:
       - name: Install dependencies
@@ -97,8 +115,8 @@ jobs:
           just-version: 1.55.1
 
       - name: Build
-        run: just build ${{ matrix.type }}
+        run: just cmake_args="${{ matrix.args }}" build ${{ matrix.type }}
 
       # Test-only code could hide a boot failure, so the shipping kernel gets its own tree and a boot.
       - name: Boot
-        run: just boot_timeout=120 boot-test ${{ matrix.type }}
+        run: just cmake_args="${{ matrix.args }}" boot_timeout=120 boot-test ${{ matrix.type }}

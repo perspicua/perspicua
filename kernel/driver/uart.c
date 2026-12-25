@@ -103,12 +103,12 @@ static int pl011_uart_probe(struct device *dev)
 
     uart_ready = 1;
 
-    cached_uart_irq = devm_get_irq(dev, 0);
+    cached_uart_irq = device_irq(dev->fdt_node, 0);
     if (!cached_uart_irq) {
         cached_uart_irq = 153; // Fallback for BCM2711
     }
 
-    int err = request_irq(cached_uart_irq, uart_irq_handler, NULL, "uart");
+    int err = devm_request_irq(dev, cached_uart_irq, uart_irq_handler, NULL, "uart");
     if (err != 0) {
         pr_warn("uart: could not claim IRQ %u; input will not work\n", cached_uart_irq);
     }
@@ -217,9 +217,14 @@ void uart_write_locked(const char *buf, size_t len)
     spin_unlock_irqrestore(&uart_tx_lock, flags);
 }
 
+int uart_rx_ready(void)
+{
+    return !(mmio_read_relaxed(uart_fr) & UART_FR_RXFE);
+}
+
 char uart_getc(void)
 {
-    while (mmio_read_relaxed(uart_fr) & UART_FR_RXFE) {
+    while (!uart_rx_ready()) {
         asm volatile("nop");
     }
     return (char)(mmio_read_relaxed(uart_dr) & 0xFF);

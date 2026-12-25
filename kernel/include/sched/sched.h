@@ -9,6 +9,8 @@
 
 #include "arch/cpu.h"
 
+#include "core/ktimer.h"
+#include "core/lock.h"
 #include "mm/pmm.h"
 
 // Peak use measured ~11 KB, an IRQ inside a filesystem syscall; the total is a power of two.
@@ -68,18 +70,44 @@ struct cpu_context {
     #define LOCKDEP_TASK_HELD 8
 #endif
 
+#define SCHED_ANY_CPU (-1)
+
+struct kthread;
+struct process;
+
+/*
+ * The scheduler holds one reference from a task's creation until it has died and left its core.
+ * That one covers every pointer the scheduler keeps itself: the run queues, the cores' current,
+ * previous and dead tasks, the armed sleep_timer, and the list of all tasks. Whoever else stores a
+ * pointer to a task takes its own, and the last put frees the stack and the task.
+ */
 struct task {
+    atomic_t refs;
     struct cpu_context context;
     unsigned long ttbr0;
     enum sched_task_state state;
-    unsigned long wake_time;
     unsigned long id;
     uint32_t pid;
     unsigned char *stack;
     struct task *rq_next;
-    struct task *sleep_next;
+    // Readies a BLOCKED task at its sleep or wait deadline.
+    struct ktimer sleep_timer;
     int skip_signals;
     volatile int on_core;
+    // The only core whose run queue takes the task, or SCHED_ANY_CPU.
+    int pinned_cpu;
+    // The kernel-thread handle the task runs for, or NULL.
+    struct kthread *kthread;
+    // The process the task runs in, with a reference; NULL for a kernel task.
+    struct process *process;
+    // Links every task, from creation until cleanup frees it; see sched_for_each_task.
+    struct task *all_prev;
+    struct task *all_next;
+
+    // When an uninterruptible wait with no timeout began (ms); 0 outside one. The hung-task
+    // detector reads it, and sets hung_reported so a stuck task is reported once per wait.
+    unsigned long uninterruptible_since;
+    int hung_reported;
 
     int in_syscall;
     uint64_t syscall_arg0;
@@ -102,20 +130,36 @@ struct task {
 #endif
 };
 
-void sched_enqueue(int cpu, struct task *t);
+struct sched_stats {
+    uint64_t context_switches;
+    uint64_t idle_count;
+};
+
+// Puts t on the calling core's run queue, or on the one it is pinned to, and wakes an idle core
+// that can run it. The caller may be preemptible.
+void sched_enqueue(struct task *t);
 void sched_init(void);
 void sched_secondary_init(void);
 int sched_create_task(void (*entry)(void));
+// A kernel task that will run entry(arg), kept on cpu unless that is SCHED_ANY_CPU. Not yet
+// queued, so the caller can finish setting it up before sched_enqueue; NULL if cpu is not an
+// online core or memory is short.
+struct task *sched_create_kernel_task(void (*entry)(void *), void *arg, int cpu);
 struct task *sched_create_user_task(unsigned long forged_sp, unsigned long forged_lr,
-                                    uintptr_t kstack_base, uint32_t pid);
-// Longer sleeps are cut to this, so every live deadline stays within the queue's signed compare.
+                                    uintptr_t kstack_base, struct process *p);
+
+// Both take NULL, which is what runs before the scheduler is up.
+struct task *sched_task_get(struct task *t);
+void sched_task_put(struct task *t);
+// Longer sleeps are cut to this, so ms deadlines stay within their signed compares.
 #define SCHED_SLEEP_MAX_MS (0x7FFFFFFFFFFFFFFFUL / 4)
 
-// The tick at which ms from now ends, ms capped at SCHED_SLEEP_MAX_MS.
+// The system time (ms) by which at least ms will have passed, ms capped at SCHED_SLEEP_MAX_MS.
 unsigned long sched_deadline(unsigned long ms);
 
 void sched_sleep_ms(unsigned long ms);
-unsigned long sched_sleep_ms_interruptible(unsigned long ms);
+// Until deadline, from sched_deadline, or an earlier signal or wakeup.
+void sched_sleep_until_interruptible(unsigned long deadline);
 void sched_schedule(void);
 void sched_unblock(struct task *t);
 void sched_continue(struct task *t);
@@ -123,7 +167,14 @@ int sched_task_set_blocked(struct task *t);
 int sched_task_set_stopped(struct task *t);
 int sched_task_is_idle(const struct task *t);
 
-// Wakes a BLOCKED task at deadline (ms) unless something wakes it first.
+// Calls fn on every task, with the task list locked and IRQs masked: fn must not sleep, and
+// must not create a task or take a scheduler lock.
+void sched_for_each_task(void (*fn)(struct task *t, void *arg), void *arg);
+
+// True once cpu has its idle task; false for a number no core has.
+int sched_core_online(int cpu);
+
+// Wakes a BLOCKED task at deadline (ms) unless something wakes it first. Armed on this core.
 void sched_timeout_arm(struct task *t, unsigned long deadline);
 void sched_timeout_cancel(struct task *t);
 void sched_exit_current(void) __attribute__((noreturn));
@@ -133,6 +184,7 @@ struct task *sched_current_task(void);
 uint64_t sched_task_cpu_ticks(struct task *t);
 // Busy and idle ticks of a core since it came online; -1 if it never did.
 int sched_core_cpu_ticks(int cpu, uint64_t *busy, uint64_t *idle);
+struct sched_stats sched_core_stats(int cpu);
 void sched_return_to_user(void);
 // task_wrapper_asm runs this first, as a task's first run never returns into sched_schedule.
 void sched_task_start(void);
@@ -140,11 +192,14 @@ void sched_task_start(void);
 extern void switch_context(struct cpu_context *prev, struct cpu_context *next);
 
 #ifdef CONFIG_TESTS
-// True while a task is linked in the timed sleep queue.
+// True while a task's timed wakeup is armed.
 int sched_test_in_sleep_queue(const struct task *t);
 
 // True while a task is linked in any CPU run queue.
 int sched_test_in_run_queue(const struct task *t);
+
+// Whether any list or per-core pointer of the scheduler's still names a task.
+int sched_test_task_linked(struct task *t);
 
 // TTBR0 the scheduler would install for a process.
 unsigned long sched_test_task_ttbr0_for(uint32_t pid);
@@ -152,12 +207,5 @@ unsigned long sched_test_task_ttbr0_for(uint32_t pid);
 // True while this core still holds the task it last switched away from off the run queues.
 int sched_test_prev_pending(void);
 #endif
-
-struct sched_stats {
-    uint64_t context_switches;
-    uint64_t idle_count;
-};
-
-extern struct sched_stats core_sched_stats[CPU_MAX_CORES];
 
 #endif // PERSPICUA_SCHED_SCHED_H

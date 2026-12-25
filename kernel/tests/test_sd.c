@@ -3,9 +3,11 @@
 
 #include "test.h"
 #include "driver/block.h"
+#include "driver/sd.h"
 #include "string.h"
 #include "uapi/fcntl.h"
 #include "sched/sched.h"
+#include "fs/pagecache.h"
 #include "fs/vfs.h"
 #include "uapi/errno.h"
 
@@ -14,19 +16,6 @@
 
 // The multi-block checks use the card's last sectors, saved first and restored after.
 #define SCRATCH_BLOCKS 16
-
-static struct block_device *race_dev;
-static size_t race_block;
-static const uint8_t *race_data;
-static int race_fired;
-
-static void write_during_fill(struct block_device *dev, size_t start, size_t count)
-{
-    if (dev == race_dev && start <= race_block && race_block < start + count) {
-        block_test_before_fill = NULL;
-        race_fired = dev->write_blocks(dev, race_data, race_block, 1) == 0;
-    }
-}
 
 #define SHARED_BLOCKS 64
 
@@ -65,8 +54,8 @@ void test_sd(void)
     TEST_ASSERT("sd0 name", strcmp(dev->name, "sd0") == 0);
     TEST_ASSERT_EQ("block size", dev->block_size, 512);
     TEST_ASSERT("block count nonzero", dev->block_count > 0);
-    TEST_ASSERT("read_blocks bound", dev->read_blocks != NULL);
-    TEST_ASSERT("write_blocks bound", dev->write_blocks != NULL);
+    TEST_ASSERT("submit bound", dev->submit != NULL);
+    TEST_ASSERT("nothing in flight", dev->in_flight == NULL);
 
     // lookup of an unregistered name must not invent a device
     TEST_ASSERT("lookup unknown returns NULL", block_device_lookup("no_such_dev") == NULL);
@@ -81,9 +70,8 @@ void test_sd(void)
     static uint8_t buf[512];
     memset(buf, 0xA5, sizeof(buf));
 
-    // Mount cached block 0, so each read below drops the cache to reach the card.
-    block_cache_invalidate();
-    int res = dev->read_blocks(dev, buf, 0, 1);
+    // block_read reaches the card itself: caching is the page cache's, above this layer.
+    int res = block_read(dev, buf, 0, 1);
     TEST_ASSERT_EQ("read block 0", res, 0);
     TEST_ASSERT_EQ("boot sig low", buf[BOOT_SIG_OFFSET], 0x55);
     TEST_ASSERT_EQ("boot sig high", buf[BOOT_SIG_OFFSET + 1], 0xAA);
@@ -91,14 +79,13 @@ void test_sd(void)
     // a second read of the same block must return identical bytes
     static uint8_t buf2[512];
     memset(buf2, 0x5A, sizeof(buf2));
-    block_cache_invalidate();
-    TEST_ASSERT_EQ("reread block 0", dev->read_blocks(dev, buf2, 0, 1), 0);
+    TEST_ASSERT_EQ("reread block 0", block_read(dev, buf2, 0, 1), 0);
     TEST_ASSERT("reads are consistent", memcmp(buf, buf2, 512) == 0);
 
     // a zero-block read is a no-op that must leave the buffer alone
     static uint8_t untouched[512];
     memset(untouched, 0x3C, sizeof(untouched));
-    TEST_ASSERT_EQ("zero-block read", dev->read_blocks(dev, untouched, 0, 0), 0);
+    TEST_ASSERT_EQ("zero-block read", block_read(dev, untouched, 0, 0), 0);
     int untouched_ok = 1;
     for (int i = 0; i < 512; i++) {
         if (untouched[i] != 0x3C) {
@@ -110,8 +97,7 @@ void test_sd(void)
     // multi-block read must place block 0 at the front, unchanged
     static uint8_t multi[1024];
     memset(multi, 0, sizeof(multi));
-    block_cache_invalidate();
-    TEST_ASSERT_EQ("two-block read", dev->read_blocks(dev, multi, 0, 2), 0);
+    TEST_ASSERT_EQ("two-block read", block_read(dev, multi, 0, 2), 0);
     TEST_ASSERT("multi-block block 0 matches", memcmp(multi, buf, 512) == 0);
 
     /*
@@ -123,7 +109,7 @@ void test_sd(void)
     static uint8_t pattern[512];
     static uint8_t readback[512];
 
-    int rd_orig = dev->read_blocks(dev, orig, scratch, 1);
+    int rd_orig = block_read(dev, orig, scratch, 1);
     int wr = -1, rd_back = -1, restore = -1, restore_ok = 0;
 
     if (rd_orig == 0) {
@@ -131,19 +117,16 @@ void test_sd(void)
             pattern[i] = (uint8_t)(i ^ 0x5A);
         }
 
-        wr = dev->write_blocks(dev, pattern, scratch, 1);
+        wr = block_write(dev, pattern, scratch, 1);
 
-        // The write went through the cache too; only a dropped cache proves the card has it.
-        block_cache_invalidate();
         memset(readback, 0, sizeof(readback));
-        rd_back = dev->read_blocks(dev, readback, scratch, 1);
+        rd_back = block_read(dev, readback, scratch, 1);
 
-        restore = dev->write_blocks(dev, orig, scratch, 1);
-        block_cache_invalidate();
+        restore = block_write(dev, orig, scratch, 1);
 
         static uint8_t verify[512];
         memset(verify, 0, sizeof(verify));
-        if (restore == 0 && dev->read_blocks(dev, verify, scratch, 1) == 0) {
+        if (restore == 0 && block_read(dev, verify, scratch, 1) == 0) {
             restore_ok = (memcmp(verify, orig, 512) == 0);
         }
     }
@@ -156,35 +139,6 @@ void test_sd(void)
     TEST_ASSERT("scratch block restored", restore_ok != 0);
 
     /*
-     * A write that lands between a read's device access and its cache fill
-     * must not be undone by the fill: the next read has to see the write.
-     */
-    {
-        static uint8_t before[512], newer[512], second[512];
-        memset(before, 0xA1, sizeof(before));
-        memset(newer, 0xB2, sizeof(newer));
-        int setup = dev->write_blocks(dev, before, scratch, 1);
-        block_cache_invalidate();
-
-        race_dev = dev;
-        race_block = scratch;
-        race_data = newer;
-        block_test_before_fill = write_during_fill;
-        static uint8_t first[512];
-        int first_rc = dev->read_blocks(dev, first, scratch, 1);
-        block_test_before_fill = NULL;
-
-        int second_rc = dev->read_blocks(dev, second, scratch, 1);
-        int put_back = dev->write_blocks(dev, orig, scratch, 1);
-        block_cache_invalidate();
-
-        TEST_ASSERT("race: setup and reads succeed", setup == 0 && first_rc == 0 && second_rc == 0);
-        TEST_ASSERT("race: the write landed inside the read", race_fired);
-        TEST_ASSERT("race: the next read sees the write", memcmp(second, newer, 512) == 0);
-        TEST_ASSERT_EQ("race: scratch block put back", put_back, 0);
-    }
-
-    /*
      * Multi-block transfers, in shapes of 1, 13 and 2 blocks across the
      * scratch range. Every block of the pattern differs, so a block landing
      * in the wrong place shows. Everything is put back before any assert.
@@ -193,7 +147,7 @@ void test_sd(void)
     static uint8_t saved[SCRATCH_BLOCKS * 512];
     static uint8_t blocks[SCRATCH_BLOCKS * 512];
     static uint8_t got[SCRATCH_BLOCKS * 512];
-    int saved_rc = dev->read_blocks(dev, saved, base, SCRATCH_BLOCKS);
+    int saved_rc = block_read(dev, saved, base, SCRATCH_BLOCKS);
     int w1 = -1, w13 = -1, w2 = -1, whole_rc = -1, whole_ok = 0, singles_ok = 0;
     int back_rc = -1, back_ok = 0;
 
@@ -201,28 +155,24 @@ void test_sd(void)
         for (size_t i = 0; i < sizeof(blocks); i++) {
             blocks[i] = (uint8_t)((i / 512) * 31 + (i % 512) * 7 + 1);
         }
-        w1 = dev->write_blocks(dev, blocks, base, 1);
-        w13 = dev->write_blocks(dev, blocks + 512, base + 1, 13);
-        w2 = dev->write_blocks(dev, blocks + 14 * 512, base + 14, 2);
+        w1 = block_write(dev, blocks, base, 1);
+        w13 = block_write(dev, blocks + 512, base + 1, 13);
+        w2 = block_write(dev, blocks + 14 * 512, base + 14, 2);
 
-        block_cache_invalidate();
         memset(got, 0, sizeof(got));
-        whole_rc = dev->read_blocks(dev, got, base, SCRATCH_BLOCKS);
+        whole_rc = block_read(dev, got, base, SCRATCH_BLOCKS);
         whole_ok = memcmp(got, blocks, sizeof(blocks)) == 0;
 
-        block_cache_invalidate();
         singles_ok = 1;
         for (size_t b = 0; b < SCRATCH_BLOCKS; b++) {
             memset(got, 0, 512);
-            if (dev->read_blocks(dev, got, base + b, 1) != 0
-                || memcmp(got, blocks + b * 512, 512) != 0) {
+            if (block_read(dev, got, base + b, 1) != 0 || memcmp(got, blocks + b * 512, 512) != 0) {
                 singles_ok = 0;
             }
         }
 
-        back_rc = dev->write_blocks(dev, saved, base, SCRATCH_BLOCKS);
-        block_cache_invalidate();
-        if (back_rc == 0 && dev->read_blocks(dev, got, base, SCRATCH_BLOCKS) == 0) {
+        back_rc = block_write(dev, saved, base, SCRATCH_BLOCKS);
+        if (back_rc == 0 && block_read(dev, got, base, SCRATCH_BLOCKS) == 0) {
             back_ok = memcmp(got, saved, sizeof(saved)) == 0;
         }
     }
@@ -241,14 +191,15 @@ void test_sd(void)
     {
         static uint8_t kept[SHARED_BLOCKS * 512], marks[SHARED_BLOCKS * 512];
         shared_base = dev->block_count - SHARED_BLOCKS;
-        int kept_rc = dev->read_blocks(dev, kept, shared_base, SHARED_BLOCKS);
+        int kept_rc = block_read(dev, kept, shared_base, SHARED_BLOCKS);
         for (size_t i = 0; i < sizeof(marks); i++) {
             marks[i] = (uint8_t)(i % 512 == 0   ? (i / 512) & 0xFF
                                  : i % 512 == 1 ? (i / 512) >> 8
                                                 : 0x5C);
         }
-        int marked = kept_rc == 0 && dev->write_blocks(dev, marks, shared_base, SHARED_BLOCKS) == 0;
-        block_cache_invalidate(); // each read then sleeps on the card, which is where they overlap
+        int marked = kept_rc == 0 && block_write(dev, marks, shared_base, SHARED_BLOCKS) == 0;
+        // Each read then sleeps on the card, which is where they overlap.
+        pagecache_drop_device(dev);
 
         int fd = vfs_open("/dev/sd0", O_RDONLY);
         int setup = marked && fd >= 0
@@ -270,9 +221,9 @@ void test_sd(void)
         for (int i = 0; i < SHARED_BLOCKS; i++) {
             all &= shared_seen[i];
         }
-        int restored =
-            kept_rc == 0 && dev->write_blocks(dev, kept, shared_base, SHARED_BLOCKS) == 0;
-        block_cache_invalidate();
+        int restored = kept_rc == 0 && block_write(dev, kept, shared_base, SHARED_BLOCKS) == 0;
+        // Written past the page cache, so its copies of these blocks are stale.
+        pagecache_drop_device(dev);
 
         TEST_ASSERT("shared offset: setup", setup);
         TEST_ASSERT("shared offset: no block is read twice", setup && shared_dupes == 0);
@@ -280,9 +231,35 @@ void test_sd(void)
         TEST_ASSERT("shared offset: blocks put back", restored);
     }
 
-    static uint8_t spill[1024];
-    TEST_ASSERT_EQ("a read running off the end is refused",
-                   dev->read_blocks(dev, spill, dev->block_count - 1, 2), -EINVAL);
+    // A bus error is tried again, up to three times in all.
+    {
+        size_t last = dev->block_count - 1;
+        sd_test_fail_next(2);
+        TEST_ASSERT_EQ("a read survives two bus errors", block_read(dev, buf2, 0, 1), 0);
+        TEST_ASSERT("with the right bytes", memcmp(buf, buf2, 512) == 0);
+        sd_test_fail_next(2);
+        TEST_ASSERT_EQ("so does a write", block_write(dev, orig, last, 1), 0);
+        sd_test_fail_next(3);
+        TEST_ASSERT_EQ("three in a row fail the request", block_read(dev, buf2, 0, 1), -EIO);
+        sd_test_fail_next(0);
+        TEST_ASSERT_EQ("and the next one works", block_read(dev, buf2, 0, 1), 0);
+    }
+
+    // The block layer refuses any request that leaves the device, before the driver sees it.
+    {
+        static uint8_t spill[1024];
+        size_t end = dev->block_count;
+        TEST_ASSERT_EQ("a read running off the end is refused", block_read(dev, spill, end - 1, 2),
+                       -EIO);
+        TEST_ASSERT_EQ("a read starting past the end is refused", block_read(dev, spill, end, 1),
+                       -EIO);
+        TEST_ASSERT_EQ("a read whose end wraps around is refused",
+                       block_read(dev, spill, (size_t)-1, 2), -EIO);
+        TEST_ASSERT_EQ("a write running off the end is refused",
+                       block_write(dev, spill, end - 1, 2), -EIO);
+        TEST_ASSERT_EQ("the last block still reads", block_read(dev, spill, end - 1, 1), 0);
+        TEST_ASSERT_EQ("an empty request at the end is fine", block_read(dev, spill, end, 0), 0);
+    }
 
     TEST_SUITE_END("SD Driver");
 }

@@ -21,7 +21,11 @@ void lockdep_might_sleep(void);
 void lockdep_acquire_sleep(const void *lock);
 void lockdep_release_sleep(const void *lock);
 void lockdep_assert_no_sleep_locks(const char *where);
-void lockdep_assert_preemptible(void);
+// what is the call that no spinlock may be held for.
+void lockdep_assert_preemptible(const char *what);
+
+// name is the per-CPU variable being reached.
+void lockdep_assert_preempt_off(const char *name);
 
     #ifdef CONFIG_TESTS
 void lockdep_test_quiet(int on);
@@ -53,7 +57,14 @@ static inline void lockdep_assert_no_sleep_locks(const char *where)
 {
     (void)where;
 }
-static inline void lockdep_assert_preemptible(void) {}
+static inline void lockdep_assert_preemptible(const char *what)
+{
+    (void)what;
+}
+static inline void lockdep_assert_preempt_off(const char *name)
+{
+    (void)name;
+}
 
     #ifdef CONFIG_TESTS
 static inline void lockdep_test_quiet(int on)

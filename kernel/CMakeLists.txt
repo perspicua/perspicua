@@ -16,6 +16,12 @@ if(CONFIG_TESTS)
     list(APPEND KERNEL_SRCS ${KERNEL_TEST_SRCS})
 endif()
 
+if(NOT CONFIG_UBSAN)
+    list(FILTER KERNEL_SRCS EXCLUDE REGEX "/core/ubsan\\.c$")
+endif()
+# A check that failed inside a handler would call the handler again, without end.
+set_source_files_properties(core/ubsan.c PROPERTIES COMPILE_OPTIONS -fno-sanitize=undefined)
+
 file(GLOB_RECURSE KERNEL_ASMS CONFIGURE_DEPENDS
     "core/*.S"
     "arch/*.S"
@@ -53,6 +59,7 @@ add_custom_target(build_info
 )
 add_dependencies(kernel_objs build_info)
 target_compile_options(kernel_objs PUBLIC ${KERNEL_CONFIG_FORCE_INCLUDE})
+target_compile_options(kernel_objs PRIVATE ${KERNEL_SANITIZE_FLAGS})
 target_link_libraries(kernel_objs PUBLIC libk)
 
 # First pass: a stand-in table, because the real one needs these addresses.

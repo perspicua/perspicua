@@ -10,6 +10,7 @@
 
 #include "core/lock.h"
 #include "mm/failinject.h"
+#include "mm/guard_pool.h"
 #include "mm/pmm.h"
 #include "mm/slab.h"
 #include "panic.h"
@@ -126,6 +127,8 @@ void heap_init(void)
         PANIC("heap: failed to initialize pool");
     }
 
+    guard_pool_init();
+
     pr_info("heap: %lu bytes aligned to 16 bytes\n", heap_free_list->size);
 }
 
@@ -152,6 +155,11 @@ void *heap_malloc(unsigned long size)
 
     if (size <= HEAP_SLAB_MAX) {
         return slab_alloc(size);
+    }
+
+    void *sampled = guard_pool_alloc(size);
+    if (sampled) {
+        return sampled;
     }
 
     size = HEAP_ALIGN(size);
@@ -217,6 +225,11 @@ void *heap_malloc(unsigned long size)
 void heap_free(void *ptr)
 {
     if (!ptr) {
+        return;
+    }
+
+    if (guard_pool_owns(ptr)) {
+        guard_pool_free(ptr);
         return;
     }
 

@@ -13,21 +13,24 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Kernel Configuration (Kconfig-lite)
 option(CONFIG_SMP      "Enable symmetric multiprocessing (multi-core)" ON)
-option(CONFIG_LOCKDEP  "Enable lock dependency validator (debug)" ON)
-# OFF halts in a wfe loop instead: there is no watchdog driver yet to reboot
-# from, so this is "let an unattended board sit dark" rather than "recover" --
-# see order.txt Phase 2 item 9.
-option(CONFIG_KDB_ON_PANIC "Drop into the interactive debugger on a kernel panic (blocks on UART input)" ON)
 option(CONFIG_TESTS    "Build in-kernel test suites and run them at boot" OFF)
-option(CONFIG_DEBUG_LOG "Print pr_debug messages, e.g. every fork, exec and exit" OFF)
-set(CONFIG_CRASH_TEST "" CACHE STRING "Deliberate boot-time crash trigger: empty (none), stack")
-set_property(CACHE CONFIG_CRASH_TEST PROPERTY STRINGS "" stack)
+# On in test builds only: it costs every lock on every core.
+option(CONFIG_LOCKDEP  "Enable lock dependency validator (debug)" ${CONFIG_TESTS})
+# With watchdog=on on the boot command line a panic resets the board: at once when
+# this is OFF, and after 10 s without a key press when it is ON.
+option(CONFIG_KDB_ON_PANIC "Drop into the interactive debugger on a kernel panic (blocks on UART input)" ON)
+option(CONFIG_UBSAN    "Panic on undefined behaviour in the kernel (-fsanitize=undefined)" OFF)
+set(CONFIG_CRASH_TEST "" CACHE STRING "Deliberate boot-time crash trigger: empty (none), stack, ubsan, heap, watchdog")
+set_property(CACHE CONFIG_CRASH_TEST PROPERTY STRINGS "" stack ubsan heap watchdog)
 get_property(_crash_tests CACHE CONFIG_CRASH_TEST PROPERTY STRINGS)
 if(NOT CONFIG_CRASH_TEST IN_LIST _crash_tests)
     list(TRANSFORM _crash_tests PREPEND "'" OUTPUT_VARIABLE _shown)
     list(TRANSFORM _shown APPEND "'")
     list(JOIN _shown ", " _shown)
     message(FATAL_ERROR "Invalid CONFIG_CRASH_TEST='${CONFIG_CRASH_TEST}'. Allowed values: ${_shown}")
+endif()
+if(CONFIG_CRASH_TEST STREQUAL "ubsan" AND NOT CONFIG_UBSAN)
+    message(FATAL_ERROR "CONFIG_CRASH_TEST=ubsan needs CONFIG_UBSAN=ON")
 endif()
 set(CONFIG_NR_CPUS 4 CACHE STRING "Number of CPU cores (1-4)")
 set(CONFIG_MAX_PROCESSES 128 CACHE STRING "Process table slots (one pointer each; PCBs allocated on demand)")
@@ -42,6 +45,12 @@ configure_file(cmake/config.h.in ${CMAKE_BINARY_DIR}/include/config.h @ONLY)
 
 set(KERNEL_CONFIG_INCLUDE ${CMAKE_BINARY_DIR}/include)
 set(KERNEL_CONFIG_FORCE_INCLUDE -include ${CMAKE_BINARY_DIR}/include/config.h)
+
+# For the kernel and libk only: userspace has no handlers.
+set(KERNEL_SANITIZE_FLAGS "")
+if(CONFIG_UBSAN)
+    set(KERNEL_SANITIZE_FLAGS $<$<COMPILE_LANGUAGE:C>:-fsanitize=undefined>)
+endif()
 
 # Build Type Logic
 if(NOT CMAKE_BUILD_TYPE)

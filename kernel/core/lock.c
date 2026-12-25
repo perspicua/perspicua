@@ -143,6 +143,18 @@ void atomic_inc(atomic_t *a)
     __atomic_fetch_add(&a->counter, 1, __ATOMIC_RELAXED);
 }
 
+int atomic_inc_not_zero(atomic_t *a)
+{
+    int seen = __atomic_load_n(&a->counter, __ATOMIC_RELAXED);
+    while (seen != 0) {
+        if (__atomic_compare_exchange_n(&a->counter, &seen, seen + 1, 0, __ATOMIC_ACQUIRE,
+                                        __ATOMIC_RELAXED)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Acquire-release, so stores made before the last reference drops reach its destructor.
 int atomic_dec_and_test(atomic_t *a)
 {

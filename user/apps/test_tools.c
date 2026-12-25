@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #include "fcntl.h"
+#include "limits.h"
 #include "signal.h"
 #include "stdio.h"
 #include "stdlib.h"
@@ -101,7 +102,15 @@ static void test_head_tail(void)
     check("head defaults to 10",
           outputs(fifteen, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n", (char *[]){"head", NULL}));
     check("head -n0", outputs(fifteen, "", (char *[]){"head", "-n0", NULL}));
+
+    // More than the pipe holds, so the write is still under way when head exits unread.
+    static char flood[8 * PIPE_BUF + 1];
+    memset(flood, 'x', sizeof(flood) - 1);
+    check("a tool that leaves its input unread",
+          outputs(flood, "", (char *[]){"head", "-n0", NULL}));
     check("tail -n 2", outputs(fifteen, "14\n15\n", (char *[]){"tail", "-n", "2", NULL}));
+    check("head -2", outputs(fifteen, "1\n2\n", (char *[]){"head", "-2", NULL}));
+    check("tail -2", outputs(fifteen, "14\n15\n", (char *[]){"tail", "-2", NULL}));
     check("tail keeps a missing final newline missing",
           outputs("a\nb", "b", (char *[]){"tail", "-n", "1", NULL}));
     check("tail of a short input is all of it",
@@ -143,6 +152,21 @@ static void test_free_uptime(void)
                       && strstr(out, "MB") != NULL);
     check("uptime", run(NULL, out, (char *[]){"uptime", NULL}) == 0 && strncmp(out, "up ", 3) == 0
                         && strstr(out, "process") != NULL);
+}
+
+static void test_strace(void)
+{
+    char out[OUT_MAX];
+    char *cmd[] = {"strace", "cat", "/no/such", NULL};
+    int status = utest_run(NULL, out, OUT_MAX, NULL, NULL, cmd, UTEST_MERGE_ERR);
+    check("strace shows why a command failed",
+          strstr(out, "exec(\"") != NULL && strstr(out, "open(\"/no/such\", 0)") != NULL
+              && strstr(out, "open = -2 (No such file or directory)") != NULL);
+    check("strace ends with the command's status", WEXITSTATUS(status) == 1);
+    cmd[1] = "no-such-command";
+    cmd[2] = NULL;
+    status = utest_run(NULL, out, OUT_MAX, NULL, NULL, cmd, UTEST_MERGE_ERR);
+    check("strace of a missing command", WEXITSTATUS(status) == 127);
 }
 
 static void test_clock(void)
@@ -468,6 +492,11 @@ static void test_cp_mv(void)
     check("cp a through .. refused",
           status_of((char *[]){"cp", FS "/a", FS "/../" FS "/a", NULL}) == 1);
     check("a survives every refusal", holds(FS "/a", "hello\n"));
+    write_text(FS "/longfilename.txt", "long\n");
+    check("cp refuses a file's 8.3 name",
+          status_of((char *[]){"cp", FS "/longfilename.txt", FS "/longfi~1.txt", NULL}) == 1);
+    check("and keeps the file", holds(FS "/longfilename.txt", "long\n"));
+    unlink(FS "/longfilename.txt");
     check("cp a b", status_of((char *[]){"cp", FS "/a", FS "/b", NULL}) == 0);
     check("cp a b copies", holds(FS "/b", "hello\n"));
 
@@ -480,6 +509,63 @@ static void test_cp_mv(void)
     mkdir(FS "/d", 0755);
     check("mv c into d", status_of((char *[]){"mv", FS "/c", FS "/d", NULL}) == 0);
     check("mv c into d keeps its name", holds(FS "/d/c", "hello\n") && size_of(FS "/c") < 0);
+
+    check("cp d a refused", status_of((char *[]){"cp", FS "/d", FS "/a", NULL}) == 1);
+    check("cp d a keeps a", holds(FS "/a", "hello\n"));
+
+    // An option a tool does not know stops it before it touches anything; -- ends them.
+    write_text(FS "/keep", "k\n");
+    check("rm -i refused", status_of((char *[]){"rm", "-i", FS "/keep", NULL}) == 1);
+    check("rm -i keeps the file", holds(FS "/keep", "k\n"));
+    check("rm -- file", status_of((char *[]){"rm", "--", FS "/keep", NULL}) == 0);
+    check("rm -- removed it", size_of(FS "/keep") < 0);
+    {
+        char out[OUT_MAX];
+        mkdir(FS "/ls", 0755);
+        write_text(FS "/ls/b", "");
+        write_text(FS "/ls/a", "");
+        mkdir(FS "/ls/C", 0755);
+        run(NULL, out, (char *[]){"ls", FS "/ls", NULL});
+        char *c = strstr(out, "C\n"), *a = strstr(out, "a\n"), *b = strstr(out, "b\n");
+        check("ls sorts names, and marks no directory in a pipe", c && a && b && c < a && a < b);
+        run(NULL, out, (char *[]){"ls", "-l", FS "/ls", NULL});
+        c = strstr(out, " C\n"), a = strstr(out, " a\n"), b = strstr(out, " b\n");
+        check("ls -l sorts too", c && a && b && c < a && a < b);
+        unlink(FS "/ls/b");
+        unlink(FS "/ls/a");
+        rmdir(FS "/ls/C");
+        rmdir(FS "/ls");
+    }
+    check("ls -h refused", status_of((char *[]){"ls", "-h", FS, NULL}) == 1);
+    check("mkdir -v refused", status_of((char *[]){"mkdir", "-v", FS "/v", NULL}) == 1);
+    check("mkdir -v made nothing", size_of(FS "/v") < 0);
+    check("touch -x refused", status_of((char *[]){"touch", "-x", FS "/v", NULL}) == 1);
+    check("touch -x made nothing", size_of(FS "/v") < 0);
+
+    // A directory is not an empty file, on the card or in /proc.
+    static const char *const readers[] = {"cat", "wc", "head", "tail", "sort", "hd"};
+    for (size_t i = 0; i < sizeof(readers) / sizeof(readers[0]); i++) {
+        check(readers[i], status_of((char *[]){(char *)readers[i], FS "/d", NULL}) == 1);
+        check(readers[i], status_of((char *[]){(char *)readers[i], "/proc", NULL}) == 1);
+    }
+
+    // Several sources need a directory last; without one, nothing is touched.
+    write_text(FS "/m", "one\n");
+    write_text(FS "/n", "two\n");
+    check("cp m n a refused", status_of((char *[]){"cp", FS "/m", FS "/n", FS "/a", NULL}) == 1);
+    check("mv m n a refused", status_of((char *[]){"mv", FS "/m", FS "/n", FS "/a", NULL}) == 1);
+    check("the refusals changed nothing",
+          holds(FS "/m", "one\n") && holds(FS "/n", "two\n") && holds(FS "/a", "hello\n"));
+    check("cp m n d", status_of((char *[]){"cp", FS "/m", FS "/n", FS "/d", NULL}) == 0);
+    check("cp m n d copies both", holds(FS "/d/m", "one\n") && holds(FS "/d/n", "two\n"));
+    check("cp m n d keeps the sources", holds(FS "/m", "one\n") && holds(FS "/n", "two\n"));
+    unlink(FS "/d/m");
+    unlink(FS "/d/n");
+    check("mv m n d", status_of((char *[]){"mv", FS "/m", FS "/n", FS "/d", NULL}) == 0);
+    check("mv m n d moves both", holds(FS "/d/m", "one\n") && holds(FS "/d/n", "two\n")
+                                     && size_of(FS "/m") < 0 && size_of(FS "/n") < 0);
+    unlink(FS "/d/m");
+    unlink(FS "/d/n");
 
     write_file(FS "/big", 9000);
     check("cp past one buffer", status_of((char *[]){"cp", FS "/big", FS "/big2", NULL}) == 0);
@@ -767,6 +853,7 @@ int main(void)
     test_sort_uniq();
     test_seq_sleep_clear();
     test_free_uptime();
+    test_strace();
     test_clock();
     test_kfetch();
     test_mandel();

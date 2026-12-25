@@ -72,7 +72,7 @@ struct fat32_dir_entry {
     uint8_t name[8];
     uint8_t ext[3];
     uint8_t attributes;
-    uint8_t reserved;
+    uint8_t case_flags;
     uint8_t create_time_ms;
     uint16_t create_time;
     uint16_t create_date;
@@ -83,6 +83,9 @@ struct fat32_dir_entry {
     uint16_t cluster_low;
     uint32_t size;
 } __attribute__((packed));
+
+// Room for any name, long or short, and its terminator.
+#define FAT32_LFN_BUF_SIZE 256
 
 /*
  * struct fat32_lfn_entry - Long file name support for FAT.
@@ -117,11 +120,22 @@ struct fat32_fs {
 
     // Highest cluster the data area can address; anything above is corrupt.
     uint32_t max_cluster;
+
+    // The free-cluster count kept in the FSInfo sector.
+    uint32_t fsinfo_lba;    // 0 when the volume has none
+    uint32_t free_clusters; // or FAT32_FREE_UNKNOWN
+    uint32_t next_free;     // where the card says to start looking for a free cluster
+    int fsinfo_behind;      // the count changed since it was written
 };
+
+#define FAT32_FREE_UNKNOWN 0xFFFFFFFFU
 
 int fat32_init(const char *device_name);
 
+// The volume's root directory, with a reference.
 struct vfs_vnode *fat32_get_root_node(void);
+
+int fat32_mount(const char *path);
 
 #ifdef CONFIG_TESTS
 /*
@@ -130,8 +144,17 @@ struct vfs_vnode *fat32_get_root_node(void);
  */
 int fat32_test_extract_lfn_part(const struct fat32_lfn_entry *lfn, char *name_buf, size_t buf_len);
 
+// The size the file's directory entry holds, which is what a reboot would find.
+uint32_t fat32_test_entry_size(const struct vfs_file *file);
+
+// How many clusters the file's chain holds.
+uint32_t fat32_test_chain_length(const struct vfs_file *file);
+
 // Where the next free-cluster search starts, so a test can make a freed chain the next one used.
 void fat32_test_set_alloc_hint(uint32_t cluster);
+
+// Makes the volume end after its nth free cluster, as if the rest were in use; 0 undoes that.
+void fat32_test_leave_free(uint32_t n);
 
 /*
  * Test hook for BPB validation, so crafted geometries can be checked without
@@ -142,6 +165,21 @@ int fat32_test_geometry_from_bpb(const struct fat32_bpb *bpb, uint32_t partition
 
 // The cluster a directory's ".." entry records.
 int fat32_test_dotdot(struct vfs_vnode *dir, uint32_t *out);
+
+// The name an entry with no long name is shown under.
+void fat32_test_entry_name(const struct fat32_dir_entry *entry, char out[FAT32_LFN_BUF_SIZE]);
+
+// The free clusters the FSInfo sector on the card claims, and those the FAT has.
+int fat32_test_free_counts(uint32_t *recorded, uint32_t *real);
+
+// The mounted volume's cluster size in bytes.
+uint32_t fat32_test_cluster_bytes(void);
+
+// FAT entries looked up since boot.
+unsigned long fat32_test_fat_lookups(void);
+
+// Directories walked since boot, whole or in part.
+unsigned long fat32_test_dir_walks(void);
 
 // The mount path up to the point it would replace the mounted volume.
 int fat32_test_read_volume(struct block_device *dev);

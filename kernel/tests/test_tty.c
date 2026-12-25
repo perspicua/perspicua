@@ -19,7 +19,7 @@
 static volatile int writer_done;
 static volatile int writer_ret;
 static struct task *writer_task;
-static char writer_buf[2 * TTY_BUFFER_SIZE];
+static char writer_buf[2 * TTY_TX_SIZE];
 
 static void task_tty_writer(void)
 {
@@ -31,7 +31,7 @@ static void task_tty_writer(void)
 static size_t rx_pending(void)
 {
     unsigned long flags = spin_lock_irqsave(&console_tty.lock);
-    size_t n = (console_tty.rx_head + TTY_BUFFER_SIZE - console_tty.rx_tail) % TTY_BUFFER_SIZE;
+    size_t n = (console_tty.rx_head + TTY_RX_SIZE - console_tty.rx_tail) % TTY_RX_SIZE;
     spin_unlock_irqrestore(&console_tty.lock, flags);
     return n;
 }
@@ -80,10 +80,10 @@ void test_tty_scheduler(void)
     {
         rx_discard();
         unsigned long dropped = console_tty.rx_dropped;
-        for (int i = 0; i < TTY_BUFFER_SIZE + 9; i++) {
+        for (int i = 0; i < TTY_RX_SIZE + 9; i++) {
             tty_handle_rx(&console_tty, 'x');
         }
-        TEST_ASSERT_EQ("rx: the ring keeps all but one slot", rx_pending(), TTY_BUFFER_SIZE - 1);
+        TEST_ASSERT_EQ("rx: the ring keeps all but one slot", rx_pending(), TTY_RX_SIZE - 1);
         TEST_ASSERT_EQ("rx: each byte past it is counted", console_tty.rx_dropped - dropped, 10);
         rx_discard();
     }
@@ -104,7 +104,7 @@ void test_tty_scheduler(void)
         TEST_ASSERT("^\\: test slot claimed", slot > 0);
 
         if (slot > 0) {
-            struct process *p = process_table[slot];
+            struct process *p = process_find((uint32_t)slot);
             unsigned long flags = spin_lock_irqsave(&process_table_lock);
             p->pgid = (uint32_t)slot;
             spin_unlock_irqrestore(&process_table_lock, flags);
@@ -139,7 +139,7 @@ void test_tty_scheduler(void)
         test_sigusr1_clear();
 
         TEST_ASSERT("write: a signal ends the wait", writer_done);
-        TEST_ASSERT_EQ("write: what was queued counts as written", writer_ret, TTY_BUFFER_SIZE - 1);
+        TEST_ASSERT_EQ("write: what was queued counts as written", writer_ret, TTY_TX_SIZE - 1);
 
         // Spaces, not sent: a writer the signal did not release refills the ring and is drained.
         tx_discard();
@@ -154,7 +154,7 @@ void test_tty_scheduler(void)
 
     // the framebuffer console reads a CSI sequence whole: parameters, private modes and all
     if (fb_info.width == 0) {
-        TEST_SKIP("no framebuffer; console escape checks", 7);
+        TEST_SKIP("no framebuffer; console escape checks", 12);
     } else {
         struct at home = feed("\033[H", (struct at){40, 200});
         struct at one = feed("x", home);
@@ -175,6 +175,34 @@ void test_tty_scheduler(void)
         TEST_ASSERT("fb: modes and colours draw nothing", r.x == mid.x && r.y == mid.y);
         r = feed("\0337y", mid);
         TEST_ASSERT("fb: a two-byte escape is dropped, not drawn", r.x == mid.x + w);
+
+        struct at last = feed("\033[999H", home);
+        r = feed("abc\nde", last);
+        TEST_ASSERT("fb: a newline on the last row scrolls",
+                    r.x == 2 * w && r.y == last.y && fb_console_test_cell(w, last.y - h, 0) == 'b'
+                        && fb_console_test_cell(w, last.y, 0) == 'e'
+                        && fb_console_test_cell(2 * w, last.y, 0) == ' ');
+        TEST_ASSERT("fb: and the screen shows it",
+                    fb_console_test_cell(w, last.y - h, 1) == 'b'
+                        && fb_console_test_cell(w, last.y, 1) == 'e'
+                        && fb_console_test_cell(2 * w, last.y, 1) == ' ');
+        r = feed("\xe9z", mid);
+        TEST_ASSERT("fb: a byte with no glyph is a blank",
+                    r.x == mid.x + 2 * w && fb_console_test_cell(mid.x, mid.y, 1) == ' '
+                        && fb_console_test_cell(mid.x + w, mid.y, 1) == 'z');
+
+        r = feed("\xe2\x94\x80z", mid);
+        TEST_ASSERT("fb: a character of several bytes is one blank",
+                    r.x == mid.x + 2 * w && fb_console_test_cell(mid.x + w, mid.y, 1) == 'z');
+
+        fb_console_hide(1);
+        feed("hid", mid);
+        TEST_ASSERT("fb: nothing is drawn while a program has the screen",
+                    fb_console_test_cell(mid.x + w, mid.y, 1) == 'z');
+        fb_console_hide(0);
+        feed("", mid);
+        TEST_ASSERT("fb: what was written meanwhile shows after it",
+                    fb_console_test_cell(mid.x + w, mid.y, 1) == 'i');
     }
 
     TEST_SUITE_END("TTY");

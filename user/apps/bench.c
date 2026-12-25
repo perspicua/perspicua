@@ -152,7 +152,15 @@ static int run_mmap(long n)
 
 // memcpy
 
-static char copy_src[MB], copy_dst[MB];
+// Mapped, not static: exec would load them and fork copy them, in the benches of those.
+static char *copy_src, *copy_dst;
+
+static int setup_memcpy(void)
+{
+    copy_src = mmap(NULL, 2 * MB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    copy_dst = copy_src + MB;
+    return copy_src == MAP_FAILED ? -1 : 0;
+}
 
 static int run_memcpy(long n)
 {
@@ -244,7 +252,7 @@ static const struct bench benches[] = {
     {"fork", "fork, child exits, waitpid", NULL, run_fork, NULL, 0, 0},
     {"exec", "fork, exec a tiny program, waitpid", NULL, run_exec, NULL, 0, 0},
     {"mmap", "map and touch one anonymous page", NULL, run_mmap, NULL, 0, 8192},
-    {"memcpy", "copy 1 MB", NULL, run_memcpy, NULL, MB, 0},
+    {"memcpy", "copy 1 MB", setup_memcpy, run_memcpy, NULL, MB, 0},
     {"write", "write 1 MB to the card and fsync", NULL, run_write, remove_file, MB, 8},
     {"read", "read a cached 1 MB file", setup_read, run_read, remove_file, MB, 0},
     {"sleep", "nanosleep asked for 1 ms", NULL, run_sleep, NULL, 0, 64},

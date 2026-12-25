@@ -17,9 +17,11 @@
 #include "arch/irq.h"
 #include "core/lock.h"
 #include "core/lockdep.h"
+#include "core/percpu.h"
 #include "core/timer.h"
 #include "core/signals.h"
 #include "core/syscall.h"
+#include "mm/guard_pool.h"
 #include "mm/mmu.h"
 #include "mm/addr.h"
 #include "sched/sched.h"
@@ -149,6 +151,11 @@ static void handle_abort(struct exception_trap_frame *tf, uint32_t ec, uintptr_t
         }
     }
 
+    // Before the fixup, which would turn an overflowed copy into a plain -EFAULT.
+    if (!is_user_fault && guard_pool_owns((void *)far)) {
+        guard_pool_fault(tf, far, is_write);
+    }
+
     if (exception_fixup(tf)) {
         return;
     }
@@ -223,18 +230,22 @@ void exception_unhandled_vector(void)
     PANIC("Unhandled exception vector");
 }
 
-static int irq_depth[CPU_MAX_CORES] = {0};
+static DEFINE_PER_CPU(int, irq_depth);
 
 int irq_in_handler(void)
 {
-    return irq_depth[cpu_id()] != 0;
+    // Masked, or a task moved between the two reads would see another core's depth.
+    unsigned long flags = irq_save();
+    int depth = this_cpu(irq_depth);
+    irq_restore(flags);
+    return depth != 0;
 }
 
 /*
  * exception_irq_handler - Top-level IRQ dispatcher.
  *
- * Owns the GIC acknowledge/end-of-interrupt pair and the panic IPI; everything
- * else is a handler claimed through request_irq. A handler returning
+ * Owns the GIC acknowledge/end-of-interrupt pair; everything else, IPIs
+ * included, is a handler claimed through request_irq. A handler returning
  * IRQ_HANDLED_RESCHED is rescheduled here, after the line is closed, because
  * sched_schedule() does not return.
  */
@@ -256,19 +267,9 @@ void exception_irq_handler(void)
         return;
     }
 
-    if (irq_id == 0) {
-        // SGI 0: panic IPI broadcast
-        mmio_write(gic_c_eoir, iar);
-        disable_interrupts();
-        for (;;) {
-            asm volatile("wfe");
-        }
-    }
-
-    int cpu = cpu_id();
-    irq_depth[cpu]++;
+    this_cpu(irq_depth)++;
     irq_result_t res = irq_dispatch(irq_id);
-    irq_depth[cpu]--;
+    this_cpu(irq_depth)--;
 
     mmio_write(gic_c_eoir, iar);
 

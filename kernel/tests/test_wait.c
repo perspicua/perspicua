@@ -472,7 +472,7 @@ static void task_sd_contender(void)
 
     for (int i = 0; i < SD_CONTEND_READS; i++) {
         memset(sd_contend_buf[id], 0, 512);
-        int res = sd_read_blocks(dev, sd_contend_buf[id], 0, 1);
+        int res = block_read(dev, sd_contend_buf[id], 0, 1);
         if (res != 0) {
             sd_contend_fail[id] = 1;
             break;
@@ -496,8 +496,8 @@ static volatile int pipe_writer_ret;
 static const char *pipe_writer_src;
 static size_t pipe_writer_len;
 static struct task *pipe_writer_task;
-static char pipe_big[6000];
-static char pipe_back[PIPE_BUF_SIZE];
+static char pipe_big[PIPE_CAPACITY + 1904];
+static char pipe_back[PIPE_CAPACITY];
 
 static void task_pipe_writer(void)
 {
@@ -910,17 +910,17 @@ void test_wait_scheduler(void)
         TEST_ASSERT("writer blocks on a full pipe",
                     task_blocked(pipe_writer_task) && !pipe_writer_done);
 
-        int first = vfs_read(pipe_test_fds[0], pipe_back, PIPE_BUF_SIZE);
-        TEST_ASSERT_EQ("the pipe held its capacity", first, PIPE_BUF_SIZE);
-        TEST_ASSERT("first bytes intact", memcmp(pipe_back, pipe_big, PIPE_BUF_SIZE) == 0);
+        int first = vfs_read(pipe_test_fds[0], pipe_back, PIPE_CAPACITY);
+        TEST_ASSERT_EQ("the pipe held its capacity", first, PIPE_CAPACITY);
+        TEST_ASSERT("first bytes intact", memcmp(pipe_back, pipe_big, PIPE_CAPACITY) == 0);
 
         WAIT_UNTIL(pipe_writer_done);
         TEST_ASSERT_EQ("writer finished the whole write", pipe_writer_ret, (int)sizeof(pipe_big));
 
-        int rest = vfs_read(pipe_test_fds[0], pipe_back, PIPE_BUF_SIZE);
-        TEST_ASSERT_EQ("the rest is queued", rest, (int)sizeof(pipe_big) - PIPE_BUF_SIZE);
+        int rest = vfs_read(pipe_test_fds[0], pipe_back, PIPE_CAPACITY);
+        TEST_ASSERT_EQ("the rest is queued", rest, (int)sizeof(pipe_big) - PIPE_CAPACITY);
         TEST_ASSERT("wrapped bytes intact",
-                    memcmp(pipe_back, pipe_big + PIPE_BUF_SIZE, sizeof(pipe_big) - PIPE_BUF_SIZE)
+                    memcmp(pipe_back, pipe_big + PIPE_CAPACITY, sizeof(pipe_big) - PIPE_CAPACITY)
                         == 0);
 
         vfs_close(pipe_test_fds[0]);
@@ -930,8 +930,8 @@ void test_wait_scheduler(void)
     // 11c. A write that fits the pipe waits for room for all of it, so none of it lands early
     {
         TEST_ASSERT_EQ("create pipe for atomic write", pipe_create(pipe_test_fds), 0);
-        memset(pipe_big, 'f', 4000);
-        vfs_write(pipe_test_fds[1], pipe_big, 4000);
+        memset(pipe_big, 'f', PIPE_CAPACITY - 96);
+        vfs_write(pipe_test_fds[1], pipe_big, PIPE_CAPACITY - 96);
 
         static char line[200];
         memset(line, 'A', sizeof(line));
@@ -939,12 +939,12 @@ void test_wait_scheduler(void)
         TEST_ASSERT("atomic writer waits for room",
                     task_blocked(pipe_writer_task) && !pipe_writer_done);
 
-        TEST_ASSERT_EQ("none of the 200 landed beside the 4000",
-                       vfs_read(pipe_test_fds[0], pipe_back, PIPE_BUF_SIZE), 4000);
+        TEST_ASSERT_EQ("none of the 200 landed beside what was there",
+                       vfs_read(pipe_test_fds[0], pipe_back, PIPE_CAPACITY), PIPE_CAPACITY - 96);
         WAIT_UNTIL(pipe_writer_done);
         TEST_ASSERT_EQ("atomic writer wrote it all", pipe_writer_ret, (int)sizeof(line));
         TEST_ASSERT("the 200 arrive together",
-                    vfs_read(pipe_test_fds[0], pipe_back, PIPE_BUF_SIZE) == (int)sizeof(line)
+                    vfs_read(pipe_test_fds[0], pipe_back, PIPE_CAPACITY) == (int)sizeof(line)
                         && memcmp(pipe_back, line, sizeof(line)) == 0);
 
         vfs_close(pipe_test_fds[0]);
@@ -954,8 +954,8 @@ void test_wait_scheduler(void)
     // 11d. A writer blocked on a full pipe gets EPIPE when the last reader closes
     {
         TEST_ASSERT_EQ("create pipe for reader close", pipe_create(pipe_test_fds), 0);
-        memset(pipe_big, 'f', PIPE_BUF_SIZE);
-        vfs_write(pipe_test_fds[1], pipe_big, PIPE_BUF_SIZE);
+        memset(pipe_big, 'f', PIPE_CAPACITY);
+        vfs_write(pipe_test_fds[1], pipe_big, PIPE_CAPACITY);
 
         start_pipe_writer(pipe_big, 100);
         TEST_ASSERT("writer blocked before the reader closes", task_blocked(pipe_writer_task));

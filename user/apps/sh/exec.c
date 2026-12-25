@@ -23,6 +23,9 @@ int g_last_status = 0;
 // Off for sh -c: jobs then stay in the shell's group and the terminal is never handed over.
 bool g_job_control = true;
 
+// Ctrl-C ended a foreground job, so the rest of its line does not run.
+static bool job_interrupted;
+
 #define MAX_JOBS 8
 
 // A stopped job: its group, and the members not yet reaped when it stopped.
@@ -128,6 +131,7 @@ static int wait_foreground(int pgid, const int *pids, int count)
         tcsetpgrp(0, shell_pgid);
     }
     sigprocmask(SIG_SETMASK, &old_mask, NULL);
+    job_interrupted = g_job_control && last_status == 128 + SIGINT;
     return last_status;
 }
 
@@ -146,7 +150,14 @@ static void run_parent_builtin(Command *cmd)
             g_last_status = 1;
         } else {
             struct job job = stopped_jobs[--stopped_count];
+            // The terminal first: a job that wakes without it stops again at its next read.
+            if (g_job_control) {
+                tcsetpgrp(0, job.pgid);
+            }
             if (kill(-job.pgid, SIGCONT) < 0) {
+                if (g_job_control) {
+                    tcsetpgrp(0, getpgid(0));
+                }
                 fprintf(stderr, "sh: fg: job %d has ended\n", job.pgid);
                 g_last_status = 1;
             } else {
@@ -211,6 +222,8 @@ static void run_output_builtin(Command *cmd)
         printf("Built-ins: help, echo, clear, pwd, cd, exit, export, unset, env, "
                "true, false, :, fg\n");
         printf("Operators: | < > >> 2> 2>> 2>&1 & ; && ||\n");
+        printf("Keys: arrows Home End Delete Tab  ^A ^E ends  ^U ^K ^W cut  ^L clear  "
+               "^C drop  ^D leave\n");
         printf("Scripting: $?  $$  $VAR  ${VAR}  'single'  \"double\"  # comments\n");
     } else if (strcmp(cmd->argv[0], "env") == 0) {
         if (environ) {
@@ -275,6 +288,49 @@ static int apply_redirections(Command *cmd)
     return 0;
 }
 
+// Where run_in_shell keeps the shell's own descriptors; a redirection names only 0 to 9.
+#define SAVED_FDS 40
+
+// Runs a builtin, or no command at all, in the shell itself with its redirections around it.
+static void run_in_shell(Command *cmd)
+{
+    enum {
+        UNTOUCHED,
+        WAS_CLOSED,
+        SAVED
+    } state[10] = {UNTOUCHED};
+
+    fflush(stdout);
+    for (int i = 0; i < cmd->nredirs; i++) {
+        int fd = cmd->redirs[i].fd;
+        if (state[fd] == UNTOUCHED) {
+            state[fd] = dup2(fd, SAVED_FDS + fd) < 0 ? WAS_CLOSED : SAVED;
+            fcntl(SAVED_FDS + fd, F_SETFD, FD_CLOEXEC);
+        }
+    }
+
+    if (apply_redirections(cmd) < 0) {
+        g_last_status = 1;
+    } else if (cmd->argc == 0) {
+        g_last_status = 0;
+    } else if (is_output_builtin(cmd->argv[0])) {
+        run_output_builtin(cmd);
+        g_last_status = fflush(stdout) == 0 ? 0 : 1;
+    } else {
+        run_parent_builtin(cmd);
+    }
+
+    fflush(stdout);
+    for (int fd = 0; fd < 10; fd++) {
+        if (state[fd] == SAVED) {
+            dup2(SAVED_FDS + fd, fd);
+            close(SAVED_FDS + fd);
+        } else if (state[fd] == WAS_CLOSED) {
+            close(fd);
+        }
+    }
+}
+
 static void execute_pipeline(char *pipe_string, int background)
 {
     char *commands_str[MAX_CMDS];
@@ -309,13 +365,18 @@ static void execute_pipeline(char *pipe_string, int background)
             if (num_cmds > 1) {
                 fprintf(stderr, "sh: syntax error: empty command in a pipeline\n");
                 g_last_status = 2;
+            } else if (cmds[i].nredirs > 0) {
+                run_in_shell(&cmds[i]);
             }
             return;
         }
     }
 
-    if (num_cmds == 1 && !background && is_parent_builtin(cmds[0].argv[0])) {
-        run_parent_builtin(&cmds[0]);
+    // One that prints to a file still forks: a failed write would stay in the shell's stdout.
+    if (num_cmds == 1 && !background
+        && (is_parent_builtin(cmds[0].argv[0])
+            || (is_output_builtin(cmds[0].argv[0]) && cmds[0].nredirs == 0))) {
+        run_in_shell(&cmds[0]);
         return;
     }
 
@@ -377,8 +438,7 @@ static void execute_pipeline(char *pipe_string, int background)
             }
             if (is_output_builtin(cmds[i].argv[0])) {
                 run_output_builtin(&cmds[i]);
-                fflush(stdout);
-                _exit(0);
+                exit(0);
             }
             // In a pipeline or the background, true, cd and the rest run in a subshell (POSIX).
             if (is_parent_builtin(cmds[i].argv[0])) {
@@ -455,6 +515,12 @@ static void run_pipeline_segment(char *cmd, int background)
     free(expanded);
 }
 
+// Ctrl-C between two jobs reaches the shell itself.
+static bool line_stopped(void)
+{
+    return job_interrupted || sigint_pending();
+}
+
 enum {
     CONN_ALWAYS,
     CONN_AND,
@@ -464,7 +530,7 @@ enum {
 // Runs each command whose connector the status so far allows.
 static void run_links(char **cmds, const int *conn, int n, int background)
 {
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n && !line_stopped(); i++) {
         int run;
         if (conn[i] == CONN_AND) {
             run = (g_last_status == 0);
@@ -588,7 +654,8 @@ void execute_line(char *line)
         }
     }
 
-    for (int i = 0; i < num_lists; i++) {
+    job_interrupted = false;
+    for (int i = 0; i < num_lists && !line_stopped(); i++) {
         run_conditional_list(lists[i], background[i]);
     }
 

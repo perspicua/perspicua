@@ -1,5 +1,5 @@
 /*
- * timer.c - Driver for the ARM Generic Timer and system ticks.
+ * timer.c - Driver for the ARM Generic Timer: the system tick and the kernel-timer deadline.
  */
 
 #include "core/timer.h"
@@ -14,7 +14,9 @@
 #include "arch/irq.h"
 
 #include "build_info.h"
+#include "core/ktimer.h"
 #include "core/lock.h"
+#include "core/percpu.h"
 #include "devicetree/fdt.h"
 #include "driver/device.h"
 #include "driver/gic.h"
@@ -39,6 +41,15 @@ uint64_t timer_ticks(void)
     return read_cntpct();
 }
 
+uint64_t timer_ms_to_ticks(uint64_t ms)
+{
+    uint64_t per_ms = read_cntfrq() / 1000;
+    if (per_ms != 0 && ms > KTIMER_NEVER / per_ms) {
+        return KTIMER_NEVER;
+    }
+    return ms * per_ms;
+}
+
 uint64_t timer_ticks_to_ms(uint64_t ticks)
 {
     uint64_t freq = read_cntfrq();
@@ -47,6 +58,12 @@ uint64_t timer_ticks_to_ms(uint64_t ticks)
     }
     // Split so the multiply cannot overflow for any uptime.
     return ticks / freq * 1000 + ticks % freq * 1000 / freq;
+}
+
+uint64_t timer_ticks_to_us(uint64_t ticks)
+{
+    uint64_t freq = read_cntfrq();
+    return freq == 0 ? 0 : ticks / freq * 1000000 + ticks % freq * 1000000 / freq;
 }
 
 unsigned long timer_get_system_time(void)
@@ -90,13 +107,7 @@ static void qa7_timer_routing_init(void)
         PANIC("timer: no ARM-local interrupt controller in the devicetree");
     }
 
-    struct device dev = {
-        .name = "arm-local-intc",
-        .fdt_node = node,
-        .priv = NULL,
-    };
-
-    uintptr_t vbase = devm_get_io_base(&dev, 0);
+    uintptr_t vbase = device_reg_base(node, 0, NULL);
     if (!vbase) {
         PANIC("timer: ARM-local interrupt controller has no usable 'reg'");
     }
@@ -104,40 +115,85 @@ static void qa7_timer_routing_init(void)
     qa7_timer_irq_ctrl = (volatile unsigned int *)(vbase + QA7_CORE_TIMER_IRQCNTL);
 }
 
-static void timer_interrupt_reset(void)
+#define TIMER_TICK_HZ 100
+
+static uint64_t timer_tick_period;
+
+// Absolute counter value of each core's next tick; 0 until that core's timer is running.
+static DEFINE_PER_CPU(uint64_t, timer_next_tick);
+
+static DEFINE_PER_CPU(uint64_t, timer_tick_count);
+
+uint64_t timer_core_ticks(int cpu)
 {
-    unsigned int freq = read_cntfrq();
-    asm volatile("msr cntp_tval_el0, %0" : : "r"(freq / 100));
+    return __atomic_load_n(&per_cpu(timer_tick_count, cpu), __ATOMIC_RELAXED);
+}
+
+void timer_reprogram(void)
+{
+    uint64_t next = this_cpu(timer_next_tick);
+    if (next == 0) {
+        return;
+    }
+
+    uint64_t first_timer = ktimer_next_deadline();
+    if (first_timer < next) {
+        next = first_timer;
+    }
+
+    asm volatile("msr cntp_cval_el0, %0" : : "r"(next));
+    asm volatile("isb");
 }
 
 static irq_result_t timer_irq_handler(void *ctx)
 {
     (void)ctx;
-    timer_interrupt_reset();
+    uint64_t *next_tick = &this_cpu(timer_next_tick);
+    uint64_t now = read_cntpct();
+    irq_result_t res = IRQ_HANDLED;
 
-    return IRQ_HANDLED_RESCHED;
+    if (now >= *next_tick) {
+        // Stepped from the last tick, not from now, so a late handler does not delay every tick
+        // after it; ticks missed altogether are skipped rather than replayed.
+        do {
+            *next_tick += timer_tick_period;
+        } while (*next_tick <= now);
+        uint64_t *ticks = &this_cpu(timer_tick_count);
+        __atomic_store_n(ticks, *ticks + 1, __ATOMIC_RELAXED);
+        res = IRQ_HANDLED_RESCHED;
+    }
+
+    ktimer_run_expired(now);
+
+    // Before the EOI: the line stays asserted until the compare value is in the future.
+    timer_reprogram();
+    return res;
 }
 
 void timer_interrupt_init(void)
 {
     int core = cpu_id();
+    unsigned int freq = read_cntfrq();
 
     if (core == 0) {
         qa7_timer_routing_init();
+        timer_tick_period = freq / TIMER_TICK_HZ;
     }
 
     mmio_write(&qa7_timer_irq_ctrl[core], 1 << 1);
 
-    unsigned int freq = read_cntfrq();
+    unsigned long flags = irq_save();
+    this_cpu(timer_next_tick) = read_cntpct() + timer_tick_period;
+    timer_reprogram();
+    irq_restore(flags);
 
-    asm volatile("msr cntp_tval_el0, %0" : : "r"(freq / 100));
     asm volatile("msr cntp_ctl_el0, %0" : : "r"(1));
 
     if (core == 0) {
         if (request_irq(GIC_TIMER_IRQ, timer_irq_handler, NULL, "timer") != 0) {
             PANIC("timer: the timer interrupt line is already claimed");
         }
-        pr_info("timer: generic timer: %u Hz, tick = 100 Hz (10ms)\n", freq);
+        pr_info("timer: generic timer: %u Hz, tick = %d Hz\n", freq, TIMER_TICK_HZ);
     }
 }
 

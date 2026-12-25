@@ -17,26 +17,79 @@
 #define CHAR_WIDTH       8
 #define CHAR_HEIGHT      12
 
-static unsigned int cursor_x = 0;
-static unsigned int cursor_y = CONSOLE_Y_OFFSET;
-// Never taken from IRQ context, so a scroll moving megabytes leaves IRQs on.
+// What the screen may be at most; fb.c asks for 1024x768, which is 128 by 62.
+#define MAX_COLS 256
+#define MAX_ROWS 128
+
+static unsigned int cols, rows;
+static unsigned int cursor_col, cursor_row;
+
+// The text, and what the screen shows of it. The screen is slow memory, so it is never read, and
+// only cells that differ are drawn, once a write is done.
+static char cells[MAX_ROWS][MAX_COLS];
+static char shown[MAX_ROWS][MAX_COLS];
+static uint8_t row_dirty[MAX_ROWS];
+
+// Never taken from IRQ context, so drawing leaves IRQs on.
 static spinlock_t fb_console_lock = SPINLOCK_INIT;
 static int console_hidden;
+static int screen_lost; // a program drew over the text
 
-static void fb_console_scroll(void)
+// The size of one fb_console_write under the lock.
+#define WRITE_CHUNK 1024
+
+static void clear_cells(unsigned int row, unsigned int from, unsigned int to)
 {
-    unsigned int bytes_to_move = (fb_info.height - CONSOLE_Y_OFFSET - CHAR_HEIGHT) * fb_info.pitch;
+    if (from < to) {
+        memset(&cells[row][from], ' ', to - from);
+        row_dirty[row] = 1;
+    }
+}
 
-    void *dst = (void *)((uintptr_t)fb_info.ptr + (CONSOLE_Y_OFFSET * fb_info.pitch));
-    void *src =
-        (void *)((uintptr_t)fb_info.ptr + ((CONSOLE_Y_OFFSET + CHAR_HEIGHT) * fb_info.pitch));
+static void clear_rows(unsigned int from, unsigned int to)
+{
+    for (unsigned int row = from; row < to; row++) {
+        clear_cells(row, 0, cols);
+    }
+}
 
-    memmove(dst, src, bytes_to_move);
+static void next_line(void)
+{
+    cursor_col = 0;
+    if (cursor_row + 1 < rows) {
+        cursor_row++;
+        return;
+    }
+    memmove(cells[0], cells[1], (rows - 1) * sizeof(cells[0]));
+    memset(row_dirty, 1, rows);
+    clear_cells(rows - 1, 0, cols);
+}
 
-    unsigned int bottom_y = fb_info.height - CHAR_HEIGHT;
-    graphics_draw_rect(0, bottom_y, fb_info.width, CHAR_HEIGHT, 0x00000000, 1);
-
-    cursor_y = bottom_y;
+static void draw_changes(void)
+{
+    if (console_hidden) {
+        return;
+    }
+    if (screen_lost) {
+        graphics_clear(0x00000000);
+        memset(shown, ' ', sizeof(shown));
+        memset(row_dirty, 1, rows);
+        screen_lost = 0;
+    }
+    for (unsigned int row = 0; row < rows; row++) {
+        if (!row_dirty[row]) {
+            continue;
+        }
+        row_dirty[row] = 0;
+        for (unsigned int col = 0; col < cols; col++) {
+            char c = cells[row][col];
+            if (c != shown[row][col]) {
+                graphics_draw_char(col * CHAR_WIDTH, CONSOLE_Y_OFFSET + row * CHAR_HEIGHT, c,
+                                   0xFFFFFFFF, 0x00000000);
+                shown[row][col] = c;
+            }
+        }
+    }
 }
 
 #define CSI_PARAMS    4
@@ -47,22 +100,9 @@ static int csi_private;
 static int csi_count;
 static unsigned int csi_params[CSI_PARAMS];
 
-static void clear_area(unsigned int x, unsigned int y, unsigned int w, unsigned int h)
+static unsigned int at_most(unsigned int v, unsigned int max)
 {
-    graphics_draw_rect(x, y, w, h, 0x00000000, 1);
-}
-
-static unsigned int last_row_y(void)
-{
-    unsigned int rows =
-        fb_info.height > CONSOLE_Y_OFFSET ? (fb_info.height - CONSOLE_Y_OFFSET) / CHAR_HEIGHT : 0;
-    return CONSOLE_Y_OFFSET + (rows ? rows - 1 : 0) * CHAR_HEIGHT;
-}
-
-static unsigned int last_col_x(void)
-{
-    unsigned int cols = fb_info.width / CHAR_WIDTH;
-    return (cols ? cols - 1 : 0) * CHAR_WIDTH;
+    return v < max ? v : max;
 }
 
 // Acts on a whole CSI sequence by its final byte; ones with nothing to draw only end.
@@ -70,86 +110,65 @@ static void csi_dispatch(char final)
 {
     unsigned int mode = csi_params[0];
     unsigned int n = mode ? mode : 1;
-    unsigned int line_end = cursor_y + CHAR_HEIGHT;
 
     if (csi_private) {
         return;
     }
     switch (final) {
         case 'A':
-            cursor_y = cursor_y >= CONSOLE_Y_OFFSET + n * CHAR_HEIGHT ? cursor_y - n * CHAR_HEIGHT
-                                                                      : CONSOLE_Y_OFFSET;
+            cursor_row -= at_most(n, cursor_row);
             break;
         case 'B':
-            cursor_y = cursor_y + n * CHAR_HEIGHT < last_row_y() ? cursor_y + n * CHAR_HEIGHT
-                                                                 : last_row_y();
+            cursor_row = at_most(cursor_row + n, rows - 1);
             break;
         case 'C':
-            cursor_x =
-                cursor_x + n * CHAR_WIDTH < last_col_x() ? cursor_x + n * CHAR_WIDTH : last_col_x();
+            cursor_col = at_most(cursor_col + n, cols - 1);
             break;
         case 'D':
-            cursor_x = cursor_x >= n * CHAR_WIDTH ? cursor_x - n * CHAR_WIDTH : 0;
+            cursor_col -= at_most(n, cursor_col);
             break;
         case 'H':
-        case 'f': {
-            unsigned int row = csi_params[0] ? csi_params[0] - 1 : 0;
-            unsigned int col = csi_count >= 1 && csi_params[1] ? csi_params[1] - 1 : 0;
-            cursor_y = CONSOLE_Y_OFFSET + row * CHAR_HEIGHT;
-            cursor_x = col * CHAR_WIDTH;
-            cursor_y = cursor_y < last_row_y() ? cursor_y : last_row_y();
-            cursor_x = cursor_x < last_col_x() ? cursor_x : last_col_x();
+        case 'f':
+            cursor_row = at_most(csi_params[0] ? csi_params[0] - 1 : 0, rows - 1);
+            cursor_col = at_most(csi_count >= 1 && csi_params[1] ? csi_params[1] - 1 : 0, cols - 1);
             break;
-        }
         case 'J':
             if (mode == 0) {
-                clear_area(cursor_x, cursor_y, fb_info.width, CHAR_HEIGHT);
-                clear_area(0, line_end, fb_info.width, fb_info.height);
+                clear_cells(cursor_row, cursor_col, cols);
+                clear_rows(cursor_row + 1, rows);
             } else if (mode == 1) {
-                clear_area(0, CONSOLE_Y_OFFSET, fb_info.width, cursor_y - CONSOLE_Y_OFFSET);
-                clear_area(0, cursor_y, cursor_x + CHAR_WIDTH, CHAR_HEIGHT);
+                clear_rows(0, cursor_row);
+                clear_cells(cursor_row, 0, cursor_col + 1);
             } else {
-                // The dashboard above the console area stays.
-                clear_area(0, CONSOLE_Y_OFFSET, fb_info.width, fb_info.height);
+                clear_rows(0, rows);
             }
             break;
         case 'K':
-            if (mode == 0) {
-                clear_area(cursor_x, cursor_y, fb_info.width, CHAR_HEIGHT);
-            } else if (mode == 1) {
-                clear_area(0, cursor_y, cursor_x + CHAR_WIDTH, CHAR_HEIGHT);
-            } else {
-                clear_area(0, cursor_y, fb_info.width, CHAR_HEIGHT);
-            }
+            clear_cells(cursor_row, mode == 0 ? cursor_col : 0, mode == 1 ? cursor_col + 1 : cols);
             break;
     }
 }
 
-static void fb_console_putc_unlocked(char c)
+static void put_char(char c)
 {
-    if (console_hidden) {
-        return;
-    }
     if (ansi_state == 0) {
         if (c == '\033') {
             ansi_state = 1;
         } else if (c == '\n') {
-            cursor_x = 0;
-            cursor_y += CHAR_HEIGHT;
+            next_line();
         } else if (c == '\r') {
-            cursor_x = 0;
+            cursor_col = 0;
         } else if (c == '\b' || c == 127) {
-            if (cursor_x >= CHAR_WIDTH) {
-                cursor_x -= CHAR_WIDTH;
-                graphics_draw_char(cursor_x, cursor_y, ' ', 0xFFFFFFFF, 0x00000000);
+            if (cursor_col > 0) {
+                cursor_col--;
+                clear_cells(cursor_row, cursor_col, cursor_col + 1);
             }
-        } else {
-            graphics_draw_char(cursor_x, cursor_y, c, 0xFFFFFFFF, 0x00000000);
-            cursor_x += CHAR_WIDTH;
-
-            if (cursor_x + CHAR_WIDTH > fb_info.width) {
-                cursor_x = 0;
-                cursor_y += CHAR_HEIGHT;
+        } else if ((c & 0xC0) != 0x80) {
+            // The font has no glyph past ASCII, so a character of several bytes is one blank.
+            cells[cursor_row][cursor_col] = (unsigned char)c < 128 ? c : ' ';
+            row_dirty[cursor_row] = 1;
+            if (++cursor_col == cols) {
+                next_line();
             }
         }
     } else if (ansi_state == 1) {
@@ -174,58 +193,78 @@ static void fb_console_putc_unlocked(char c)
         // A control byte cuts the sequence off; intermediates (0x20-0x2f) are skipped.
         ansi_state = 0;
     }
+}
 
-    if (cursor_y + CHAR_HEIGHT > fb_info.height) {
-        fb_console_scroll();
+static void write_locked(const char *buf, size_t n)
+{
+    if (cols == 0 || rows == 0) {
+        return;
     }
+    for (size_t i = 0; i < n; i++) {
+        put_char(buf[i]);
+    }
+    draw_changes();
 }
 
 void fb_console_init(void)
 {
     spin_lock(&fb_console_lock);
-    cursor_x = 0;
-    cursor_y = CONSOLE_Y_OFFSET;
+    cols = at_most(fb_info.width / CHAR_WIDTH, MAX_COLS);
+    rows = fb_info.height > CONSOLE_Y_OFFSET
+               ? at_most((fb_info.height - CONSOLE_Y_OFFSET) / CHAR_HEIGHT, MAX_ROWS)
+               : 0;
+    cursor_col = 0;
+    cursor_row = 0;
+    memset(cells, ' ', sizeof(cells));
+    memset(shown, ' ', sizeof(shown));
     graphics_clear(0x00000000);
     spin_unlock(&fb_console_lock);
 
     pr_info("fb: console initialized\n");
 }
 
-void fb_console_putc(char c)
+void fb_console_write(const char *buf, size_t n)
 {
-    spin_lock(&fb_console_lock);
-    fb_console_putc_unlocked(c);
-    spin_unlock(&fb_console_lock);
+    // In pieces, so a long write does not hold the lock from end to end.
+    while (n > 0) {
+        size_t take = n < WRITE_CHUNK ? n : WRITE_CHUNK;
+        spin_lock(&fb_console_lock);
+        write_locked(buf, take);
+        spin_unlock(&fb_console_lock);
+        buf += take;
+        n -= take;
+    }
 }
 
 #ifdef CONFIG_TESTS
 void fb_console_test_feed(const char *s, unsigned int *x, unsigned int *y)
 {
     spin_lock(&fb_console_lock);
-    unsigned int saved_x = cursor_x, saved_y = cursor_y;
-    int hidden = console_hidden;
-    console_hidden = 0;
+    unsigned int saved_col = cursor_col, saved_row = cursor_row;
     ansi_state = 0;
-    cursor_x = *x;
-    cursor_y = *y;
-    while (*s) {
-        fb_console_putc_unlocked(*s++);
-    }
-    *x = cursor_x;
-    *y = cursor_y;
-    cursor_x = saved_x;
-    cursor_y = saved_y;
-    console_hidden = hidden;
+    cursor_col = *x / CHAR_WIDTH;
+    cursor_row = (*y - CONSOLE_Y_OFFSET) / CHAR_HEIGHT;
+    write_locked(s, strlen(s));
+    *x = cursor_col * CHAR_WIDTH;
+    *y = CONSOLE_Y_OFFSET + cursor_row * CHAR_HEIGHT;
+    cursor_col = saved_col;
+    cursor_row = saved_row;
     ansi_state = 0;
     spin_unlock(&fb_console_lock);
+}
+
+char fb_console_test_cell(unsigned int x, unsigned int y, int on_screen)
+{
+    unsigned int row = (y - CONSOLE_Y_OFFSET) / CHAR_HEIGHT, col = x / CHAR_WIDTH;
+    return on_screen ? shown[row][col] : cells[row][col];
 }
 #endif
 
 void fb_console_hide(int hidden)
 {
     spin_lock(&fb_console_lock);
+    // Drawn again by the next write: this runs with IRQs off.
+    screen_lost |= console_hidden && !hidden;
     console_hidden = hidden;
-    // A sequence cut off while hidden must not swallow what comes after it.
-    ansi_state = 0;
     spin_unlock(&fb_console_lock);
 }

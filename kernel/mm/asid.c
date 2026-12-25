@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "core/lock.h"
+#include "core/percpu.h"
 
 #define ASID_BITMAP_WORDS 4
 
@@ -19,7 +20,7 @@ static struct asid_pool asid_pool;
 static spinlock_t asid_lock = SPINLOCK_INIT;
 
 // The generation each core last flushed at; a core behind the pool's may cache recycled ASIDs.
-static unsigned long cpu_asid_gen[CPU_MAX_CORES];
+static DEFINE_PER_CPU(unsigned long, cpu_asid_gen);
 
 void asid_init(void)
 {
@@ -55,12 +56,12 @@ void asid_get_active(unsigned long *asid_out, unsigned long *gen_out)
     unsigned long flags = spin_lock_irqsave(&asid_lock);
 
     // Behind the pool's generation, this core's TLB may cache recycled ASIDs: flush it once.
-    int cpu = cpu_id();
-    if (cpu_asid_gen[cpu] != asid_pool.generation) {
+    unsigned long *flushed_gen = &this_cpu(cpu_asid_gen);
+    if (*flushed_gen != asid_pool.generation) {
         asm volatile("tlbi vmalle1\n"
                      "dsb nsh\n"
                      "isb");
-        cpu_asid_gen[cpu] = asid_pool.generation;
+        *flushed_gen = asid_pool.generation;
     }
 
     if (*gen_out == asid_pool.generation && *asid_out != 0) {
@@ -83,7 +84,7 @@ void asid_get_active(unsigned long *asid_out, unsigned long *gen_out)
                      "isb");
 
         // This core just flushed; the others flush on their next asid_get_active().
-        cpu_asid_gen[cpu] = asid_pool.generation;
+        *flushed_gen = asid_pool.generation;
 
         new_asid = get_free_asid();
     }

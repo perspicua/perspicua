@@ -34,6 +34,11 @@ spinlock_t process_table_lock = SPINLOCK_INIT;
 struct process *process_table[PROCESS_TABLE_SIZE];
 unsigned long process_forks;
 
+static struct process *all_processes;
+// Where the search for a free pid goes on from; 1 is init's and never handed out.
+#define PID_FIRST 2
+static uint32_t next_pid = PID_FIRST;
+
 // Performs ERET to EL0 using the trap frame on the kernel stack
 extern void ret_to_user(void);
 
@@ -89,8 +94,8 @@ static void process_clone_fds(struct process *child, struct process *parent)
 // Publishes a built task as the process's thread and makes it runnable.
 static void process_start_task(struct process *p, struct task *t)
 {
-    p->main_task = t;
-    sched_enqueue(cpu_id(), t);
+    p->main_task = sched_task_get(t);
+    sched_enqueue(t);
 }
 
 // Each file is put outside fd_lock: the last reference may sleep in release.
@@ -262,14 +267,17 @@ int process_current_pid(void)
 struct process *process_current(void)
 {
     struct task *t = sched_current_task();
-    return t ? process_slot(t->pid) : NULL;
+    if (!t) {
+        return NULL;
+    }
+    return t->process ? t->process : process_find(t->pid);
 }
 
 unsigned long process_get_ttbr0(uint32_t pid)
 {
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
 
-    struct process *p = process_slot(pid);
+    struct process *p = process_find(pid);
     if (!p || p->state == PROCESS_STATE_DEAD) {
         spin_unlock_irqrestore(&process_table_lock, flags);
         return mmu_kernel_ttbr0();
@@ -281,7 +289,7 @@ unsigned long process_get_ttbr0(uint32_t pid)
 }
 
 // Initialised but unpublished: no other core can reach it until it is stored in the table.
-static struct process *process_alloc_pcb(uint32_t pid)
+static struct process *process_alloc_pcb(void)
 {
     struct process *p = heap_malloc(sizeof(struct process));
     if (!p) {
@@ -289,9 +297,7 @@ static struct process *process_alloc_pcb(uint32_t pid)
     }
 
     memset(p, 0, sizeof(*p));
-    p->pid = pid;
-    p->pgid = pid;
-    p->sid = pid;
+    atomic_set(&p->refs, 1);
     p->has_execed = 0;
     p->state = PROCESS_STATE_RUNNING;
     p->fd_lock = (spinlock_t)SPINLOCK_INIT;
@@ -299,18 +305,77 @@ static struct process *process_alloc_pcb(uint32_t pid)
     return p;
 }
 
-static void process_release_slot(uint32_t pid)
+struct process *process_get(struct process *p)
 {
-    if (pid >= PROCESS_TABLE_SIZE) {
+    atomic_inc(&p->refs);
+    return p;
+}
+
+void process_put(struct process *p)
+{
+    if (!p || !atomic_dec_and_test(&p->refs)) {
         return;
     }
 
+    if (p->main_task) {
+        PANIC("proc: last reference to a process with a live task dropped");
+    }
+
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    struct process *p = process_table[pid];
-    process_table[pid] = NULL;
+    if (process_find(p->pid) == p) {
+        PANIC("proc: last reference to a process still in the table dropped");
+    }
+    struct process **link = &all_processes;
+    while (*link && *link != p) {
+        link = &(*link)->all_next;
+    }
+    if (*link) {
+        *link = p->all_next;
+    }
     spin_unlock_irqrestore(&process_table_lock, flags);
 
     heap_free(p);
+}
+
+// Caller holds process_table_lock, and the slot is free. The caller's reference becomes the table's.
+static void process_publish_locked(struct process *p, uint32_t pid)
+{
+    p->pid = pid;
+    p->pgid = pid;
+    p->sid = pid;
+    process_table[pid % PROCESS_TABLE_SIZE] = p;
+    p->all_next = all_processes;
+    all_processes = p;
+}
+
+// Takes the table's reference with it: process_put once the lock is dropped.
+static void process_unpublish_locked(struct process *p)
+{
+    process_table[p->pid % PROCESS_TABLE_SIZE] = NULL;
+}
+
+static void process_release_slot(uint32_t pid)
+{
+    unsigned long flags = spin_lock_irqsave(&process_table_lock);
+    struct process *p = process_find(pid);
+    if (p) {
+        process_unpublish_locked(p);
+    }
+    spin_unlock_irqrestore(&process_table_lock, flags);
+
+    process_put(p);
+}
+
+int process_next_pid_locked(uint32_t from)
+{
+    int best = -1;
+    for (int i = 0; i < PROCESS_TABLE_SIZE; i++) {
+        struct process *p = process_table[i];
+        if (p && p->pid >= from && (best < 0 || (int)p->pid < best)) {
+            best = (int)p->pid;
+        }
+    }
+    return best;
 }
 
 void process_init(void)
@@ -320,12 +385,12 @@ void process_init(void)
     }
 
     // Slot 0 is the kernel itself: always present, never reaped.
-    struct process *kernel = process_alloc_pcb(0);
+    struct process *kernel = process_alloc_pcb();
     if (!kernel) {
         PANIC("proc: cannot allocate the kernel PCB");
     }
     strcpy(kernel->name, "kernel");
-    process_table[0] = kernel;
+    process_publish_locked(kernel, 0);
 
     pr_info("proc: initialized (%zu slots, %zu bytes per process)\n", (size_t)PROCESS_TABLE_SIZE,
             sizeof(struct process));
@@ -333,23 +398,23 @@ void process_init(void)
 
 int process_create_from_file(const char *path, uint32_t pid)
 {
-    if (pid >= PROCESS_TABLE_SIZE) {
+    if (pid >= PROCESS_PID_MAX) {
         return -EINVAL;
     }
 
     // Allocated before the lock: heap_malloc must not run with interrupts off.
-    struct process *p = process_alloc_pcb(pid);
+    struct process *p = process_alloc_pcb();
     if (!p) {
         return -ENOMEM;
     }
 
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    if (process_table[pid]) {
+    if (process_table[pid % PROCESS_TABLE_SIZE]) {
         spin_unlock_irqrestore(&process_table_lock, flags);
         heap_free(p);
         return -EEXIST;
     }
-    process_table[pid] = p;
+    process_publish_locked(p, pid);
     spin_unlock_irqrestore(&process_table_lock, flags);
 
     va_init(&p->va);
@@ -378,7 +443,6 @@ int process_create_from_file(const char *path, uint32_t pid)
     }
 
     p->parent_pid = 0;
-    p->pid = pid;
     p->user_pgd = user_pgd;
     p->asid = 0;
     p->asid_generation = 0;
@@ -404,7 +468,7 @@ int process_create_from_file(const char *path, uint32_t pid)
     process_init_signals(p);
 
     struct task *t = sched_create_user_task((unsigned long)tf, (unsigned long)ret_to_user,
-                                            p->vaddr_kernel_stack, pid);
+                                            p->vaddr_kernel_stack, p);
     if (!t) {
         close_all_fds(p);
         if (p->cwd) {
@@ -483,7 +547,7 @@ int process_exec(const char *path, char *const argv[], char *const envp[])
         return pid;
     }
 
-    struct process *p = process_slot((uint32_t)pid);
+    struct process *p = process_current();
     if (!p) {
         return -ESRCH;
     }
@@ -674,8 +738,7 @@ static int pgid_orphaned_stopped_locked(uint32_t pgid)
         if (!p || p->state != PROCESS_STATE_RUNNING || p->pgid != pgid) {
             continue;
         }
-        struct process *parent =
-            p->parent_pid < PROCESS_TABLE_SIZE ? process_table[p->parent_pid] : NULL;
+        struct process *parent = process_find(p->parent_pid);
         if (parent && parent->state == PROCESS_STATE_RUNNING && parent->pgid != pgid
             && parent->sid == p->sid) {
             return 0;
@@ -691,7 +754,7 @@ static int pgid_orphaned_stopped_locked(uint32_t pgid)
 
 void process_exit(uint32_t pid, int exit_status)
 {
-    struct process *p = process_slot(pid);
+    struct process *p = process_find(pid);
     if (!p) {
         PANIC("process_exit: no such process");
     }
@@ -707,6 +770,9 @@ void process_exit(uint32_t pid, int exit_status)
         sched_exit_current();
     }
 
+    // A death by signal arrives with them masked, and freeing a large process takes many ticks.
+    enable_interrupts();
+
     if (p->sid == p->pid) {
         tty_session_exit(p->sid);
     }
@@ -718,11 +784,8 @@ void process_exit(uint32_t pid, int exit_status)
     uint32_t groups[ORPHAN_GROUPS_MAX];
     int ngroups = 0;
     for (int i = 1; i < PROCESS_TABLE_SIZE; i++) {
-        if (i == (int)pid) {
-            continue;
-        }
         struct process *child = process_table[i];
-        if (!child || child->parent_pid != pid) {
+        if (!child || child == p || child->parent_pid != pid) {
             continue;
         }
         child->parent_pid = 1;
@@ -781,25 +844,24 @@ void process_exit(uint32_t pid, int exit_status)
     p->state = PROCESS_STATE_ZOMBIE;
     p->cpu_ticks = sched_task_cpu_ticks(sched_current_task());
 
-    // Cleared as the zombie is published: the task goes soon, the slot only when reaped.
+    // Cleared as the zombie is published: the task goes soon, the process only when reaped.
+    struct task *self = p->main_task;
     p->main_task = NULL;
 
-    // The slot can be reaped and its pid reused while this task still runs.
-    struct task *self = sched_current_task();
-    self->pid = 0;
-    self->ttbr0 = mmu_kernel_ttbr0();
-
     uint32_t ppid = p->parent_pid;
-    struct process *parent = process_slot(ppid);
+    struct process *parent = process_find(ppid);
     int notify_parent = (ppid != 0 && parent && parent->state == PROCESS_STATE_RUNNING);
     spin_unlock_irqrestore(&process_table_lock, flags);
 
-    // Outside the lock, waking a waitpid parent even if it ignores SIGCHLD; the slot may be reused.
+    // Never the last one: this task runs on the scheduler's reference.
+    sched_task_put(self);
+
+    // Outside the lock, waking a waitpid parent even if it ignores SIGCHLD; it may be gone by then.
     if (notify_parent) {
         signal_send(ppid, SIGCHLD);
 
         flags = spin_lock_irqsave(&process_table_lock);
-        parent = process_table[ppid];
+        parent = process_find(ppid);
         if (parent && parent->state == PROCESS_STATE_RUNNING && parent->main_task != NULL) {
             sched_unblock(parent->main_task);
         }
@@ -811,7 +873,7 @@ void process_exit(uint32_t pid, int exit_status)
         signal_send(1, SIGCHLD);
 
         flags = spin_lock_irqsave(&process_table_lock);
-        struct process *initp = process_slot(1);
+        struct process *initp = process_find(1);
         if (initp && initp->state == PROCESS_STATE_RUNNING && initp->main_task != NULL) {
             sched_unblock(initp->main_task);
         }
@@ -821,49 +883,94 @@ void process_exit(uint32_t pid, int exit_status)
     sched_exit_current();
 }
 
-// Whether id still names a group or session: handing it out would let a newcomer join that.
+// Whether id still names a process, a group or a session, one reaped but still referenced included.
 static int id_in_use_locked(uint32_t id)
 {
-    for (int i = 1; i < PROCESS_TABLE_SIZE; i++) {
-        struct process *p = process_table[i];
-        if (p && (p->pgid == id || p->sid == id)) {
+    for (struct process *p = all_processes; p; p = p->all_next) {
+        if (p->pid == id || p->pgid == id || p->sid == id) {
             return 1;
         }
     }
     return 0;
 }
 
-static int process_claim_slot(void)
+static int table_full_locked(void)
 {
-    // Built whole before the pointer is stored, so no core can see a half-initialised slot.
-    struct process *p = process_alloc_pcb(0);
+    for (int i = 0; i < PROCESS_TABLE_SIZE; i++) {
+        if (!process_table[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// The first pid from next_pid on that nothing names and whose slot is free, or 0.
+static uint32_t alloc_pid_locked(void)
+{
+    if (table_full_locked()) {
+        return 0;
+    }
+
+    for (int tried = 0; tried < PROCESS_PID_MAX; tried++) {
+        uint32_t pid = next_pid;
+        next_pid = pid + 1 < PROCESS_PID_MAX ? pid + 1 : PID_FIRST;
+        if (!process_table[pid % PROCESS_TABLE_SIZE] && !id_in_use_locked(pid)) {
+            return pid;
+        }
+    }
+    return 0;
+}
+
+// Returns the pid, with *out in the table under it, or a negative errno. A child of parent, when
+// there is one, joins its group as it appears, so a signal to the group reaches both or neither.
+static int process_claim_pid(struct process **out, const struct process *parent)
+{
+    // Built whole before the pointer is stored, so no core can see a half-initialised process.
+    struct process *p = process_alloc_pcb();
     if (!p) {
         return -ENOMEM;
     }
 
+    int err = -EAGAIN;
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-
-    for (int i = 1; i < PROCESS_TABLE_SIZE; i++) {
-        if (process_table[i] || id_in_use_locked((uint32_t)i)) {
-            continue;
-        }
-
-        p->pid = (uint32_t)i;
-        process_table[i] = p;
-
-        spin_unlock_irqrestore(&process_table_lock, flags);
-        return i;
+    uint32_t pid = 0;
+    if (signal_pending(parent)) {
+        err = -ERESTARTNOINTR; // the parent takes it first, as if it came before the fork
+    } else {
+        pid = alloc_pid_locked();
     }
-
+    if (pid) {
+        process_publish_locked(p, pid);
+        if (parent) {
+            p->parent_pid = parent->pid;
+            p->pgid = parent->pgid;
+            p->sid = parent->sid;
+            memcpy(p->signal_handlers, parent->signal_handlers, sizeof(p->signal_handlers));
+            p->blocked_signals = parent->blocked_signals;
+        }
+    }
     spin_unlock_irqrestore(&process_table_lock, flags);
-    heap_free(p);
-    return -EAGAIN;
+
+    if (!pid) {
+        heap_free(p);
+        return err;
+    }
+    *out = p;
+    return (int)pid;
 }
 
 #ifdef CONFIG_TESTS
 int process_test_claim_slot(void)
 {
-    return process_claim_slot();
+    struct process *p;
+    return process_claim_pid(&p, NULL);
+}
+
+void process_test_set_next_pid(uint32_t pid)
+{
+    unsigned long flags = spin_lock_irqsave(&process_table_lock);
+    next_pid = pid;
+    spin_unlock_irqrestore(&process_table_lock, flags);
 }
 
 void process_test_release_slot(uint32_t pid)
@@ -879,17 +986,16 @@ int process_fork(struct exception_trap_frame *parent_tf)
         return parent_pid;
     }
 
-    struct process *parent = process_slot((uint32_t)parent_pid);
+    struct process *parent = process_current();
     if (!parent) {
         return -ESRCH;
     }
 
-    int child_pid = process_claim_slot();
+    struct process *child;
+    int child_pid = process_claim_pid(&child, parent);
     if (child_pid < 0) {
         return child_pid;
     }
-
-    struct process *child = process_table[child_pid];
 
     unsigned long *child_pgd = mmu_copy_user_pgd(parent->user_pgd);
     void *kstack = kstack_alloc();
@@ -910,16 +1016,11 @@ int process_fork(struct exception_trap_frame *parent_tf)
     child->vaddr_kernel_stack = (uintptr_t)kstack;
     child->paddr_kernel_stack = V2P(kstack);
     child->va = parent->va;
-    child->parent_pid = (uint32_t)parent_pid;
-    child->pgid = parent->pgid;
-    child->sid = parent->sid;
     child->has_execed = 0;
+    child->trace_syscalls = __atomic_load_n(&parent->trace_syscalls, __ATOMIC_RELAXED);
     strncpy(child->name, parent->name, sizeof(child->name) - 1);
     child->name[sizeof(child->name) - 1] = '\0';
 
-    memcpy(child->signal_handlers, parent->signal_handlers, sizeof(child->signal_handlers));
-    child->pending_signals = 0;
-    child->blocked_signals = parent->blocked_signals;
     child->sigaltstack = parent->sigaltstack;
 
     if (parent->cwd) {
@@ -935,7 +1036,7 @@ int process_fork(struct exception_trap_frame *parent_tf)
     child_tf->x[0] = 0; // Child returns 0 from fork
 
     struct task *t = sched_create_user_task((unsigned long)child_tf, (unsigned long)ret_to_user,
-                                            (uintptr_t)kstack, (uint32_t)child_pid);
+                                            (uintptr_t)kstack, child);
     if (!t) {
         close_all_fds(child);
         if (child->cwd) {
@@ -957,12 +1058,12 @@ int process_fork(struct exception_trap_frame *parent_tf)
 void process_wait_commit(int pid)
 {
     int parent_pid = process_current_pid();
-    if (pid <= 0 || pid >= PROCESS_TABLE_SIZE || parent_pid < 0) {
+    if (pid <= 0 || parent_pid < 0) {
         return;
     }
 
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    struct process *child = process_table[pid];
+    struct process *child = process_find((uint32_t)pid);
     if (!child || child->parent_pid != (uint32_t)parent_pid) {
         spin_unlock_irqrestore(&process_table_lock, flags);
         return;
@@ -971,9 +1072,9 @@ void process_wait_commit(int pid)
         spin_unlock_irqrestore(&process_table_lock, flags);
         return;
     }
-    process_table[pid] = NULL;
+    process_unpublish_locked(child);
     spin_unlock_irqrestore(&process_table_lock, flags);
-    heap_free(child);
+    process_put(child);
 }
 
 int process_waitpid(int pid, int *status, int options)
@@ -987,7 +1088,7 @@ int process_waitpid(int pid, int *status, int options)
         unsigned long irqf = irq_save();
         spin_lock(&process_table_lock);
 
-        struct process *self = process_table[parent_pid];
+        struct process *self = process_current();
         uint32_t caller_pgid = self ? self->pgid : 0;
         int has_children = 0;
         for (int i = 1; i < PROCESS_TABLE_SIZE; i++) {
@@ -1022,10 +1123,10 @@ int process_waitpid(int pid, int *status, int options)
                     irq_restore(irqf);
                     return found_pid;
                 }
-                process_table[i] = NULL;
+                process_unpublish_locked(candidate);
                 spin_unlock(&process_table_lock);
                 irq_restore(irqf);
-                heap_free(candidate);
+                process_put(candidate);
                 return found_pid;
             }
 
@@ -1056,7 +1157,7 @@ int process_waitpid(int pid, int *status, int options)
         }
 
         // Under the table lock the sender holds too, so no signal slips in before the transition.
-        if (signal_pending(process_slot((uint32_t)parent_pid))) {
+        if (signal_pending(self)) {
             spin_unlock(&process_table_lock);
             irq_restore(irqf);
             return -ERESTARTSYS;

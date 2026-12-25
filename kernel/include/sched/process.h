@@ -24,6 +24,9 @@
     #define PROCESS_TABLE_SIZE 128
 #endif
 
+// Pids run from 1 to this, exclusive. /proc/<pid>/fd packs one into 16 bits.
+#define PROCESS_PID_MAX 32768
+
 // The allocator's range, above where programs link, so elf_load's segments never collide with it.
 #define USER_VA_BASE        0x40000000ULL
 #define USER_VA_LIMIT       0x8000000000ULL
@@ -53,19 +56,23 @@ struct va_allocator {
 };
 
 struct process {
+    atomic_t refs;
+    // Links every process not yet freed, reaped or not; under process_table_lock.
+    struct process *all_next;
     uint32_t pid;
     uint32_t pgid;
     uint32_t sid;
     int has_execed;
+    int trace_syscalls; // set through /proc/<pid>/trace, and inherited by fork
     int stop_reported;
     int stop_sig; // the signal behind the current stop, as waitpid reports it
     char name[64];
     process_state_t state;
     uint32_t parent_pid;
-    struct task *main_task;
+    struct task *main_task; // holds a reference, until exit
     int exit_status;
     uint64_t cpu_ticks;   // the task's CPU time, kept once main_task is gone
-    uint64_t start_ticks; // when the slot was claimed: with the pid, it names one process
+    uint64_t start_ticks; // when the pid was claimed: with the pid, it names one process
 
     uintptr_t paddr_code;
     uintptr_t paddr_user_stack;
@@ -98,18 +105,28 @@ struct process {
     stack_t sigaltstack;
 };
 
-// A NULL entry is a free slot; entries are published and cleared under process_table_lock.
+// The process with a given pid is in slot pid % PROCESS_TABLE_SIZE, and a NULL entry is a free
+// slot. Entries are published and cleared under process_table_lock.
 extern struct process *process_table[PROCESS_TABLE_SIZE];
 extern spinlock_t process_table_lock;
 
 // Successful forks since boot, as /proc/stat's "processes" reports them.
 extern unsigned long process_forks;
 
-// NULL for a free slot or a pid out of range.
-static inline struct process *process_slot(uint32_t pid)
+// NULL if no process in the table has this pid. The table lock, or a reference, keeps it alive.
+static inline struct process *process_find(uint32_t pid)
 {
-    return pid < PROCESS_TABLE_SIZE ? process_table[pid] : NULL;
+    struct process *p = process_table[pid % PROCESS_TABLE_SIZE];
+    return p && p->pid == pid ? p : NULL;
 }
+
+// The lowest pid in the table that is at least from, or -1. Caller holds process_table_lock.
+int process_next_pid_locked(uint32_t from);
+
+// The table holds one reference until the process is reaped, and its task another until the task
+// is freed. Nobody else is given the pid while any is held.
+struct process *process_get(struct process *p);
+void process_put(struct process *p);
 
 // Lifecycle and execution
 void process_init(void);
@@ -131,17 +148,20 @@ void process_wait_commit(int pid);
 // Context and identity
 int process_current_pid(void);
 
-// Resolves the pid and its slot together, so a caller never holds a pid whose slot is gone.
+// The running task's process: the task's own reference keeps it. Kernel tasks get the kernel's.
 struct process *process_current(void);
 
 unsigned long process_get_ttbr0(uint32_t pid);
 
 #ifdef CONFIG_TESTS
-// Reserves a free PID slot, zeroed and RUNNING. Returns the pid or negative.
+// Claims a pid for a process, zeroed and RUNNING. Returns the pid or negative.
 int process_test_claim_slot(void);
 
-// Frees a slot claimed by the above.
+// Reaps a process claimed by the above.
 void process_test_release_slot(uint32_t pid);
+
+// The pid the next claim tries first.
+void process_test_set_next_pid(uint32_t pid);
 #endif
 
 // Memory management

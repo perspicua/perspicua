@@ -455,7 +455,7 @@ void test_rwsem_scheduler(void)
 
         // Release reader A: W gets lock, B stays blocked
         pref_ra_release = 1;
-        WAIT_UNTIL(s_preference.writer == task_pref_ww);
+        WAIT_UNTIL(task_pref_ww && s_preference.writer == task_pref_ww);
         TEST_ASSERT("rwsem: pref: writer W got lock after reader A released",
                     s_preference.writer == task_pref_ww);
         TEST_ASSERT("rwsem: pref: reader B still blocked while W holds lock",
@@ -488,8 +488,9 @@ void test_rwsem_scheduler(void)
 
         // Holder H takes write lock
         sched_create_task(task_choice_holder_h);
-        WAIT_UNTIL(s_choice.writer == task_choice_h);
-        TEST_ASSERT("rwsem: choice: holder H has write lock", s_choice.writer == task_choice_h);
+        WAIT_UNTIL(task_choice_h && s_choice.writer == task_choice_h);
+        TEST_ASSERT("rwsem: choice: holder H has write lock",
+                    task_choice_h && s_choice.writer == task_choice_h);
 
         // Reader R blocks
         sched_create_task(task_choice_reader_r);
@@ -504,8 +505,9 @@ void test_rwsem_scheduler(void)
 
         // Release H: W2 must run first, R stays blocked
         choice_h_release = 1;
-        WAIT_UNTIL(s_choice.writer == task_choice_w2);
-        TEST_ASSERT("rwsem: choice: W2 was chosen over R", s_choice.writer == task_choice_w2);
+        WAIT_UNTIL(task_choice_w2 && s_choice.writer == task_choice_w2);
+        TEST_ASSERT("rwsem: choice: W2 was chosen over R",
+                    task_choice_w2 && s_choice.writer == task_choice_w2);
         TEST_ASSERT("rwsem: choice: R is still blocked while W2 holds lock",
                     task_blocked(task_choice_r));
 

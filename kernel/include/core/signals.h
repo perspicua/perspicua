@@ -17,14 +17,19 @@ struct signal_frame {
     sigset_t saved_mask;
 };
 
-// Re-issued after a signal: ERESTARTSYS under SA_RESTART, ERESTARTNOHAND when no handler ran.
+// Re-issued after a signal: ERESTARTSYS under SA_RESTART, ERESTARTNOHAND when no handler ran,
+// ERESTARTNOINTR always.
 #define ERESTARTSYS    512
+#define ERESTARTNOINTR 513
 #define ERESTARTNOHAND 514
 
 struct process;
 
 // p has an undelivered signal it does not block.
 int signal_pending(const struct process *p);
+
+// The current process has a signal waiting that will kill it, so long work should stop.
+int signal_fatal_pending(void);
 
 // True when sp is inside p's alternate signal stack.
 int signal_on_altstack(const struct process *p, uintptr_t sp);

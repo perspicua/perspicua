@@ -24,7 +24,7 @@ static int kmutex_try_lock(struct kmutex *m, struct task *self)
 {
     unsigned long flags = spin_lock_irqsave(&m->guard);
     if (m->depth == 0) {
-        __atomic_store_n(&m->owner, self, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->owner, sched_task_get(self), __ATOMIC_RELEASE);
         m->depth = 1;
         spin_unlock_irqrestore(&m->guard, flags);
         return 1;
@@ -51,7 +51,9 @@ void kmutex_lock(struct kmutex *m)
         return;
     }
 
-    wq_wait_event(&m->wq, kmutex_try_lock(m, self));
+    // The unlock may have made this task the owner already.
+    wq_wait_event(&m->wq,
+                  __atomic_load_n(&m->owner, __ATOMIC_ACQUIRE) == self || kmutex_try_lock(m, self));
 }
 
 void kmutex_unlock(struct kmutex *m)
@@ -74,12 +76,19 @@ void kmutex_unlock(struct kmutex *m)
         return;
     }
 
-    m->depth = 0;
-    __atomic_store_n(&m->owner, NULL, __ATOMIC_RELEASE);
+    // Handed to the longest waiter: freed first, a task that locks in a loop would always win it.
+    spin_lock(&m->wq.lock);
+    struct task *next = m->wq.head ? sched_task_get(m->wq.head->task) : NULL;
+    spin_unlock(&m->wq.lock);
+    m->depth = next ? 1 : 0;
+    __atomic_store_n(&m->owner, next, __ATOMIC_RELEASE);
 
     spin_unlock_irqrestore(&m->guard, flags);
+    sched_task_put(sched_current_task());
 
     lockdep_release_sleep(m);
 
-    wq_wake_one(&m->wq);
+    if (next) {
+        wq_wake_one(&m->wq);
+    }
 }

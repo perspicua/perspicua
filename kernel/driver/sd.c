@@ -131,6 +131,8 @@ typedef struct {
 // Blocks per command: under the 16-bit count register, and short enough to finish inside one timeout.
 #define SD_MAX_BLOCKS 128
 
+#define SD_TRIES 3
+
 static sdhci_regs_t *regs = NULL;
 
 static void sd_reg_set(volatile uint32_t *reg, uint32_t bits)
@@ -220,12 +222,13 @@ static int sd_wait_interrupt(uint32_t mask)
 
 int sd_handle_irq(void)
 {
-    if (!regs) {
+    sdhci_regs_t *r = __atomic_load_n(&regs, __ATOMIC_ACQUIRE);
+    if (!r) {
         return 0;
     }
 
-    uint32_t bits = mmio_read(&regs->interrupt);
-    mmio_write(&regs->interrupt, bits); // W1C: clear in hardware.
+    uint32_t bits = mmio_read(&r->interrupt);
+    mmio_write(&r->interrupt, bits); // W1C: clear in hardware.
 
     unsigned long flags = spin_lock_irqsave(&sd_irq_lock);
     sd_irq_pending |= bits;
@@ -462,11 +465,41 @@ static int sd_transfer(size_t block, size_t count, uint32_t *in, const uint32_t 
     return res;
 }
 
+#ifdef CONFIG_TESTS
+static int sd_faults;
+
+void sd_test_fail_next(int transfers)
+{
+    __atomic_store_n(&sd_faults, transfers, __ATOMIC_RELEASE);
+}
+#endif
+
+// sd_transfer, tried again after an error: one glitch on the bus is not a failed request.
+static int sd_transfer_retry(size_t block, size_t count, uint32_t *in, const uint32_t *out)
+{
+    int res = 0;
+    for (int tries = 1; tries <= SD_TRIES; tries++) {
+        res = sd_transfer(block, count, in, out);
+#ifdef CONFIG_TESTS
+        if (__atomic_load_n(&sd_faults, __ATOMIC_ACQUIRE) > 0) {
+            __atomic_fetch_sub(&sd_faults, 1, __ATOMIC_ACQ_REL);
+            res = -EIO;
+        }
+#endif
+        if (res == 0) {
+            return 0;
+        }
+        pr_warn("sd: %s of %lu blocks at %lu failed (%d), try %d of %d\n", in ? "read" : "write",
+                count, block, res, tries, SD_TRIES);
+    }
+    return res;
+}
+
 static int sd_read_locked(uint32_t *buf, size_t start_block, size_t num_blocks)
 {
     for (size_t done = 0; done < num_blocks;) {
         size_t n = num_blocks - done < SD_MAX_BLOCKS ? num_blocks - done : SD_MAX_BLOCKS;
-        int res = sd_transfer(start_block + done, n, buf + done * 128, NULL);
+        int res = sd_transfer_retry(start_block + done, n, buf + done * 128, NULL);
         if (res != 0) {
             pr_err("sd: read of %lu blocks at %lu failed (%d)\n", n, start_block + done, res);
             return res;
@@ -480,7 +513,7 @@ static int sd_write_locked(const uint32_t *buf, size_t start_block, size_t num_b
 {
     for (size_t done = 0; done < num_blocks;) {
         size_t n = num_blocks - done < SD_MAX_BLOCKS ? num_blocks - done : SD_MAX_BLOCKS;
-        int res = sd_transfer(start_block + done, n, NULL, buf + done * 128);
+        int res = sd_transfer_retry(start_block + done, n, NULL, buf + done * 128);
         if (res != 0) {
             pr_err("sd: write of %lu blocks at %lu failed (%d)\n", n, start_block + done, res);
             return res;
@@ -490,11 +523,12 @@ static int sd_write_locked(const uint32_t *buf, size_t start_block, size_t num_b
     return 0;
 }
 
-// Block 0 carries the 0x55AA signature whether it holds an MBR or a FAT boot sector.
+// Block 0 carries the 0x55AA signature whether it holds an MBR or a FAT boot sector. One try:
+// a bus that needs a second is not one to choose.
 static int sd_read_test(void)
 {
     static uint32_t sector[128];
-    if (sd_read_locked(sector, 0, 1) != 0) {
+    if (sd_transfer(0, 1, sector, NULL) != 0) {
         return -EIO;
     }
     const uint8_t *bytes = (const uint8_t *)sector;
@@ -537,77 +571,39 @@ static void sd_enable_fast_mode(uint32_t base_hz)
     pr_warn("sd: fast mode failed its test read; staying at the identification clock\n");
 }
 
-int sd_read_blocks(struct block_device *dev, void *buffer, size_t start_block, size_t num_blocks)
+static int sd_transfer_request(const struct block_request *req)
 {
-    if (!dev->present) {
+    if (!req->dev->present) {
         return -ENOENT;
     }
-
-    if (!buffer) {
+    if (!req->buffer) {
         return -EINVAL;
     }
+    return req->op == BLOCK_READ ? sd_read_locked(req->buffer, req->first, req->count)
+                                 : sd_write_locked(req->buffer, req->first, req->count);
+}
 
-    /*
-     * Reject out-of-range requests here: issuing CMD17 past the end of the
-     * card leaves the controller in an error state that fails every later
-     * transfer, so an isolated bad request would otherwise take down all
-     * subsequent I/O.
-     */
-    if (start_block + num_blocks > dev->block_count || start_block + num_blocks < start_block) {
-        return -EINVAL;
-    }
-
+static void sd_submit(struct block_request *req)
+{
     kmutex_lock(&sd_op_mutex);
     if (sd_op_mutex.depth > 1) {
         PANIC("sd: controller re-entered in the middle of a transfer");
     }
-    int res = sd_read_locked((uint32_t *)buffer, start_block, num_blocks);
+    int res = sd_transfer_request(req);
     kmutex_unlock(&sd_op_mutex);
-    return res;
+    block_complete(req, res);
 }
 
-int sd_write_blocks(struct block_device *dev, const void *buffer, size_t start_block,
-                    size_t num_blocks)
+// Leaves the controller silent, for the next driver or probe.
+static void sd_stop(void)
 {
-    if (!dev->present) {
-        return -ENOENT;
-    }
-
-    if (!buffer) {
-        return -EINVAL;
-    }
-
-    // See sd_read_blocks: an out-of-range command poisons the controller.
-    if (start_block + num_blocks > dev->block_count || start_block + num_blocks < start_block) {
-        return -EINVAL;
-    }
-
-    kmutex_lock(&sd_op_mutex);
-    if (sd_op_mutex.depth > 1) {
-        PANIC("sd: controller re-entered in the middle of a transfer");
-    }
-    int res = sd_write_locked((const uint32_t *)buffer, start_block, num_blocks);
-    kmutex_unlock(&sd_op_mutex);
-    return res;
-}
-
-static void sd_probe_abort(sdhci_regs_t *r)
-{
-    r->int_mask = 0;
-    r->int_en = 0;
-    r->interrupt = 0xFFFFFFFF;
-    regs = NULL;
-
-    /*
-     * Release the IRQ so the next matching driver (bcm2711-emmc2) can claim
-     * it. gic_disable_irq() must come first to ensure no stray interrupt
-     * fires against the now-cleared handler table entry.
-     */
-    if (sd_irq_num) {
-        gic_disable_irq(sd_irq_num);
-        free_irq(sd_irq_num);
-        sd_irq_num = 0;
-    }
+    sdhci_regs_t *r = regs;
+    mmio_write(&r->int_mask, 0);
+    mmio_write(&r->int_en, 0);
+    mmio_write(&r->interrupt, 0xFFFFFFFF);
+    sd_reg_clear(&r->clk_control, CLK_SD_EN);
+    __atomic_store_n(&regs, NULL, __ATOMIC_RELEASE);
+    sd_irq_num = 0;
 }
 
 static irq_result_t sd_irq_handler(void *ctx)
@@ -636,46 +632,38 @@ static int sd_probe(struct device *dev)
 
     regs = r;
 
-    /*
-     * Enable the SDHCI interrupt in the GIC *before* sd_init_host/card()
-     * so that sd_wait_interrupt() can block the boot task and be woken by
-     * the ISR rather than busy-polling during card initialization.
-     */
-    sd_irq_num = devm_get_irq(dev, 0);
-    if (sd_irq_num && request_irq(sd_irq_num, sd_irq_handler, NULL, "sd") != 0) {
-        pr_warn("sd: IRQ %u already claimed; falling back to polling\n", sd_irq_num);
-        sd_irq_num = 0;
-    }
-
-    if (sd_irq_num) {
-        gic_enable_irq(sd_irq_num);
-        pr_info("sd: interrupt-driven I/O enabled (IRQ %u)\n", sd_irq_num);
-    } else {
+    // Claimed before the card is set up, so sd_wait_interrupt can sleep through that too.
+    unsigned int irq = device_irq(dev->fdt_node, 0);
+    if (!irq) {
         pr_warn("sd: no IRQ in devicetree, sd_wait_interrupt will poll\n");
+    } else if (devm_request_irq(dev, irq, sd_irq_handler, NULL, "sd") != 0) {
+        pr_warn("sd: IRQ %u already claimed; falling back to polling\n", irq);
+    } else {
+        sd_irq_num = irq;
+        pr_info("sd: interrupt-driven I/O enabled (IRQ %u)\n", irq);
     }
 
     if (sd_set_clock(100000000) < 0) {
         pr_err("sd: clock init failed\n");
-        sd_probe_abort(r);
+        sd_stop();
         return -EIO;
     }
 
     if (sd_init_host() != 0 || sd_init_card() != 0) {
         pr_err("sd: card init failed\n");
-        sd_probe_abort(r);
+        sd_stop();
         return -EIO;
     }
 
     // Firmware clock 12 feeds EMMC2, clock 1 the legacy controller.
-    uint32_t base_hz = sd_get_clock(strcmp(dev->name, "bcm2711-emmc2") == 0 ? 12 : 1);
+    uint32_t base_hz = sd_get_clock(strcmp(dev->driver->name, "bcm2711-emmc2") == 0 ? 12 : 1);
     if (base_hz == 0) {
         base_hz = ((mmio_read(&regs->capabilities[0]) >> 8) & 0xFF) * 1000000;
     }
     sd_enable_fast_mode(base_hz);
 
     sd_block_dev.block_size = 512;
-    sd_block_dev.read_blocks = sd_read_blocks;
-    sd_block_dev.write_blocks = sd_write_blocks;
+    sd_block_dev.submit = sd_submit;
     sd_block_dev.present = 1;
     strncpy(sd_block_dev.name, "sd0", sizeof(sd_block_dev.name));
 
@@ -687,14 +675,28 @@ static int sd_probe(struct device *dev)
     return 0;
 }
 
+// Waits out the transfer under way; later ones fail with -ENOENT until the next probe.
+static void sd_remove(struct device *dev)
+{
+    (void)dev;
+    block_device_unregister(&sd_block_dev);
+
+    kmutex_lock(&sd_op_mutex);
+    sd_block_dev.present = 0;
+    sd_stop();
+    kmutex_unlock(&sd_op_mutex);
+}
+
 DEVICE_DRIVER(bcm2711_emmc2) = {
     .name = "bcm2711-emmc2",
     .compatible = "brcm,bcm2711-emmc2",
     .probe = sd_probe,
+    .remove = sd_remove,
 };
 
 DEVICE_DRIVER(bcm2835_sdhci) = {
     .name = "bcm2835-sdhci",
     .compatible = "brcm,bcm2835-sdhci",
     .probe = sd_probe,
+    .remove = sd_remove,
 };

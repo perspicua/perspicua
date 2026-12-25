@@ -20,6 +20,7 @@
 #include "arch/uaccess.h"
 
 #include "core/signals.h"
+#include "core/syscall_trace.h"
 #include "core/timer.h"
 #include "core/tty.h"
 #include "driver/block.h"
@@ -41,8 +42,12 @@ volatile int syscall_test_fail_copy_out;
 void (*volatile syscall_test_copy_out_hook)(void);
 #endif
 
-// Copies a result out once its side effects are done; a failure is EFAULT.
-static int copy_result_out(void *udest, const void *ksrc, size_t n)
+static int copy_in(void *kdest, const void *usrc, size_t n)
+{
+    return copy_from_user(kdest, usrc, n) != 0 ? -EFAULT : 0;
+}
+
+static int copy_out(void *udest, const void *ksrc, size_t n)
 {
 #ifdef CONFIG_TESTS
     if (syscall_test_fail_copy_out) {
@@ -60,15 +65,7 @@ static int copy_result_out(void *udest, const void *ksrc, size_t n)
 
 int syscall_validate_user_buffer(const void *ptr, size_t len, int writable)
 {
-    if (!ptr || len == 0) {
-        return 0;
-    }
-
-    uintptr_t start = (uintptr_t)ptr;
-    uintptr_t end = start + len;
-
-    // Past USER_VA_LIMIT, L1_IDX wraps onto another entry of the same pgd.
-    if (end < start || end > KERNEL_VMA || end > USER_VA_LIMIT) {
+    if (!ptr || len == 0 || !access_ok(ptr, len)) {
         return 0;
     }
 
@@ -82,7 +79,7 @@ int syscall_validate_user_buffer(const void *ptr, size_t len, int writable)
         return 0;
     }
 
-    return mmu_user_range_ok(pgd, start, end, writable);
+    return mmu_user_range_ok(pgd, (uintptr_t)ptr, (uintptr_t)ptr + len, writable);
 }
 
 // The session of a group, or 0 if it has no members. Caller holds process_table_lock.
@@ -106,10 +103,6 @@ static int copy_path_from_user(const char *upath, char **out)
 {
     *out = NULL;
 
-    if (!upath || (uintptr_t)upath >= USER_VA_LIMIT) {
-        return -EFAULT;
-    }
-
     char *kpath = heap_malloc(VFS_MAX_PATH_LEN);
     if (!kpath) {
         return -ENOMEM;
@@ -125,7 +118,6 @@ static int copy_path_from_user(const char *upath, char **out)
     return 0;
 }
 
-// Checks the range is readable and in bounds; the caller owns *out on success.
 // A page or more comes from the page allocator and goes straight back: the heap never shrinks.
 static void *bounce_alloc(size_t len)
 {
@@ -142,6 +134,7 @@ static void bounce_free(void *buf, size_t len)
     }
 }
 
+// The caller owns *out on success.
 static int copy_buf_from_user(const void *ubuf, size_t len, void **out)
 {
     *out = NULL;
@@ -150,7 +143,7 @@ static int copy_buf_from_user(const void *ubuf, size_t len, void **out)
         return -EINVAL;
     }
 
-    if (!syscall_validate_user_buffer(ubuf, len, 0)) {
+    if (!access_ok(ubuf, len)) {
         return -EFAULT;
     }
 
@@ -168,7 +161,8 @@ static int copy_buf_from_user(const void *ubuf, size_t len, void **out)
     return 0;
 }
 
-// Checks the range is writable and in bounds; the caller owns *out on success.
+// Refuses a bad buffer before the read takes anything from a pipe or a tty. The caller owns *out
+// on success.
 static int alloc_user_out_buf(const void *ubuf, size_t len, void **out)
 {
     *out = NULL;
@@ -190,28 +184,8 @@ static int alloc_user_out_buf(const void *ubuf, size_t len, void **out)
     return 0;
 }
 
-// For output whose length is known only once the operation finishes.
-static int copy_buf_to_user(void *ubuf, const void *kbuf, size_t len)
-{
-    if (len == 0) {
-        return 0;
-    }
-
-    if (!syscall_validate_user_buffer(ubuf, len, 1)) {
-        return -EFAULT;
-    }
-
-    if (copy_to_user(ubuf, kbuf, len) != 0) {
-        return -EFAULT;
-    }
-
-    return 0;
-}
-
 // From a handler that built tf itself (exec, sigreturn); no syscall can return INT64_MAX.
 #define SYSCALL_RETAIN_FRAME ((int64_t)0x7FFFFFFFFFFFFFFFLL)
-
-typedef int64_t (*syscall_fn)(struct exception_trap_frame *tf);
 
 static int64_t getpid_handler(struct exception_trap_frame *tf)
 {
@@ -254,13 +228,13 @@ static int64_t setpgid_handler(struct exception_trap_frame *tf)
     }
 
     // A pgid is always some process's pid, so it carries the same bound.
-    if (target_pid < 1 || target_pid >= PROCESS_TABLE_SIZE || new_pgid < 1
-        || new_pgid >= PROCESS_TABLE_SIZE) {
+    if (target_pid < 1 || target_pid >= PROCESS_PID_MAX || new_pgid < 1
+        || new_pgid >= PROCESS_PID_MAX) {
         return -EINVAL;
     }
 
     unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-    struct process *target_proc = process_table[target_pid];
+    struct process *target_proc = process_find((uint32_t)target_pid);
     if (!target_proc || target_proc->state != PROCESS_STATE_RUNNING) {
         spin_unlock_irqrestore(&process_table_lock, irqf);
         return -ESRCH;
@@ -311,12 +285,12 @@ static int64_t getpgid_handler(struct exception_trap_frame *tf)
     if (target_pid == 0) {
         target_pid = curr_pid;
     }
-    if (target_pid < 0 || target_pid >= PROCESS_TABLE_SIZE) {
+    if (target_pid < 0 || target_pid >= PROCESS_PID_MAX) {
         return -EINVAL;
     }
 
     unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-    struct process *target_proc = process_table[target_pid];
+    struct process *target_proc = process_find((uint32_t)target_pid);
     if (!target_proc || target_proc->state != PROCESS_STATE_RUNNING) {
         spin_unlock_irqrestore(&process_table_lock, irqf);
         return -ESRCH;
@@ -357,11 +331,11 @@ static int64_t tcsetpgrp_handler(struct exception_trap_frame *tf)
     if (curr_pid < 0) {
         return -ESRCH;
     }
-    if (new_pgid < 1 || new_pgid >= PROCESS_TABLE_SIZE) {
+    if (new_pgid < 1 || new_pgid >= PROCESS_PID_MAX) {
         return -EINVAL;
     }
 
-    struct process *curr_proc = process_slot((uint32_t)curr_pid);
+    struct process *curr_proc = process_current();
     if (!curr_proc) {
         return -ESRCH;
     }
@@ -408,7 +382,7 @@ static int64_t tcgetpgrp_handler(struct exception_trap_frame *tf)
         return -ESRCH;
     }
 
-    struct process *curr_proc = process_slot((uint32_t)curr_pid);
+    struct process *curr_proc = process_current();
     if (!curr_proc) {
         return -ESRCH;
     }
@@ -435,7 +409,7 @@ static int64_t setsid_handler(struct exception_trap_frame *tf)
     }
 
     unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-    struct process *curr_p = process_table[curr_pid];
+    struct process *curr_p = process_current();
     if (!curr_p || curr_p->state != PROCESS_STATE_RUNNING) {
         spin_unlock_irqrestore(&process_table_lock, irqf);
         return -ESRCH;
@@ -464,12 +438,12 @@ static int64_t getsid_handler(struct exception_trap_frame *tf)
     if (target_pid == 0) {
         target_pid = curr_pid;
     }
-    if (target_pid < 0 || target_pid >= PROCESS_TABLE_SIZE) {
+    if (target_pid < 0 || target_pid >= PROCESS_PID_MAX) {
         return -EINVAL;
     }
 
     unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-    struct process *target_proc = process_table[target_pid];
+    struct process *target_proc = process_find((uint32_t)target_pid);
     if (!target_proc || target_proc->state != PROCESS_STATE_RUNNING) {
         spin_unlock_irqrestore(&process_table_lock, irqf);
         return -ESRCH;
@@ -483,16 +457,12 @@ static int64_t gettimeofday_handler(struct exception_trap_frame *tf)
 {
     struct timeval *tv = (struct timeval *)tf->x[0];
 
-    if (!tv || !syscall_validate_user_buffer(tv, sizeof(struct timeval), 1)) {
-        return -EFAULT;
-    }
-
     unsigned long ms = timer_get_system_time();
     struct timeval ktv;
     ktv.tv_sec = timer_boot_epoch() + (time_t)(ms / 1000);
     ktv.tv_usec = (long)((ms % 1000) * 1000);
 
-    if (copy_to_user(tv, &ktv, sizeof(struct timeval)) != 0) {
+    if (copy_out(tv, &ktv, sizeof(struct timeval)) != 0) {
         return -EFAULT;
     }
 
@@ -508,16 +478,12 @@ static int64_t clock_gettime_handler(struct exception_trap_frame *tf)
         return -EINVAL;
     }
 
-    if (!tp || !syscall_validate_user_buffer(tp, sizeof(struct timespec), 1)) {
-        return -EFAULT;
-    }
-
     unsigned long ms = timer_get_system_time();
     struct timespec ktp;
     ktp.tv_sec = (time_t)(ms / 1000) + (clk_id == CLOCK_REALTIME ? timer_boot_epoch() : 0);
     ktp.tv_nsec = (long)((ms % 1000) * 1000000);
 
-    if (copy_to_user(tp, &ktp, sizeof(struct timespec)) != 0) {
+    if (copy_out(tp, &ktp, sizeof(struct timespec)) != 0) {
         return -EFAULT;
     }
 
@@ -540,16 +506,8 @@ static int64_t nanosleep_handler(struct exception_trap_frame *tf)
     unsigned long resume_at = curr->sleep_resume_at;
     curr->sleep_resume_at = 0;
 
-    if (!req || !syscall_validate_user_buffer(req, sizeof(struct timespec), 0)) {
-        return -EFAULT;
-    }
-
-    if (rem && !syscall_validate_user_buffer(rem, sizeof(struct timespec), 1)) {
-        return -EFAULT;
-    }
-
     struct timespec kreq;
-    if (copy_from_user(&kreq, req, sizeof(struct timespec)) != 0) {
+    if (copy_in(&kreq, req, sizeof(struct timespec)) != 0) {
         return -EFAULT;
     }
 
@@ -570,12 +528,12 @@ static int64_t nanosleep_handler(struct exception_trap_frame *tf)
     // Only a signal ends the sleep early; anything else re-sleeps the rest.
     unsigned long left;
     while ((left = ms_until(deadline)) > 0 && !signal_pending(process_current())) {
-        sched_sleep_ms_interruptible(left);
+        sched_sleep_until_interruptible(deadline);
     }
 
     if (rem) {
         struct timespec krem = {(time_t)(left / 1000), (long)(left % 1000) * 1000000};
-        if (copy_to_user(rem, &krem, sizeof(struct timespec)) != 0) {
+        if (copy_out(rem, &krem, sizeof(struct timespec)) != 0) {
             return -EFAULT;
         }
     }
@@ -616,7 +574,7 @@ static int64_t waitpid_handler(struct exception_trap_frame *tf)
     int peek = ustatus != NULL ? PROCESS_WAIT_PEEK : 0;
     int res = process_waitpid(wait_pid, &kstatus, (options & ~PROCESS_WAIT_PEEK) | peek);
     if (res > 0 && peek) {
-        if (copy_result_out(ustatus, &kstatus, sizeof(int)) != 0) {
+        if (copy_out(ustatus, &kstatus, sizeof(int)) != 0) {
             return -EFAULT;
         }
         if (!WIFSTOPPED(kstatus)) {
@@ -631,10 +589,6 @@ static int64_t exec_handler(struct exception_trap_frame *tf)
     const char *path = (const char *)(tf->x[0]);
     char *const *argv = (char *const *)(tf->x[1]);
     char *const *envp = (char *const *)(tf->x[2]);
-
-    if (!syscall_validate_user_buffer(path, 1, 0)) {
-        return -EFAULT;
-    }
 
     char *kpath;
     int err = copy_path_from_user(path, &kpath);
@@ -664,7 +618,7 @@ static int64_t kill_handler(struct exception_trap_frame *tf)
 
     struct task *curr = sched_current_task();
     uint32_t pid = curr->pid;
-    struct process *proc = process_slot(pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
@@ -687,42 +641,33 @@ static int64_t kill_handler(struct exception_trap_frame *tf)
     } else { // target_pid < -1
         int64_t raw_pid = target_pid;
         uint64_t abs_pgid = (uint64_t)(-raw_pid);
-        if (abs_pgid == 0 || abs_pgid >= PROCESS_TABLE_SIZE) {
+        if (abs_pgid == 0 || abs_pgid >= PROCESS_PID_MAX) {
             return -ESRCH;
         }
 
         uint32_t target_pgid = (uint32_t)abs_pgid;
 
-        // Allowed for a member, a group the caller's pid names, or a member's parent.
-        int allowed = 0;
-        if (proc->pgid == target_pgid || proc->pid == target_pgid) {
-            allowed = 1;
-        } else {
-            unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-            for (uint32_t i = 1; i < PROCESS_TABLE_SIZE; i++) {
-                struct process *p = process_table[i];
-                if (p && p->state == PROCESS_STATE_RUNNING && p->pgid == target_pgid) {
-                    if (p->parent_pid == proc->pid || (int)proc->parent_pid == (int)p->pid) {
-                        allowed = 1;
-                        break;
-                    }
-                }
+        // Allowed for a member's session, a group the caller's pid names, or a member's parent.
+        int allowed = proc->pgid == target_pgid || proc->pid == target_pgid;
+        int exists = 0;
+        unsigned long irqf = spin_lock_irqsave(&process_table_lock);
+        for (uint32_t i = 1; i < PROCESS_TABLE_SIZE; i++) {
+            struct process *p = process_table[i];
+            if (p && p->state == PROCESS_STATE_RUNNING && p->pgid == target_pgid) {
+                exists = 1;
+                allowed |=
+                    p->sid == proc->sid || p->parent_pid == proc->pid || proc->parent_pid == p->pid;
             }
-            spin_unlock_irqrestore(&process_table_lock, irqf);
         }
+        spin_unlock_irqrestore(&process_table_lock, irqf);
 
+        if (!exists) {
+            return -ESRCH;
+        }
         if (!allowed) {
             return -EPERM;
         }
-
-        if (sig == 0) {
-            unsigned long irqf = spin_lock_irqsave(&process_table_lock);
-            int exists = pgid_session_locked(target_pgid) != 0;
-            spin_unlock_irqrestore(&process_table_lock, irqf);
-            return exists ? 0 : -ESRCH;
-        }
-
-        return signal_send_group(target_pgid, sig);
+        return sig == 0 ? 0 : signal_send_group(target_pgid, sig);
     }
 }
 
@@ -736,28 +681,21 @@ static int64_t sigaction_handler(struct exception_trap_frame *tf)
         return -EINVAL;
     }
 
-    struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
 
     if (uoact) {
-        if (!syscall_validate_user_buffer(uoact, sizeof(struct sigaction), 1)) {
+        if (copy_out(uoact, &proc->signal_handlers[sig - 1], sizeof(struct sigaction)) != 0) {
             return -EFAULT;
-        }
-        if (copy_to_user(uoact, &proc->signal_handlers[sig - 1], sizeof(struct sigaction)) != 0) {
-            return -ENOMEM;
         }
     }
 
     if (uact) {
-        if (!syscall_validate_user_buffer(uact, sizeof(struct sigaction), 0)) {
-            return -EFAULT;
-        }
         struct sigaction kact;
-        if (copy_from_user(&kact, uact, sizeof(struct sigaction)) != 0) {
-            return -ENOMEM;
+        if (copy_in(&kact, uact, sizeof(struct sigaction)) != 0) {
+            return -EFAULT;
         }
         kact.sa_mask &= ~((1u << (SIGKILL - 1)) | (1u << (SIGSTOP - 1)));
 
@@ -786,12 +724,9 @@ static int64_t sigaltstack_handler(struct exception_trap_frame *tf)
     int on_stack = signal_on_altstack(proc, tf->sp_el0);
 
     if (uoss) {
-        if (!syscall_validate_user_buffer(uoss, sizeof(stack_t), 1)) {
-            return -EFAULT;
-        }
         stack_t old = proc->sigaltstack;
         old.ss_flags = on_stack ? SS_ONSTACK : (old.ss_sp ? 0 : SS_DISABLE);
-        if (copy_to_user(uoss, &old, sizeof(stack_t)) != 0) {
+        if (copy_out(uoss, &old, sizeof(stack_t)) != 0) {
             return -EFAULT;
         }
     }
@@ -805,11 +740,8 @@ static int64_t sigaltstack_handler(struct exception_trap_frame *tf)
         return -EPERM;
     }
 
-    if (!syscall_validate_user_buffer(uss, sizeof(stack_t), 0)) {
-        return -EFAULT;
-    }
     stack_t kss;
-    if (copy_from_user(&kss, uss, sizeof(stack_t)) != 0) {
+    if (copy_in(&kss, uss, sizeof(stack_t)) != 0) {
         return -EFAULT;
     }
 
@@ -845,28 +777,21 @@ static int64_t sigprocmask_handler(struct exception_trap_frame *tf)
     const sigset_t *uset = (const sigset_t *)tf->x[1];
     sigset_t *uoset = (sigset_t *)tf->x[2];
 
-    struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
 
     if (uoset) {
-        if (!syscall_validate_user_buffer(uoset, sizeof(sigset_t), 1)) {
+        if (copy_out(uoset, &proc->blocked_signals, sizeof(sigset_t)) != 0) {
             return -EFAULT;
-        }
-        if (copy_to_user(uoset, &proc->blocked_signals, sizeof(sigset_t)) != 0) {
-            return -ENOMEM;
         }
     }
 
     if (uset) {
-        if (!syscall_validate_user_buffer(uset, sizeof(sigset_t), 0)) {
-            return -EFAULT;
-        }
         sigset_t kset;
-        if (copy_from_user(&kset, uset, sizeof(sigset_t)) != 0) {
-            return -ENOMEM;
+        if (copy_in(&kset, uset, sizeof(sigset_t)) != 0) {
+            return -EFAULT;
         }
 
         if (how == SIG_BLOCK) {
@@ -888,20 +813,15 @@ static int64_t sigprocmask_handler(struct exception_trap_frame *tf)
 static int64_t sigpending_handler(struct exception_trap_frame *tf)
 {
     sigset_t *uset = (sigset_t *)tf->x[0];
-    if (!syscall_validate_user_buffer(uset, sizeof(sigset_t), 1)) {
-        return -EFAULT;
-    }
-
-    struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
 
     // Pending means held back: an unblocked signal is on its way in, not waiting.
     sigset_t held = proc->pending_signals & proc->blocked_signals;
-    if (copy_to_user(uset, &held, sizeof(sigset_t)) != 0) {
-        return -ENOMEM;
+    if (copy_out(uset, &held, sizeof(sigset_t)) != 0) {
+        return -EFAULT;
     }
     return 0;
 }
@@ -909,16 +829,13 @@ static int64_t sigpending_handler(struct exception_trap_frame *tf)
 static int64_t sigsuspend_handler(struct exception_trap_frame *tf)
 {
     const sigset_t *umask = (const sigset_t *)tf->x[0];
-    if (!syscall_validate_user_buffer(umask, sizeof(sigset_t), 0)) {
-        return -EFAULT;
-    }
     sigset_t kmask;
-    if (copy_from_user(&kmask, umask, sizeof(sigset_t)) != 0) {
-        return -ENOMEM;
+    if (copy_in(&kmask, umask, sizeof(sigset_t)) != 0) {
+        return -EFAULT;
     }
 
     struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
@@ -959,19 +876,15 @@ static int64_t sigreturn_handler(struct exception_trap_frame *tf)
     uintptr_t user_frame_ptr = tf->sp_el0;
     struct task *curr = sched_current_task();
     uint32_t pid = curr->pid;
-    struct process *proc = process_slot(pid);
+    struct process *proc = process_current();
 
     if (user_frame_ptr == 0 || user_frame_ptr >= KERNEL_VMA
         || user_frame_ptr + sizeof(struct signal_frame) < user_frame_ptr) {
         process_exit(pid, PROCESS_KILLED_BY(SIGSEGV));
     }
 
-    if (!syscall_validate_user_buffer((void *)user_frame_ptr, sizeof(struct signal_frame), 0)) {
-        process_exit(pid, PROCESS_KILLED_BY(SIGSEGV));
-    }
-
     struct signal_frame frame;
-    if (copy_from_user(&frame, (void *)user_frame_ptr, sizeof(struct signal_frame)) != 0) {
+    if (copy_in(&frame, (void *)user_frame_ptr, sizeof(struct signal_frame)) != 0) {
         process_exit(pid, PROCESS_KILLED_BY(SIGSEGV));
     }
 
@@ -1025,13 +938,9 @@ static int64_t pipe_handler(struct exception_trap_frame *tf)
     int *upipefd = (int *)tf->x[0];
     int kpipefd[2];
 
-    if (!syscall_validate_user_buffer(upipefd, sizeof(int) * 2, 1)) {
-        return -EFAULT;
-    }
-
     int res = pipe_create(kpipefd);
     if (res == 0) {
-        if (copy_result_out(upipefd, kpipefd, sizeof(int) * 2) != 0) {
+        if (copy_out(upipefd, kpipefd, sizeof(int) * 2) != 0) {
             // The caller never learns the numbers, so they would stay open for good.
             vfs_close(kpipefd[0]);
             vfs_close(kpipefd[1]);
@@ -1090,8 +999,7 @@ static int64_t fcntl_handler(struct exception_trap_frame *tf)
         return -EBADF;
     }
 
-    struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
@@ -1129,10 +1037,6 @@ static int64_t fcntl_handler(struct exception_trap_frame *tf)
 static int64_t chdir_handler(struct exception_trap_frame *tf)
 {
     const char *path = (const char *)(tf->x[0]);
-    if (!syscall_validate_user_buffer(path, 1, 0)) {
-        return -EFAULT;
-    }
-
     char *kpath;
     int err = copy_path_from_user(path, &kpath);
     if (err != 0) {
@@ -1149,11 +1053,6 @@ static int64_t stat_handler(struct exception_trap_frame *tf)
     const char *upath = (const char *)tf->x[0];
     struct stat *ubuf = (struct stat *)tf->x[1];
 
-    if (!syscall_validate_user_buffer(upath, 1, 0)
-        || !syscall_validate_user_buffer(ubuf, sizeof(struct stat), 1)) {
-        return -EFAULT;
-    }
-
     char *kpath;
     int err = copy_path_from_user(upath, &kpath);
     if (err != 0) {
@@ -1165,7 +1064,7 @@ static int64_t stat_handler(struct exception_trap_frame *tf)
     heap_free(kpath);
 
     if (res == 0) {
-        if (copy_result_out(ubuf, &kbuf, sizeof(struct stat)) != 0) {
+        if (copy_out(ubuf, &kbuf, sizeof(struct stat)) != 0) {
             return -EFAULT;
         }
     }
@@ -1176,16 +1075,12 @@ static int64_t sync_handler(struct exception_trap_frame *tf)
 {
     (void)tf;
     pagecache_sync();
-    block_cache_sync();
     return 0;
 }
 
 static int64_t mkdir_handler(struct exception_trap_frame *tf)
 {
     const char *path = (const char *)tf->x[0];
-    if (!syscall_validate_user_buffer(path, 1, 0)) {
-        return -EFAULT;
-    }
     char *kpath;
     int err = copy_path_from_user(path, &kpath);
     if (err != 0) {
@@ -1199,9 +1094,6 @@ static int64_t mkdir_handler(struct exception_trap_frame *tf)
 static int64_t rmdir_handler(struct exception_trap_frame *tf)
 {
     const char *path = (const char *)tf->x[0];
-    if (!syscall_validate_user_buffer(path, 1, 0)) {
-        return -EFAULT;
-    }
     char *kpath;
     int err = copy_path_from_user(path, &kpath);
     if (err != 0) {
@@ -1215,9 +1107,6 @@ static int64_t rmdir_handler(struct exception_trap_frame *tf)
 static int64_t unlink_handler(struct exception_trap_frame *tf)
 {
     const char *path = (const char *)tf->x[0];
-    if (!syscall_validate_user_buffer(path, 1, 0)) {
-        return -EFAULT;
-    }
     char *kpath;
     int err = copy_path_from_user(path, &kpath);
     if (err != 0) {
@@ -1232,10 +1121,6 @@ static int64_t rename_handler(struct exception_trap_frame *tf)
 {
     const char *oldpath = (const char *)tf->x[0];
     const char *newpath = (const char *)tf->x[1];
-    if (!syscall_validate_user_buffer(oldpath, 1, 0)
-        || !syscall_validate_user_buffer(newpath, 1, 0)) {
-        return -EFAULT;
-    }
     char *koldpath;
     int err = copy_path_from_user(oldpath, &koldpath);
     if (err != 0) {
@@ -1265,15 +1150,11 @@ static int64_t fstat_handler(struct exception_trap_frame *tf)
     int fd = (int)tf->x[0];
     struct stat *ubuf = (struct stat *)tf->x[1];
 
-    if (!syscall_validate_user_buffer(ubuf, sizeof(struct stat), 1)) { // writable
-        return -EFAULT;
-    }
-
     struct stat kbuf;
     int res = vfs_fstat(fd, &kbuf);
     if (res == 0) {
-        if (copy_to_user(ubuf, &kbuf, sizeof(struct stat)) != 0) {
-            return -ENOMEM;
+        if (copy_out(ubuf, &kbuf, sizeof(struct stat)) != 0) {
+            return -EFAULT;
         }
     }
     return res;
@@ -1349,15 +1230,23 @@ static int64_t pwrite_handler(struct exception_trap_frame *tf)
     return bytes;
 }
 
-static int64_t read_handler(struct exception_trap_frame *tf)
+// at is pread's offset, or NULL to read from the file's position.
+static int64_t read_to_user(int fd, void *buf, size_t len, const vfs_off_t *at)
 {
-    int fd = (int)(tf->x[0]);
-    void *buf = (void *)(tf->x[1]);
-    size_t len = (size_t)(tf->x[2]);
-
     if (len == 0) {
         char none;
-        return vfs_read(fd, &none, 0);
+        return at ? vfs_pread(fd, &none, 0, *at) : vfs_read(fd, &none, 0);
+    }
+    if (len > SYSCALL_MAX_RW_SIZE) {
+        return -EINVAL;
+    }
+    if (!access_ok(buf, len)) {
+        return -EFAULT;
+    }
+
+    int bytes = at ? vfs_pread_user(fd, buf, len, *at) : vfs_read_user(fd, buf, len);
+    if (bytes != -ENOTSUP) {
+        return bytes;
     }
 
     void *kbuf;
@@ -1366,45 +1255,28 @@ static int64_t read_handler(struct exception_trap_frame *tf)
         return err;
     }
 
-    int bytes = vfs_read(fd, kbuf, len);
-    if (bytes > 0) {
-        if (copy_to_user(buf, kbuf, (size_t)bytes) != 0) {
-            bytes = -EFAULT;
-        }
+    bytes = at ? vfs_pread(fd, kbuf, len, *at) : vfs_read(fd, kbuf, len);
+    if (bytes > 0 && copy_out(buf, kbuf, (size_t)bytes) != 0) {
+        bytes = -EFAULT;
     }
     bounce_free(kbuf, len);
     return bytes;
 }
 
+static int64_t read_handler(struct exception_trap_frame *tf)
+{
+    return read_to_user((int)tf->x[0], (void *)tf->x[1], (size_t)tf->x[2], NULL);
+}
+
 static int64_t pread_handler(struct exception_trap_frame *tf)
 {
-    int fd = (int)(tf->x[0]);
-    void *buf = (void *)(tf->x[1]);
-    size_t len = (size_t)(tf->x[2]);
-    vfs_off_t offset = (vfs_off_t)(tf->x[3]);
+    int fd = (int)tf->x[0];
+    vfs_off_t offset = (vfs_off_t)tf->x[3];
 
     if (fd_is_pipe(fd)) {
         return -ESPIPE;
     }
-    if (len == 0) {
-        char none;
-        return vfs_pread(fd, &none, 0, offset);
-    }
-
-    void *kbuf;
-    int err = alloc_user_out_buf(buf, len, &kbuf);
-    if (err != 0) {
-        return err;
-    }
-
-    int bytes = vfs_pread(fd, kbuf, len, offset);
-    if (bytes > 0) {
-        if (copy_to_user(buf, kbuf, (size_t)bytes) != 0) {
-            bytes = -EFAULT;
-        }
-    }
-    bounce_free(kbuf, len);
-    return bytes;
+    return read_to_user(fd, (void *)tf->x[1], (size_t)tf->x[2], &offset);
 }
 
 static int64_t getdents_handler(struct exception_trap_frame *tf)
@@ -1460,7 +1332,7 @@ static int64_t getcwd_handler(struct exception_trap_frame *tf)
         if (len > size) {
             res = -ERANGE;
         } else {
-            int err = copy_buf_to_user(buf, kbuf, len);
+            int err = copy_out(buf, kbuf, len);
             if (err != 0) {
                 res = err;
             }
@@ -1482,8 +1354,7 @@ static int64_t mmap_handler(struct exception_trap_frame *tf)
         return -EINVAL;
     }
 
-    struct task *curr = sched_current_task();
-    struct process *proc = process_slot(curr->pid);
+    struct process *proc = process_current();
     if (!proc) {
         return -ESRCH;
     }
@@ -1539,6 +1410,11 @@ static int64_t mmap_handler(struct exception_trap_frame *tf)
         }
 
         for (size_t i = 0; i < pages_needed; i++) {
+            // Zeroing the largest mapping takes seconds.
+            if (i % 256 == 255 && signal_fatal_pending()) {
+                fail_err = -EINTR;
+                goto mmap_fail;
+            }
             void *kaddr = pmm_alloc_page();
             if (!kaddr) {
                 goto mmap_fail;
@@ -1562,55 +1438,70 @@ mmap_fail:
     return fail_err;
 }
 
-static const syscall_fn syscall_table[SYS_MAX + 1] = {
-    [SYS_OPEN] = open_handler,
-    [SYS_WRITE] = write_handler,
-    [SYS_EXIT] = exit_handler,
-    [SYS_GETPID] = getpid_handler,
-    [SYS_YIELD] = yield_handler,
-    [SYS_READ] = read_handler,
-    [SYS_CLOSE] = close_handler,
-    [SYS_EXEC] = exec_handler,
-    [SYS_FORK] = fork_handler,
-    [SYS_WAITPID] = waitpid_handler,
-    [SYS_PIPE] = pipe_handler,
-    [SYS_DUP2] = dup2_handler,
-    [SYS_SIGRETURN] = sigreturn_handler,
-    [SYS_KILL] = kill_handler,
-    [SYS_GETDENTS] = getdents_handler,
-    [SYS_CHDIR] = chdir_handler,
-    [SYS_GETCWD] = getcwd_handler,
-    [SYS_MMAP] = mmap_handler,
-    [SYS_SIGACTION] = sigaction_handler,
-    [SYS_SIGPROCMASK] = sigprocmask_handler,
-    [SYS_SIGPENDING] = sigpending_handler,
-    [SYS_SIGSUSPEND] = sigsuspend_handler,
-    [SYS_STAT] = stat_handler,
-    [SYS_LSEEK] = lseek_handler,
-    [SYS_SYNC] = sync_handler,
-    [SYS_MKDIR] = mkdir_handler,
-    [SYS_RMDIR] = rmdir_handler,
-    [SYS_UNLINK] = unlink_handler,
-    [SYS_RENAME] = rename_handler,
-    [SYS_FSYNC] = fsync_handler,
-    [SYS_FCNTL] = fcntl_handler,
-    [SYS_PREAD] = pread_handler,
-    [SYS_PWRITE] = pwrite_handler,
-    [SYS_GETPPID] = getppid_handler,
-    [SYS_SETPGID] = setpgid_handler,
-    [SYS_GETPGID] = getpgid_handler,
-    [SYS_TCSETPGRP] = tcsetpgrp_handler,
-    [SYS_TCGETPGRP] = tcgetpgrp_handler,
-    [SYS_SETSID] = setsid_handler,
-    [SYS_GETSID] = getsid_handler,
-    [SYS_GETTIMEOFDAY] = gettimeofday_handler,
-    [SYS_CLOCK_GETTIME] = clock_gettime_handler,
-    [SYS_NANOSLEEP] = nanosleep_handler,
-    [SYS_FSTAT] = fstat_handler,
-    [SYS_TRUNCATE] = truncate_handler,
-    [SYS_FTRUNCATE] = ftruncate_handler,
-    [SYS_SIGALTSTACK] = sigaltstack_handler,
+static const struct syscall_desc syscall_table[SYS_MAX + 1] = {
+    [SYS_OPEN] = {open_handler, "open", 2, 1},
+    [SYS_WRITE] = {write_handler, "write", 3, 0},
+    [SYS_EXIT] = {exit_handler, "exit", 1, 0},
+    [SYS_GETPID] = {getpid_handler, "getpid", 0, 0},
+    [SYS_YIELD] = {yield_handler, "yield", 0, 0},
+    [SYS_READ] = {read_handler, "read", 3, 0},
+    [SYS_CLOSE] = {close_handler, "close", 1, 0},
+    [SYS_EXEC] = {exec_handler, "exec", 3, 1},
+    [SYS_FORK] = {fork_handler, "fork", 0, 0},
+    [SYS_WAITPID] = {waitpid_handler, "waitpid", 3, 0},
+    [SYS_PIPE] = {pipe_handler, "pipe", 1, 0},
+    [SYS_DUP2] = {dup2_handler, "dup2", 2, 0},
+    [SYS_SIGRETURN] = {sigreturn_handler, "sigreturn", 0, 0},
+    [SYS_KILL] = {kill_handler, "kill", 2, 0},
+    [SYS_GETDENTS] = {getdents_handler, "getdents", 3, 0},
+    [SYS_CHDIR] = {chdir_handler, "chdir", 1, 1},
+    [SYS_GETCWD] = {getcwd_handler, "getcwd", 2, 0},
+    [SYS_MMAP] = {mmap_handler, "mmap", 6, 0},
+    [SYS_SIGACTION] = {sigaction_handler, "sigaction", 3, 0},
+    [SYS_SIGPROCMASK] = {sigprocmask_handler, "sigprocmask", 3, 0},
+    [SYS_SIGPENDING] = {sigpending_handler, "sigpending", 1, 0},
+    [SYS_SIGSUSPEND] = {sigsuspend_handler, "sigsuspend", 1, 0},
+    [SYS_STAT] = {stat_handler, "stat", 2, 1},
+    [SYS_LSEEK] = {lseek_handler, "lseek", 3, 0},
+    [SYS_SYNC] = {sync_handler, "sync", 0, 0},
+    [SYS_MKDIR] = {mkdir_handler, "mkdir", 2, 1},
+    [SYS_RMDIR] = {rmdir_handler, "rmdir", 1, 1},
+    [SYS_UNLINK] = {unlink_handler, "unlink", 1, 1},
+    [SYS_RENAME] = {rename_handler, "rename", 2, 2},
+    [SYS_FSYNC] = {fsync_handler, "fsync", 1, 0},
+    [SYS_FCNTL] = {fcntl_handler, "fcntl", 3, 0},
+    [SYS_PREAD] = {pread_handler, "pread", 4, 0},
+    [SYS_PWRITE] = {pwrite_handler, "pwrite", 4, 0},
+    [SYS_GETPPID] = {getppid_handler, "getppid", 0, 0},
+    [SYS_SETPGID] = {setpgid_handler, "setpgid", 2, 0},
+    [SYS_GETPGID] = {getpgid_handler, "getpgid", 1, 0},
+    [SYS_TCSETPGRP] = {tcsetpgrp_handler, "tcsetpgrp", 2, 0},
+    [SYS_TCGETPGRP] = {tcgetpgrp_handler, "tcgetpgrp", 1, 0},
+    [SYS_SETSID] = {setsid_handler, "setsid", 0, 0},
+    [SYS_GETSID] = {getsid_handler, "getsid", 1, 0},
+    [SYS_GETTIMEOFDAY] = {gettimeofday_handler, "gettimeofday", 2, 0},
+    [SYS_CLOCK_GETTIME] = {clock_gettime_handler, "clock_gettime", 2, 0},
+    [SYS_NANOSLEEP] = {nanosleep_handler, "nanosleep", 2, 0},
+    [SYS_FSTAT] = {fstat_handler, "fstat", 2, 0},
+    [SYS_TRUNCATE] = {truncate_handler, "truncate", 2, 1},
+    [SYS_FTRUNCATE] = {ftruncate_handler, "ftruncate", 2, 0},
+    [SYS_SIGALTSTACK] = {sigaltstack_handler, "sigaltstack", 2, 0},
 };
+
+// Logged once per boot: a program looping on a bad number would otherwise hold the console.
+static int64_t unknown_syscall(uint64_t nr)
+{
+    static int warned;
+    if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) {
+        pr_warn("syscall: unknown syscall: %lu (further ones are not logged)\n", nr);
+    }
+    return -ENOSYS;
+}
+
+const struct syscall_desc *syscall_lookup(uint64_t nr)
+{
+    return nr <= SYS_MAX && syscall_table[nr].handler ? &syscall_table[nr] : NULL;
+}
 
 void syscall_handle(struct exception_trap_frame *tf)
 {
@@ -1618,7 +1509,8 @@ void syscall_handle(struct exception_trap_frame *tf)
     struct task *curr = sched_current_task();
 
     // A syscall always runs with a live slot; refused rather than faulting at EL1 if not.
-    if (!process_slot(curr->pid)) {
+    struct process *p = process_current();
+    if (!p) {
         tf->x[0] = (uint64_t)-ESRCH;
         return;
     }
@@ -1626,22 +1518,23 @@ void syscall_handle(struct exception_trap_frame *tf)
     curr->in_syscall = 1;
     curr->syscall_arg0 = tf->x[0];
 
-    if (syscall_nr < sizeof(syscall_table) / sizeof(syscall_table[0])
-        && syscall_table[syscall_nr] != NULL) {
-        int64_t ret = syscall_table[syscall_nr](tf);
-        if (ret != SYSCALL_RETAIN_FRAME) {
-            tf->x[0] = (uint64_t)ret;
-        } else {
-            // x0 is the installed frame's, not a result the restart check may read.
-            curr->in_syscall = 0;
-        }
-        return;
+    // Read once, so a call that changes the setting is recorded whole or not at all.
+    int traced = __atomic_load_n(&p->trace_syscalls, __ATOMIC_RELAXED);
+    if (traced) {
+        syscall_trace_enter(p->pid, syscall_nr, tf->x);
     }
 
-    // Once per boot: a program looping on a bad number would otherwise hold the console.
-    static int warned;
-    if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) {
-        pr_warn("syscall: unknown syscall: %lu (further ones are not logged)\n", syscall_nr);
+    const struct syscall_desc *desc = syscall_lookup(syscall_nr);
+    int64_t ret = desc ? desc->handler(tf) : unknown_syscall(syscall_nr);
+    if (ret != SYSCALL_RETAIN_FRAME) {
+        tf->x[0] = (uint64_t)ret;
+    } else {
+        // x0 is the installed frame's, not a result the restart check may read.
+        curr->in_syscall = 0;
+        ret = 0;
     }
-    tf->x[0] = (uint64_t)-ENOSYS;
+
+    if (traced) {
+        syscall_trace_exit(p->pid, syscall_nr, ret);
+    }
 }

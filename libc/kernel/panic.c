@@ -15,10 +15,13 @@
 #include "arch/exception.h"
 
 #include "arch/irq.h"
+#include "core/ipi.h"
+#include "core/reboot.h"
 #include "core/timer.h"
 #include "debug/backtrace.h"
 #include "debug/kdb.h"
-#include "driver/gic.h"
+#include "driver/uart.h"
+#include "driver/watchdog.h"
 #include "sched/sched.h"
 
 // Global state for core synchronization during panic.
@@ -89,7 +92,13 @@ static void panic_dump_tf_registers(struct exception_trap_frame *tf)
     panic_printf("  x30: 0x%016lx\n", tf->x30);
 
     panic_printf("\n--- System Registers (from trap frame) ---\n");
-    panic_printf("  ELR_EL1  : 0x%016lx  (faulting PC)\n", tf->elr_el1);
+    panic_printf("  ELR_EL1  : 0x%016lx  (faulting PC)", tf->elr_el1);
+    unsigned long offset;
+    const char *sym = panic_resolve_symbol(tf->elr_el1, &offset);
+    if (sym) {
+        panic_printf(" <%s+0x%lx>", sym, offset);
+    }
+    panic_printf("\n");
     if (tf->sp_el1) {
         panic_printf("  SP       : 0x%016lx\n", tf->sp_el1);
     }
@@ -150,6 +159,26 @@ static void panic_dump_task(void)
     panic_printf("  TTBR0    : 0x%016lx\n", t->ttbr0);
 }
 
+#ifdef CONFIG_KDB_ON_PANIC
+    #define PANIC_KDB_WAIT_S 10
+
+// Whether someone at the console presses a key within PANIC_KDB_WAIT_S. The key is taken.
+static int panic_key_pressed(void)
+{
+    while (uart_rx_ready()) {
+        uart_getc();
+    }
+    uint64_t end = timer_ticks() + timer_ms_to_ticks(PANIC_KDB_WAIT_S * 1000);
+    while (timer_ticks() < end) {
+        if (uart_rx_ready()) {
+            uart_getc();
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
 void panic_full(const char *msg, const char *file, int line, unsigned long fp,
                 struct exception_trap_frame *tf)
 {
@@ -164,7 +193,7 @@ void panic_full(const char *msg, const char *file, int line, unsigned long fp,
 
     asm volatile("dsb ish" ::: "memory");
 
-    gic_send_panic_ipi();
+    ipi_send_others(IPI_PANIC);
 
     unsigned long uptime_ms = timer_get_system_time();
 
@@ -184,6 +213,15 @@ void panic_full(const char *msg, const char *file, int line, unsigned long fp,
     }
 
 #ifdef CONFIG_KDB_ON_PANIC
+    // The watchdog must not cut a session short, but with nobody there the board resets itself.
+    watchdog_stop();
+    if (watchdog_enabled()) {
+        panic_printf("\n--- Press a key for KDB; resetting in %d s ---\n", PANIC_KDB_WAIT_S);
+        if (!panic_key_pressed()) {
+            panic_printf("\n--- Resetting through the watchdog ---\n\n");
+            reboot_with_reason(REBOOT_REASON_PANIC);
+        }
+    }
     panic_printf("\n--- Entering KDB (type 'continue' to halt) ---\n\n");
 
     if (tf) {
@@ -192,10 +230,13 @@ void panic_full(const char *msg, const char *file, int line, unsigned long fp,
         kdb_enter("kernel panic");
     }
 #else
-    // No watchdog driver exists yet to reboot from (order.txt Phase 2 item
-    // 9), so an unattended board halts here instead of hanging forever
-    // waiting for a keystroke that will never come.
-    panic_printf("\n--- CONFIG_KDB_ON_PANIC is off; halting ---\n\n");
+    // Unattended: reboot, so the board comes back on its own and the next boot says why.
+    // Only when asked for: a panic that recurs on every boot would otherwise reset forever.
+    if (watchdog_enabled()) {
+        panic_printf("\n--- Resetting through the watchdog ---\n\n");
+        reboot_with_reason(REBOOT_REASON_PANIC);
+    }
+    panic_printf("\n--- CONFIG_KDB_ON_PANIC is off and watchdog=on is not set; halting ---\n\n");
 #endif
 
     panic_printf("\n--- All CPU cores halted ---\n\n");

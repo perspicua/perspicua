@@ -12,16 +12,18 @@
 #include "sched/sched.h"
 #include "sched/wait.h"
 
-#define TTY_BUFFER_SIZE 256
+// RX holds a pasted page, which arrives faster than its lines run.
+#define TTY_RX_SIZE 4096
+#define TTY_TX_SIZE 256
 
 struct vfs_file;
 
 struct tty {
-    char rx_buffer[TTY_BUFFER_SIZE];
+    char rx_buffer[TTY_RX_SIZE];
     size_t rx_head;
     size_t rx_tail;
 
-    char tx_buffer[TTY_BUFFER_SIZE];
+    char tx_buffer[TTY_TX_SIZE];
     size_t tx_head;
     size_t tx_tail;
 

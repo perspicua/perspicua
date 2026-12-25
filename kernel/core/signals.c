@@ -68,6 +68,20 @@ int signal_pending(const struct process *p)
     return p && (p->pending_signals & ~p->blocked_signals) != 0;
 }
 
+int signal_fatal_pending(void)
+{
+    struct process *p = process_current();
+    sigset_t waiting = p ? p->pending_signals & ~p->blocked_signals : 0;
+    for (; waiting; waiting &= waiting - 1) {
+        int sig = __builtin_ctz(waiting) + 1;
+        if (p->signal_handlers[sig - 1].sa_handler == SIG_DFL
+            && signal_default_action[sig] == SIGNAL_DEFAULT_TERM) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int signal_on_altstack(const struct process *p, uintptr_t sp)
 {
     uintptr_t base = (uintptr_t)p->sigaltstack.ss_sp;
@@ -155,7 +169,7 @@ static enum signal_progress signal_deliver_one(struct exception_trap_frame *tf, 
                 p->stop_sig = sig;
 
                 // A parent in waitpid(WUNTRACED) would otherwise sleep until this child exits.
-                struct process *parent = process_slot(p->parent_pid);
+                struct process *parent = process_find(p->parent_pid);
                 if (p->parent_pid != 0 && parent && parent->state == PROCESS_STATE_RUNNING
                     && parent->main_task) {
                     sched_unblock(parent->main_task);
@@ -219,8 +233,7 @@ static enum signal_progress signal_deliver_one(struct exception_trap_frame *tf, 
     memcpy(&frame.saved_tf, tf, sizeof(struct exception_trap_frame));
     frame.saved_mask = frame_mask;
 
-    if (!syscall_validate_user_buffer((void *)new_sp, sizeof(struct signal_frame), 1)
-        || copy_to_user((void *)new_sp, &frame, sizeof(struct signal_frame)) != 0) {
+    if (copy_to_user((void *)new_sp, &frame, sizeof(struct signal_frame)) != 0) {
         p->blocked_signals = old_mask;
         process_exit(pid, PROCESS_KILLED_BY(SIGSEGV));
     }
@@ -253,7 +266,7 @@ static void signal_deliver_all(struct exception_trap_frame *tf, struct task *cur
         return;
     }
 
-    struct process *curr_process = process_slot((uint32_t)curr_pid);
+    struct process *curr_process = process_current();
     if (!curr_process) {
         return;
     }
@@ -277,6 +290,9 @@ void signal_handle_pending(struct exception_trap_frame *tf)
         restart.nohand = ret == (uint64_t)-ERESTARTNOHAND;
         restart.active = curr->in_syscall && (ret == (uint64_t)-ERESTARTSYS || restart.nohand);
         restart.arg0 = curr->syscall_arg0;
+        if (curr->in_syscall && ret == (uint64_t)-ERESTARTNOINTR) {
+            syscall_rewind(tf, restart.arg0);
+        }
         curr->in_syscall = 0;
     }
 
@@ -361,18 +377,18 @@ int signal_kill(uint32_t sender_pid, uint32_t target_pid, int sig)
     if (sig < 0 || sig >= NSIG) {
         return -EINVAL;
     }
-    if (target_pid == 0 || target_pid >= PROCESS_TABLE_SIZE) {
+    if (target_pid == 0) {
         return -ESRCH;
     }
 
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    struct process *sender = process_slot(sender_pid);
-    struct process *target = process_table[target_pid];
+    struct process *sender = process_find(sender_pid);
+    struct process *target = process_find(target_pid);
     int res = 0;
     if (!sender || !target || target->state != PROCESS_STATE_RUNNING) {
         res = -ESRCH;
     } else if (target_pid != sender_pid && target->parent_pid != sender_pid
-               && sender->parent_pid != target_pid && target->pgid != sender->pgid) {
+               && sender->parent_pid != target_pid && target->sid != sender->sid) {
         res = -EPERM;
     } else if (sig != 0
                && !(target_pid == 1 && target->signal_handlers[sig - 1].sa_handler == SIG_DFL)) {
@@ -388,12 +404,12 @@ int signal_send(uint32_t target_pid, int sig)
         return -EINVAL;
     }
 
-    if (target_pid == 0 || target_pid >= PROCESS_TABLE_SIZE) {
+    if (target_pid == 0) {
         return -ESRCH;
     }
 
     unsigned long flags = spin_lock_irqsave(&process_table_lock);
-    int res = signal_send_target_locked(process_table[target_pid], sig);
+    int res = signal_send_target_locked(process_find(target_pid), sig);
     spin_unlock_irqrestore(&process_table_lock, flags);
     return res;
 }

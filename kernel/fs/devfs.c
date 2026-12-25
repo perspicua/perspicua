@@ -105,6 +105,46 @@ static struct vfs_vnode_ops devfs_root_ops = {.lookup = devfs_root_lookup,
 struct vfs_vnode_ops devfs_tty_ops = {
     .read = devfs_tty_read, .write = devfs_tty_write, .stream = 1};
 
+static int devfs_null_read(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *offset)
+{
+    (void)file;
+    (void)buffer;
+    (void)size;
+    (void)offset;
+    return 0;
+}
+
+static int devfs_null_write(struct vfs_file *file, const void *buffer, size_t size,
+                            vfs_off_t *offset)
+{
+    (void)file;
+    (void)buffer;
+    (void)offset;
+    return (int)size;
+}
+
+static struct vfs_vnode_ops devfs_null_ops = {
+    .read = devfs_null_read, .write = devfs_null_write, .stream = 1};
+
+void devfs_unregister_device(const char *name)
+{
+    unsigned long flags = spin_lock_irqsave(&devfs_lock);
+    struct devfs_node **pp = &devfs_devices;
+    while (*pp && strcmp((*pp)->name, name) != 0) {
+        pp = &(*pp)->next;
+    }
+    struct devfs_node *gone = *pp;
+    if (gone) {
+        *pp = gone->next;
+    }
+    spin_unlock_irqrestore(&devfs_lock, flags);
+
+    if (gone) {
+        vfs_vnode_put(gone->vnode);
+        slab_free(gone);
+    }
+}
+
 int devfs_register_device(const char *name, struct vfs_vnode_ops *ops, void *internal_info)
 {
     struct vfs_vnode *node = (struct vfs_vnode *)slab_alloc(sizeof(struct vfs_vnode));
@@ -131,6 +171,9 @@ int devfs_register_device(const char *name, struct vfs_vnode_ops *ops, void *int
     dev_node->vnode = node;
 
     unsigned long fdflags = spin_lock_irqsave(&devfs_lock);
+    if (node->parent) {
+        atomic_inc(&node->parent->refcount);
+    }
     dev_node->next = devfs_devices;
     devfs_devices = dev_node;
     spin_unlock_irqrestore(&devfs_lock, fdflags);
@@ -138,9 +181,11 @@ int devfs_register_device(const char *name, struct vfs_vnode_ops *ops, void *int
     return 0;
 }
 
-struct vfs_vnode *devfs_get_root(void)
+static const struct vfs_fs devfs_type = {.name = "devfs"};
+
+int devfs_mount(const char *path)
 {
-    return devfs_root_vnode;
+    return vfs_mount(path, &devfs_type, NULL, devfs_root_vnode);
 }
 
 void devfs_init(void)
@@ -157,6 +202,9 @@ void devfs_init(void)
 
     if (devfs_register_device("console", &devfs_tty_ops, &console_tty) != 0) {
         PANIC("devfs: console registration failed");
+    }
+    if (devfs_register_device("null", &devfs_null_ops, NULL) != 0) {
+        PANIC("devfs: null registration failed");
     }
 
     pr_info("devfs: Device File System initialized\n");

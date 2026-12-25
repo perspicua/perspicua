@@ -65,7 +65,7 @@ void rwsem_down_write(struct rwsem *s)
     }
 
     s->writers_waiting--;
-    s->writer = self;
+    s->writer = sched_task_get(self);
 
     spin_unlock_irqrestore(&s->guard, flags);
 }
@@ -84,6 +84,7 @@ void rwsem_up_write(struct rwsem *s)
     int has_waiting_writers = (s->writers_waiting > 0);
 
     spin_unlock_irqrestore(&s->guard, flags);
+    sched_task_put(self);
 
     lockdep_release_sleep(s);
 

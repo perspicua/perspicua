@@ -4,6 +4,8 @@
 
 #include "test.h"
 
+#include "mm/guard_pool.h"
+
 int tests_passed = 0;
 int tests_failed = 0;
 int test_suite_failed = 0;
@@ -22,11 +24,19 @@ void run_all_tests(void)
     test_ksym();
     test_spinlock();
     test_pmm();
+    // These check where an object lands, so none may be sampled.
+    unsigned long interval = guard_pool_test_set_interval(0);
     test_slab();
     test_heap();
     test_heap_props();
+    guard_pool_test_set_interval(interval);
+    test_guard_pool();
     test_timer();
+    test_klog();
+    test_reboot();
     test_sd();
+    test_pagecache();
+    test_block();
     test_mailbox();
     test_mmu();
     test_mmu_user();
@@ -35,6 +45,7 @@ void run_all_tests(void)
     test_fat32_corrupt();
     test_pipe();
     test_procfs();
+    test_device();
     test_mutex();
     test_semaphore();
     test_completion();
@@ -72,7 +83,12 @@ void run_scheduler_tests(void)
     test_completion_scheduler();
     test_rwsem_scheduler();
     test_spinlock_scheduler();
+    test_percpu_scheduler();
     test_tty_scheduler();
+    test_ktimer();
+    test_kthread();
+    test_hung_task();
+    test_ipi();
     test_lockdep_scheduler();
     test_lockdep_spin();
 

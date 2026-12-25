@@ -129,7 +129,7 @@ int fdt_get_property(const uint32_t *node, const char *prop_name, struct fdt_pro
     return -1;
 }
 
-const uint32_t *fdt_find_node_by_compatible(const char *compatible)
+const uint32_t *fdt_next_node_by_compatible(const uint32_t *after, const char *compatible)
 {
     const uint32_t *p = fdt_struct_block;
     uint32_t tag;
@@ -151,7 +151,7 @@ const uint32_t *fdt_find_node_by_compatible(const char *compatible)
                 const char *s = value;
                 // Match any string in the compatibility list
                 for (size_t read = 0; read < len; read += strlen(s) + 1, s += strlen(s) + 1) {
-                    if (strcmp(s, compatible) == 0) {
+                    if (current_node > after && strcmp(s, compatible) == 0) {
                         return current_node;
                     }
                 }
@@ -159,6 +159,11 @@ const uint32_t *fdt_find_node_by_compatible(const char *compatible)
         }
     }
     return NULL;
+}
+
+const uint32_t *fdt_find_node_by_compatible(const char *compatible)
+{
+    return fdt_next_node_by_compatible(NULL, compatible);
 }
 
 const uint32_t *fdt_find_node_by_path(const char *path)

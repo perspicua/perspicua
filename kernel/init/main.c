@@ -17,6 +17,7 @@
 #include "core/timer.h"
 #include "core/tty.h"
 #include "debug/crash_test.h"
+#include "core/ipi.h"
 #include "devicetree/fdt.h"
 #include "driver/block.h"
 #include "driver/device.h"
@@ -37,7 +38,9 @@
 #include "mm/mmu.h"
 #include "mm/pmm.h"
 #include "mm/slab.h"
+#include "core/reboot.h"
 #include "panic.h"
+#include "sched/hung_task.h"
 #include "sched/process.h"
 #include "sched/sched.h"
 
@@ -156,6 +159,7 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
 
     // Stage 2: Memory management initialization
     fdt_parse_memory_reservations();
+    crash_test_reserve_memory();
 
     pmm_init();
     mmu_init();
@@ -164,9 +168,12 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
 
     // Re-base DTB pointers to virtual addresses post-MMU
     fdt_rebase(P2V(global_dtb_ptr));
+    device_rebase_nodes(P2V(global_dtb_ptr) - global_dtb_ptr);
 
     fb_remap_pages();
     heap_init();
+
+    reboot_record_init();
 
     // Stage 3: Interrupts and scheduling
     driver_probe_irqs();
@@ -176,6 +183,7 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
     sched_init();
 
     // Stage 4: Multi-processing and Filesystems
+    ipi_init();
     smp_init();
 
     vfs_init();
@@ -186,12 +194,12 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
     driver_probe_devices();
 
     if (fat32_init("sd0") == 0) {
-        vfs_mount("/", fat32_get_root_node());
+        fat32_mount("/");
     } else {
         PANIC("fat32: failed to mount root filesystem from sd0 — cannot continue");
     }
 
-    vfs_mount("/dev", devfs_get_root());
+    devfs_mount("/dev");
     procfs_init();
 
     enable_interrupts();
@@ -200,6 +208,10 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
     run_all_tests();
     run_scheduler_tests();
 #endif
+
+    // After the boot-time suites: the detector's task stays on the heap, and the heap suite's
+    // placement checks depend on the layout boot leaves.
+    hung_task_init();
 
     if (process_create_from_file("/bin/init.elf", 1) != 0) {
         pr_err("init: Failed to load init\n");
