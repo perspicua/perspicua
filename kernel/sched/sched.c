@@ -158,7 +158,7 @@ static unsigned long alloc_task_id(void)
 
 void *kstack_alloc(void)
 {
-    unsigned char *base = (unsigned char *)pmm_alloc_pages(SCHED_STACK_PAGES);
+    unsigned char *base = (unsigned char *)pmm_alloc_pages_nozero(SCHED_STACK_PAGES);
     if (!base) {
         return NULL;
     }
@@ -187,7 +187,7 @@ void kstack_free(void *stack_base)
         PANIC("sched: corrupted kernel stack base in kstack_free");
     }
 
-    // The guard is mapped again so the PMM can zero the whole block.
+    // The guard is mapped again for whoever gets the block next.
     for (int i = 0; i < SCHED_STACK_GUARD_PAGES; i++) {
         unsigned long va = (unsigned long)stack_base + i * PAGE_SIZE;
         if (mmu_map_page(va, V2P(va), MMU_FLAGS_KERNEL_RW) != 0) {
