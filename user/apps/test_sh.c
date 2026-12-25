@@ -62,6 +62,11 @@ int main(void)
     EXPECT("echo one > " SCRATCH "; echo two >> " SCRATCH "; cat < " SCRATCH, "one\ntwo\n", 0);
     EXPECT("cd /bin; pwd", "/bin\n", 0);
 
+    // The shell runs these itself, and what they print is out before it exits or runs a program.
+    EXPECT("echo hi; exit", "hi\n", 0);
+    EXPECT("false; echo a; echo $?; sh -c 'echo b'; echo c", "a\n0\nb\nc\n", 0);
+    EXPECT("echo a & sleep 1; echo b", "a\nb\n", 0);
+
     // A shell reading a pipe or a file runs it as a script and exits at its end.
     EXPECT("echo 'echo inner-ran' | sh", "inner-ran\n", 0);
     EXPECT("echo 'echo l1' > " SCRATCH "; echo 'echo l2; false' >> " SCRATCH "; sh < " SCRATCH
