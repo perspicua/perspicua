@@ -128,7 +128,7 @@ static int copy_file(const char *src, const char *dst)
         return 1;
     }
 
-    char buf[4096];
+    static char buf[64 * 1024];
     int n, rc = 0;
     while ((n = read(in, buf, sizeof(buf))) > 0) {
         int off = 0;

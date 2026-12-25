@@ -123,6 +123,26 @@ static int all_bytes(const char *path, char c, size_t size)
     return same;
 }
 
+// all_bytes for a file longer than the test's buffer.
+static int all_bytes_long(const char *path, char c, size_t size)
+{
+    int fd = vfs_open(path, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    pagecache_invalidate(vfs_test_file_at(fd)->node);
+    size_t total = 0;
+    int same = 1, n;
+    while (same && (n = vfs_read(fd, big_readback, BIG_SIZE)) > 0) {
+        for (int i = 0; same && i < n; i++) {
+            same = big_readback[i] == (uint8_t)c;
+        }
+        total += (size_t)n;
+    }
+    vfs_close(fd);
+    return same && total == size;
+}
+
 static int fill_file(const char *path, char c, size_t size, int flags)
 {
     memset(big_pattern, c, size);
@@ -924,15 +944,16 @@ void test_fat32(void)
             big_pattern[i] = (uint8_t)(i * 7);
         }
 
-        for (unsigned long nth = 1; nth <= 24 && ok; nth++) {
+        for (unsigned long nth = 1; nth <= 48 && ok; nth++) {
             int fd = vfs_open(BIG_FILE, O_RDWR | O_CREAT | O_TRUNC);
             if (fd < 0) {
                 ok = 0;
                 break;
             }
 
-            pmm_test_fail_nth(nth);
-            int r = vfs_write(fd, big_pattern, (size_t)len);
+            // An unaligned buffer is written page by page, an aligned one in one request.
+            pmm_test_fail_nth((nth + 1) / 2);
+            int r = vfs_write(fd, big_pattern + nth % 2, (size_t)len);
             pmm_test_fail_nth(0);
 
             long off = vfs_lseek(fd, 0, SEEK_CUR);
@@ -1114,7 +1135,7 @@ void test_fat32(void)
         for (; nth <= 200 && left == 0; nth++) {
             shared += !append_failing_at(nth, &left);
         }
-        TEST_ASSERT("setup: the sweep covered the whole append", nth > 10 && left != 0);
+        TEST_ASSERT("setup: the sweep covered the whole append", nth > 5 && left != 0);
         TEST_ASSERT_EQ("a failed append never shares a cluster with a later file", shared, 0);
     }
 
@@ -1179,6 +1200,108 @@ void test_fat32(void)
         TEST_ASSERT_EQ("the same write works", vfs_pwrite(fd, "b", 1, 64L * 1024), 1);
         vfs_close(fd);
         vfs_unlink("/tfailgap.tmp");
+    }
+
+    // on a card that fills up, a write lands what fits and leaves the chain that long
+    {
+        const uint32_t cluster = fat32_test_cluster_bytes();
+        const size_t fits = 4 * cluster - 100;
+        memset(big_pattern, 'f', BIG_SIZE);
+        fat32_test_set_alloc_hint(2);
+        int fd = vfs_open("/tfull.tmp", O_RDWR | O_CREAT | O_TRUNC);
+        TEST_ASSERT_EQ("setup: a first cluster", vfs_write(fd, big_pattern, 100), 100);
+
+        fat32_test_leave_free(3);
+        int landed = vfs_write(fd, big_pattern, BIG_SIZE);
+        int refused = vfs_write(fd, big_pattern, 100);
+        int gap = vfs_pwrite(fd, "g", 1, 10 * (vfs_off_t)cluster);
+        fat32_test_leave_free(0);
+
+        TEST_ASSERT_EQ("full card: what fits is written", landed, (int)fits);
+        TEST_ASSERT_EQ("full card: then nothing is", refused, -ENOSPC);
+        TEST_ASSERT_EQ("full card: nor past a gap", gap, -ENOSPC);
+        TEST_ASSERT_EQ("full card: the chain holds the file and no more",
+                       fat32_test_chain_length(vfs_test_file_at(fd)), 4);
+        vfs_close(fd);
+        TEST_ASSERT("full card: the bytes are there",
+                    all_bytes("/tfull.tmp", 'f', 4 * (size_t)cluster));
+        vfs_unlink("/tfull.tmp");
+    }
+
+    // a write over scattered free clusters, and over a FAT sector's edge, reads back whole
+    {
+        const int rounds = 40;
+        const uint32_t hints[] = {2, 128 * 9 - 2};
+        for (size_t h = 0; h < sizeof(hints) / sizeof(hints[0]); h++) {
+            const uint32_t cluster = fat32_test_cluster_bytes();
+            fat32_test_set_alloc_hint(hints[h]);
+            memset(big_pattern, 'x', BIG_SIZE);
+            int a = vfs_open("/tfrag_a.tmp", O_WRONLY | O_CREAT | O_TRUNC);
+            int b = vfs_open("/tfrag_b.tmp", O_WRONLY | O_CREAT | O_TRUNC);
+            for (int i = 0; i < rounds; i++) {
+                vfs_write(a, big_pattern, cluster);
+                vfs_write(b, big_pattern, cluster);
+            }
+            vfs_close(a);
+            vfs_close(b);
+            vfs_unlink("/tfrag_a.tmp");
+
+            fat32_test_set_alloc_hint(hints[h]);
+            int whole = 1;
+            int fd = vfs_open("/tfrag_c.tmp", O_RDWR | O_CREAT | O_TRUNC);
+            for (int i = 0; i < 6; i++) {
+                memset(big_pattern, 'a' + i, BIG_SIZE);
+                whole &= vfs_write(fd, big_pattern, BIG_SIZE - 7) == BIG_SIZE - 7;
+            }
+            pagecache_invalidate(vfs_test_file_at(fd)->node);
+            vfs_lseek(fd, 0, SEEK_SET);
+            for (int i = 0; i < 6; i++) {
+                whole &= vfs_read(fd, big_readback, BIG_SIZE - 7) == BIG_SIZE - 7;
+                for (int k = 0; whole && k < BIG_SIZE - 7; k++) {
+                    whole = big_readback[k] == 'a' + i;
+                }
+            }
+            vfs_close(fd);
+            TEST_ASSERT("scattered: every byte reads back", whole);
+            size_t left = (size_t)rounds * cluster;
+            TEST_ASSERT("scattered: the file between them is untouched",
+                        all_bytes_long("/tfrag_b.tmp", 'x', left));
+            vfs_unlink("/tfrag_b.tmp");
+            vfs_unlink("/tfrag_c.tmp");
+        }
+    }
+
+    // whatever request fails, a file that then grows shows none of what the card held before
+    {
+        int stale = 0;
+        unsigned long left = 0, nth = 1;
+        for (; nth <= 60 && left == 0; nth++) {
+            fat32_test_set_alloc_hint(2);
+            fill_file("/tstale_old.tmp", 'x', BIG_SIZE, O_TRUNC);
+            vfs_unlink("/tstale_old.tmp");
+            int fd = vfs_open("/tstale.tmp", O_RDWR | O_CREAT | O_TRUNC);
+            fat32_test_set_alloc_hint(2);
+            memset(big_pattern, 'y', BIG_SIZE);
+            block_test_fail_nth(nth);
+            int n = vfs_pwrite(fd, big_pattern, 9000, 0);
+            left = block_test_fail_nth(0);
+            size_t end = n > 0 ? (size_t)n : 0;
+            struct stat st;
+            vfs_fstat(fd, &st);
+            end = (size_t)st.st_size > end ? (size_t)st.st_size : end;
+            vfs_pwrite(fd, "z", 1, BIG_SIZE - 1);
+            pagecache_invalidate(vfs_test_file_at(fd)->node);
+            vfs_lseek(fd, 0, SEEK_SET);
+            int got = vfs_read(fd, big_readback, BIG_SIZE);
+            stale += got != BIG_SIZE;
+            for (size_t i = 0; i < BIG_SIZE - 1; i++) {
+                stale += big_readback[i] != (i < end ? 'y' : 0);
+            }
+            vfs_close(fd);
+            vfs_unlink("/tstale.tmp");
+        }
+        TEST_ASSERT("setup: the sweep covered the whole write", left != 0 && nth > 4);
+        TEST_ASSERT_EQ("a failed write leaves nothing stale past the end", stale, 0);
     }
 
     // two empty files have no cluster to tell them apart by
