@@ -2052,7 +2052,7 @@ static int fat32_dir_walk(uint32_t parent_cluster, int grow_chain, fat32_dir_wal
             }
             next = extend_cluster_chain(cluster);
             if (next == 0) {
-                return -ENOMEM;
+                return -ENOSPC;
             }
         }
         cluster = next;
@@ -2384,7 +2384,7 @@ static int fat32_mkdir(struct vfs_vnode *parent, const char *name)
 
     uint32_t new_cluster = allocate_cluster();
     if (new_cluster == 0) {
-        return -ENOMEM;
+        return -ENOSPC;
     }
 
     // Nothing on disk refers to the cluster until the entry lands, so every

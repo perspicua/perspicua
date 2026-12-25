@@ -1243,6 +1243,15 @@ void test_fat32(void)
         int gap = vfs_pwrite(fd, "g", 1, 10 * (vfs_off_t)cluster);
         fat32_test_leave_free(0);
 
+        // With one cluster left a directory gets it, and the next gets none.
+        fat32_test_leave_free(1);
+        int last_dir = vfs_mkdir("/tfulla");
+        int no_dir = vfs_mkdir("/tfullb");
+        fat32_test_leave_free(0);
+        TEST_ASSERT_EQ("full card: the last cluster makes a directory", last_dir, 0);
+        TEST_ASSERT_EQ("full card: then mkdir finds no space", no_dir, -ENOSPC);
+        vfs_rmdir("/tfulla");
+
         TEST_ASSERT_EQ("full card: what fits is written", landed, (int)fits);
         TEST_ASSERT_EQ("full card: then nothing is", refused, -ENOSPC);
         TEST_ASSERT_EQ("full card: nor past a gap", gap, -ENOSPC);
