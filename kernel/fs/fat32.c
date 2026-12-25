@@ -2433,6 +2433,10 @@ static int fat32_op_read_user(struct vfs_file *file, void *ubuf, size_t size, vf
 static int fat32_op_write(struct vfs_file *file, const void *buffer, size_t size, vfs_off_t *pos)
 {
     kmutex_lock(&fat32_lock);
+    // The end is read under the lock, or two appenders would both write at the same one.
+    if (file->flags & O_APPEND) {
+        *pos = file->node->file_size;
+    }
     int r = fat32_vfs_write(file, buffer, size, pos);
     kmutex_unlock(&fat32_lock);
     return r;

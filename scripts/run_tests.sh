@@ -112,7 +112,7 @@ USER_SUITES=(
     "test_tools:127"
     "test_libc:458"
     "test_syscall:235"
-    "test_fcntl:8"
+    "test_fcntl:13"
     "test_stop_cont:39"
     "test_sh:37"
     "stress -s 1:1290"

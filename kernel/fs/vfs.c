@@ -1311,10 +1311,6 @@ int vfs_write(int fd, const void *buffer, size_t count)
     }
 
     pos_lock(f);
-    if (f->flags & O_APPEND) {
-        f->offset = f->node->file_size;
-    }
-
     int bytes = f->node->ops->write(f, buffer, count, &f->offset);
     pos_unlock(f);
     vfs_file_put(f);
@@ -1344,10 +1340,8 @@ int vfs_pwrite(int fd, const void *buffer, size_t count, vfs_off_t offset)
         return -EINVAL;
     }
 
-    // O_APPEND pins every write to the end, so it overrides the given offset.
-    vfs_off_t pos = (f->flags & O_APPEND) ? f->node->file_size : offset;
-
-    int bytes = f->node->ops->write(f, buffer, count, &pos);
+    // With O_APPEND the filesystem writes at the end, whatever the given offset.
+    int bytes = f->node->ops->write(f, buffer, count, &offset);
     vfs_file_put(f);
     return bytes;
 }
