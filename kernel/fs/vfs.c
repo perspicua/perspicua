@@ -1130,6 +1130,9 @@ static int read_at(struct vfs_file *f, void *buffer, size_t count, vfs_off_t *po
     if (mode != O_RDONLY && mode != O_RDWR) {
         return -EBADF;
     }
+    if (f->node->type == VFS_VNODE_TYPE_DIR) {
+        return -EISDIR;
+    }
     const struct vfs_vnode_ops *ops = f->node->ops;
     if (!ops->read) {
         return -EINVAL;

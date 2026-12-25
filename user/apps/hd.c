@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 
+#include "errno.h"
 #include "syscall.h"
 #include "string.h"
 #include "stdio.h"
@@ -64,6 +65,11 @@ int main(int argc, char **argv)
         offset += (unsigned long)n;
     }
 
+    if (n < 0) {
+        fprintf(stderr, "hd: %s: %s\n", argv[1], strerror(errno));
+        close(fd);
+        return 1;
+    }
     printf("%08lx\n", offset);
     close(fd);
     return 0;

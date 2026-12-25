@@ -506,6 +506,13 @@ static void test_cp_mv(void)
     check("cp d a refused", status_of((char *[]){"cp", FS "/d", FS "/a", NULL}) == 1);
     check("cp d a keeps a", holds(FS "/a", "hello\n"));
 
+    // A directory is not an empty file, on the card or in /proc.
+    static const char *const readers[] = {"cat", "wc", "head", "tail", "sort", "hd"};
+    for (size_t i = 0; i < sizeof(readers) / sizeof(readers[0]); i++) {
+        check(readers[i], status_of((char *[]){(char *)readers[i], FS "/d", NULL}) == 1);
+        check(readers[i], status_of((char *[]){(char *)readers[i], "/proc", NULL}) == 1);
+    }
+
     // Several sources need a directory last; without one, nothing is touched.
     write_text(FS "/m", "one\n");
     write_text(FS "/n", "two\n");
