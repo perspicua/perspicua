@@ -1270,7 +1270,7 @@ see through, which is the test vision.txt sets. Their numbers are not reused.
         frequency scaling.
       Depends: Phase 2 items 13 (deadline-programmed timers) and 14 (the IPI
         that wakes a tickless core).
-      Note: the scheduler already parks idle cores on WFE — real idle states and
+      Note: the scheduler already parks idle cores on WFI — real idle states and
         frequency scaling build from there. Tickless is the cheap half and the
         remaining piece of Phase 5 item 3: Phase 2 item 13's timer queue makes
         the next deadline one read. An idle core still takes the full timer

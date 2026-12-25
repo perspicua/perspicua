@@ -357,7 +357,7 @@ static void sleep_enqueue(struct task *t, unsigned long wake_time)
 static void idle_entry(void)
 {
     for (;;) {
-        asm volatile("wfe");
+        asm volatile("dsb sy\n wfi"); // work only ever arrives with an interrupt
     }
 }
 
