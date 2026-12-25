@@ -503,6 +503,9 @@ static void test_cp_mv(void)
     check("mv c into d", status_of((char *[]){"mv", FS "/c", FS "/d", NULL}) == 0);
     check("mv c into d keeps its name", holds(FS "/d/c", "hello\n") && size_of(FS "/c") < 0);
 
+    check("cp d a refused", status_of((char *[]){"cp", FS "/d", FS "/a", NULL}) == 1);
+    check("cp d a keeps a", holds(FS "/a", "hello\n"));
+
     // Several sources need a directory last; without one, nothing is touched.
     write_text(FS "/m", "one\n");
     write_text(FS "/n", "two\n");

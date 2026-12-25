@@ -100,8 +100,13 @@ static int copy_file(const char *src, const char *dst)
         return 1;
     }
 
-    // Opening dst truncates it, so a dst that is src must be caught before that.
+    // Opening dst truncates it, so a src that is a directory or dst itself is caught before that.
     struct stat st;
+    if (fstat(in, &st) == 0 && S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "cp: '%s' is a directory\n", src);
+        close(in);
+        return 1;
+    }
     if (stat(dst, &st) == 0) {
         char a[PATH_LEN], b[PATH_LEN];
         if (canonical(src, a, sizeof(a)) < 0 || canonical(dst, b, sizeof(b)) < 0) {
