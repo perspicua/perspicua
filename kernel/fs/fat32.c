@@ -1850,11 +1850,6 @@ static int fat32_dir_walk(uint32_t parent_cluster, int grow_chain, fat32_dir_wal
             if (next == 0) {
                 return -ENOMEM;
             }
-            // This walk only grows directories, and the entries below are read
-            // straight out of the new cluster.
-            if (zero_cluster(next) != 0) {
-                return -EIO;
-            }
         }
         cluster = next;
     }
