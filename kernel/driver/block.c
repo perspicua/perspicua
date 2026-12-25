@@ -128,7 +128,14 @@ static int block_device_vfs_read(struct vfs_file *file, void *buffer, size_t siz
     }
 
     size_t start_block = (size_t)(*offset / dev->block_size);
+    if (start_block >= dev->block_count) {
+        return 0;
+    }
     size_t num_blocks = size / dev->block_size;
+    if (num_blocks > dev->block_count - start_block) {
+        num_blocks = dev->block_count - start_block;
+        size = num_blocks * dev->block_size;
+    }
 
     // Through the page cache, so raw access and a mounted filesystem see the same bytes.
     int res = pagecache_read_blocks(dev, buffer, start_block, num_blocks);
