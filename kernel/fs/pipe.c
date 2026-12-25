@@ -4,6 +4,7 @@
 
 #include "fs/pipe.h"
 
+#include <limits.h>
 #include <stddef.h>
 
 #include "stdio.h"
@@ -15,6 +16,7 @@
 #include "core/signals.h"
 #include "fs/vfs.h"
 #include "mm/heap.h"
+#include "mm/pmm.h"
 #include "mm/slab.h"
 #include "panic.h"
 #include "sched/process.h"
@@ -22,7 +24,7 @@
 #include "sched/wait.h"
 
 struct pipe {
-    char buffer[PIPE_BUF_SIZE];
+    char *buffer; // PIPE_CAPACITY bytes, a ring
     size_t head;
     size_t tail;
     size_t count;
@@ -35,6 +37,25 @@ struct pipe {
     struct wait_queue read_wq;
     struct wait_queue write_wq;
 };
+
+// Copies n bytes out at tail; the caller has checked they are there.
+static void pipe_take(struct pipe *pipe, char *dst, size_t n)
+{
+    size_t first = PIPE_CAPACITY - pipe->tail;
+    if (first > n) {
+        first = n;
+    }
+    memcpy(dst, &pipe->buffer[pipe->tail], first);
+    memcpy(dst + first, pipe->buffer, n - first);
+    pipe->tail = (pipe->tail + n) % PIPE_CAPACITY;
+    pipe->count -= n;
+}
+
+static void pipe_free(struct pipe *pipe)
+{
+    pmm_free_pages(pipe->buffer);
+    heap_free(pipe);
+}
 
 static int pipe_read(struct vfs_file *file, void *buffer, size_t count, vfs_off_t *offset)
 {
@@ -52,9 +73,9 @@ static int pipe_read(struct vfs_file *file, void *buffer, size_t count, vfs_off_
 
     while (read < count) {
         if (pipe->count > 0) {
-            buf[read++] = pipe->buffer[pipe->tail];
-            pipe->tail = (pipe->tail + 1) % PIPE_BUF_SIZE;
-            pipe->count--;
+            size_t n = count - read < pipe->count ? count - read : pipe->count;
+            pipe_take(pipe, buf + read, n);
+            read += n;
         } else {
             if (read > 0 || pipe->writers == 0) {
                 break;
@@ -85,13 +106,13 @@ static int pipe_read(struct vfs_file *file, void *buffer, size_t count, vfs_off_
 // Copies n bytes in at head; the caller has checked they fit.
 static void pipe_put(struct pipe *pipe, const char *src, size_t n)
 {
-    size_t first = PIPE_BUF_SIZE - pipe->head;
+    size_t first = PIPE_CAPACITY - pipe->head;
     if (first > n) {
         first = n;
     }
     memcpy(&pipe->buffer[pipe->head], src, first);
     memcpy(pipe->buffer, src + first, n - first);
-    pipe->head = (pipe->head + n) % PIPE_BUF_SIZE;
+    pipe->head = (pipe->head + n) % PIPE_CAPACITY;
     pipe->count += n;
 }
 
@@ -107,8 +128,8 @@ static int pipe_write(struct vfs_file *file, const void *buffer, size_t count, v
         return -EBADF;
     }
 
-    // A write that fits the pipe goes in whole, so no other writer's bytes land inside it.
-    size_t need = count <= PIPE_BUF_SIZE ? count : 1;
+    // A write this small goes in whole, so no other writer's bytes land inside it.
+    size_t need = count <= PIPE_BUF ? count : 1;
 
     unsigned long fdflags = spin_lock_irqsave(&pipe->lock);
 
@@ -120,7 +141,7 @@ static int pipe_write(struct vfs_file *file, const void *buffer, size_t count, v
             return written > 0 ? (int)written : -EPIPE;
         }
 
-        size_t space = PIPE_BUF_SIZE - pipe->count;
+        size_t space = PIPE_CAPACITY - pipe->count;
         if (space >= need) {
             size_t n = count - written < space ? count - written : space;
             pipe_put(pipe, buf + written, n);
@@ -139,7 +160,7 @@ static int pipe_write(struct vfs_file *file, const void *buffer, size_t count, v
         wq_wake_all(&pipe->read_wq);
 
         int r = wq_wait_event_interruptible_locked(
-            &pipe->write_wq, PIPE_BUF_SIZE - pipe->count >= need || pipe->readers == 0,
+            &pipe->write_wq, PIPE_CAPACITY - pipe->count >= need || pipe->readers == 0,
             &pipe->lock);
         if (r != 0) {
             spin_unlock_irqrestore(&pipe->lock, fdflags);
@@ -185,7 +206,7 @@ static int pipe_close(struct vfs_file *file)
     spin_unlock_irqrestore(&pipe->lock, fdflags);
 
     if (destroy) {
-        heap_free(pipe);
+        pipe_free(pipe);
     }
 
     return 0;
@@ -220,6 +241,11 @@ int pipe_create(int pipefd[2])
     }
 
     memset(pipe, 0, sizeof(struct pipe));
+    pipe->buffer = pmm_alloc_pages_nozero(PIPE_CAPACITY / PAGE_SIZE);
+    if (!pipe->buffer) {
+        heap_free(pipe);
+        return -ENOMEM;
+    }
     pipe->readers = 1;
     pipe->writers = 1;
     wq_init(&pipe->read_wq);
@@ -227,7 +253,7 @@ int pipe_create(int pipefd[2])
 
     struct vfs_vnode *node = (struct vfs_vnode *)slab_alloc(sizeof(struct vfs_vnode));
     if (!node) {
-        heap_free(pipe);
+        pipe_free(pipe);
         return -ENOMEM;
     }
 
@@ -246,7 +272,7 @@ int pipe_create(int pipefd[2])
         vfs_file_put(f_read);
         vfs_file_put(f_write);
         slab_free(node);
-        heap_free(pipe);
+        pipe_free(pipe);
         return -ENOMEM;
     }
 

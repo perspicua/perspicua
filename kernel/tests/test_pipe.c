@@ -4,6 +4,8 @@
 
 #include "test.h"
 
+#include <limits.h>
+
 #include "string.h"
 
 #include "uapi/errno.h"
@@ -14,7 +16,7 @@
 #include "fs/vfs.h"
 #include "sched/process.h"
 
-#define TEST_PIPE_CAPACITY PIPE_BUF_SIZE
+#define TEST_PIPE_CAPACITY PIPE_CAPACITY
 
 static void set_nonblock(int fd)
 {
@@ -184,11 +186,16 @@ void test_pipe(void)
         static char back[TEST_PIPE_CAPACITY + 1000];
         memset(fill, 'f', sizeof(fill));
 
-        TEST_ASSERT_EQ("nonblock: 4000 bytes fit", vfs_write(fds[1], fill, 4000), 4000);
+        const int most = TEST_PIPE_CAPACITY - 96;
+        TEST_ASSERT_EQ("nonblock: most of the pipe fits", vfs_write(fds[1], fill, most), most);
         TEST_ASSERT_EQ("nonblock: 200 more do not, and none land", vfs_write(fds[1], fill, 200),
                        -EAGAIN);
-        TEST_ASSERT_EQ("nonblock: only the 4000 are queued", vfs_read(fds[0], back, sizeof(back)),
-                       4000);
+        TEST_ASSERT_EQ("nonblock: nor from the largest atomic write",
+                       vfs_write(fds[1], fill, PIPE_BUF), -EAGAIN);
+        TEST_ASSERT_EQ("nonblock: one byte more takes what room there is",
+                       vfs_write(fds[1], fill, PIPE_BUF + 1), 96);
+        TEST_ASSERT_EQ("nonblock: all of that and no more is queued",
+                       vfs_read(fds[0], back, sizeof(back)), TEST_PIPE_CAPACITY);
         TEST_ASSERT_EQ("nonblock: an empty pipe reads EAGAIN", vfs_read(fds[0], back, 1), -EAGAIN);
 
         TEST_ASSERT_EQ("nonblock: a write past the capacity fills the pipe",
