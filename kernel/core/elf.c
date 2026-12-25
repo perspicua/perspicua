@@ -71,34 +71,36 @@ int elf_load(const char *path, unsigned long *pgd, uint64_t *entry_point)
     // A failed read is the read's error; only a file too short is not an image.
     int rc = vfs_file_pread(file, &ehdr, sizeof(struct elf64_header), 0);
     if (rc != sizeof(struct elf64_header)) {
-        pr_err("elf: could not read ELF header\n");
+        if (rc < 0 && rc != -EISDIR) {
+            pr_err("elf: could not read ELF header (%d)\n", rc);
+        }
         vfs_file_put(file);
         return rc < 0 ? rc : -ENOEXEC;
     }
 
     rc = elf_check_header(&ehdr);
     if (rc != 0) {
-        pr_err("elf: invalid ELF header\n");
+        pr_debug("elf: invalid ELF header\n");
         vfs_file_put(file);
         return rc;
     }
 
     if (ehdr.ph_num == 0 || ehdr.ph_num > ELF_MAX_PHDRS) {
-        pr_err("elf: bad program header count (%u)\n", ehdr.ph_num);
+        pr_debug("elf: bad program header count (%u)\n", ehdr.ph_num);
         vfs_file_put(file);
         return -ENOEXEC;
     }
 
     // Parsed with this struct's stride, so a file claiming another size describes other headers.
     if (ehdr.ph_entry_size != sizeof(struct elf64_program_header)) {
-        pr_err("elf: unexpected program header size (%u)\n", ehdr.ph_entry_size);
+        pr_debug("elf: unexpected program header size (%u)\n", ehdr.ph_entry_size);
         vfs_file_put(file);
         return -ENOEXEC;
     }
 
     // Segments bypass the VA allocator: the image stays below its range, or the stack lands on it.
     if (ehdr.entry == 0 || ehdr.entry >= USER_VA_BASE) {
-        pr_err("elf: entry point 0x%lx outside the image region\n", (unsigned long)ehdr.entry);
+        pr_debug("elf: entry point 0x%lx outside the image region\n", (unsigned long)ehdr.entry);
         vfs_file_put(file);
         return -ENOEXEC;
     }
@@ -108,7 +110,7 @@ int elf_load(const char *path, unsigned long *pgd, uint64_t *entry_point)
     size_t phdr_table_size = ehdr.ph_num * sizeof(struct elf64_program_header);
     // An offset no off_t can hold is a malformed image, not a read error.
     if (ehdr.ph_offset > (uint64_t)INT64_MAX - phdr_table_size) {
-        pr_err("elf: program header offset 0x%lx out of range\n", (unsigned long)ehdr.ph_offset);
+        pr_debug("elf: program header offset 0x%lx out of range\n", (unsigned long)ehdr.ph_offset);
         vfs_file_put(file);
         return -ENOEXEC;
     }
@@ -122,7 +124,9 @@ int elf_load(const char *path, unsigned long *pgd, uint64_t *entry_point)
 
     rc = vfs_file_pread(file, phdrs, phdr_table_size, (vfs_off_t)ehdr.ph_offset);
     if (rc != (int)phdr_table_size) {
-        pr_err("elf: could not read program headers\n");
+        if (rc < 0) {
+            pr_err("elf: could not read program headers (%d)\n", rc);
+        }
         rc = rc < 0 ? rc : -ENOEXEC;
         goto out;
     }
@@ -140,7 +144,7 @@ int elf_load(const char *path, unsigned long *pgd, uint64_t *entry_point)
         uint32_t flags = phdrs[i].flags;
 
         if (filesz > memsz) {
-            pr_err("elf: segment filesz > memsz\n");
+            pr_debug("elf: segment filesz > memsz\n");
             rc = -ENOEXEC;
             goto out;
         }
@@ -149,13 +153,13 @@ int elf_load(const char *path, unsigned long *pgd, uint64_t *entry_point)
         }
         // Off the null page, so a null dereference still faults; no wrap; below the VA range.
         if (vaddr < PAGE_SIZE || vaddr + memsz < vaddr || vaddr + memsz > USER_VA_BASE) {
-            pr_err("elf: segment [0x%lx,0x%lx) outside the image region\n", (unsigned long)vaddr,
-                   (unsigned long)(vaddr + memsz));
+            pr_debug("elf: segment [0x%lx,0x%lx) outside the image region\n", (unsigned long)vaddr,
+                     (unsigned long)(vaddr + memsz));
             rc = -ENOEXEC;
             goto out;
         }
         if (offset > (uint64_t)INT64_MAX - filesz) {
-            pr_err("elf: segment file offset 0x%lx out of range\n", (unsigned long)offset);
+            pr_debug("elf: segment file offset 0x%lx out of range\n", (unsigned long)offset);
             rc = -ENOEXEC;
             goto out;
         }
@@ -175,7 +179,7 @@ int elf_load(const char *path, unsigned long *pgd, uint64_t *entry_point)
             if (is_mapped) {
                 // Code and data may not share a page: no entry is both writable and executable.
                 if ((current_flags ^ mmu_flags) & MMU_UXN) {
-                    pr_err("elf: code and data share the page at 0x%lx\n", (unsigned long)page);
+                    pr_debug("elf: code and data share the page at 0x%lx\n", (unsigned long)page);
                     rc = -ENOEXEC;
                     goto out;
                 }
@@ -215,7 +219,9 @@ int elf_load(const char *path, unsigned long *pgd, uint64_t *entry_point)
                 rc = vfs_file_pread(file, (void *)((uintptr_t)kernel_vaddr + copy_start_in_page),
                                     bytes_to_read, (vfs_off_t)file_offset);
                 if (rc != (int)bytes_to_read) {
-                    pr_err("elf: failed to read segment data\n");
+                    if (rc < 0) {
+                        pr_err("elf: failed to read segment data (%d)\n", rc);
+                    }
                     rc = rc < 0 ? rc : -ENOEXEC;
                     goto out;
                 }
