@@ -503,6 +503,27 @@ static void test_cp_mv(void)
     check("mv c into d", status_of((char *[]){"mv", FS "/c", FS "/d", NULL}) == 0);
     check("mv c into d keeps its name", holds(FS "/d/c", "hello\n") && size_of(FS "/c") < 0);
 
+    check("cp d a refused", status_of((char *[]){"cp", FS "/d", FS "/a", NULL}) == 1);
+    check("cp d a keeps a", holds(FS "/a", "hello\n"));
+
+    // Several sources need a directory last; without one, nothing is touched.
+    write_text(FS "/m", "one\n");
+    write_text(FS "/n", "two\n");
+    check("cp m n a refused", status_of((char *[]){"cp", FS "/m", FS "/n", FS "/a", NULL}) == 1);
+    check("mv m n a refused", status_of((char *[]){"mv", FS "/m", FS "/n", FS "/a", NULL}) == 1);
+    check("the refusals changed nothing",
+          holds(FS "/m", "one\n") && holds(FS "/n", "two\n") && holds(FS "/a", "hello\n"));
+    check("cp m n d", status_of((char *[]){"cp", FS "/m", FS "/n", FS "/d", NULL}) == 0);
+    check("cp m n d copies both", holds(FS "/d/m", "one\n") && holds(FS "/d/n", "two\n"));
+    check("cp m n d keeps the sources", holds(FS "/m", "one\n") && holds(FS "/n", "two\n"));
+    unlink(FS "/d/m");
+    unlink(FS "/d/n");
+    check("mv m n d", status_of((char *[]){"mv", FS "/m", FS "/n", FS "/d", NULL}) == 0);
+    check("mv m n d moves both", holds(FS "/d/m", "one\n") && holds(FS "/d/n", "two\n")
+                                     && size_of(FS "/m") < 0 && size_of(FS "/n") < 0);
+    unlink(FS "/d/m");
+    unlink(FS "/d/n");
+
     write_file(FS "/big", 9000);
     check("cp past one buffer", status_of((char *[]){"cp", FS "/big", FS "/big2", NULL}) == 0);
     check("cp past one buffer copies every byte", size_of(FS "/big2") == 9000);

@@ -216,6 +216,24 @@ void test_fat32(void)
         TEST_ASSERT("max cluster is bounded by the device",
                     fs.max_cluster >= 2 && fs.max_cluster < blocks);
 
+        // another partition may follow, so the volume's own size bounds it, not the device's
+        const uint32_t part = 2048, part_blocks = 16384;
+        struct fat32_bpb small = bpb;
+        small.total_sectors_32 = part_blocks;
+        TEST_ASSERT_EQ("BPB of a small partition accepted",
+                       fat32_test_geometry_from_bpb(&small, part, blocks, &fs), 0);
+        TEST_ASSERT_EQ("the last cluster ends inside the partition", (long)fs.max_cluster,
+                       (part_blocks - (32 + 2 * 128)) / 8 + 1);
+        small.total_sectors_32 = 0;
+        small.total_sectors_16 = part_blocks;
+        TEST_ASSERT_EQ("the 16-bit sector count works too",
+                       fat32_test_geometry_from_bpb(&small, part, blocks, &fs), 0);
+        TEST_ASSERT_EQ("and bounds the volume the same", (long)fs.max_cluster,
+                       (part_blocks - (32 + 2 * 128)) / 8 + 1);
+        small.total_sectors_16 = 32 + 2 * 128;
+        TEST_ASSERT("a volume with no room for data refused",
+                    fat32_test_geometry_from_bpb(&small, part, blocks, &fs) != 0);
+
         // sectors_per_cluster is a divisor: zero must never reach it
         struct fat32_bpb bad = bpb;
         bad.sectors_per_cluster = 0;

@@ -1050,9 +1050,7 @@ static int fat32_vfs_write(struct vfs_file *file, const void *buffer, size_t siz
 
         memcpy((uint8_t *)page_data + offset_in_page, in_buf + bytes_written, to_copy);
 
-        pagecache_mark_dirty(file->node, page_index);
-
-        // Write through to disk immediately
+        // Written through at once and never marked dirty, so a sync finds no page to write late.
         size_t page_end = offset_in_page + to_copy;
         size_t valid_in_page = page_end;
         if ((page_index + 1) * PAGE_SIZE <= (size_t)file->node->file_size) {
@@ -1070,7 +1068,6 @@ static int fat32_vfs_write(struct vfs_file *file, const void *buffer, size_t siz
             break;
         }
 
-        pagecache_clear_dirty(file->node, page_index);
         pagecache_put_page(file->node, page_index);
 
         bytes_written += to_copy;
@@ -2436,6 +2433,10 @@ static int fat32_op_read_user(struct vfs_file *file, void *ubuf, size_t size, vf
 static int fat32_op_write(struct vfs_file *file, const void *buffer, size_t size, vfs_off_t *pos)
 {
     kmutex_lock(&fat32_lock);
+    // The end is read under the lock, or two appenders would both write at the same one.
+    if (file->flags & O_APPEND) {
+        *pos = file->node->file_size;
+    }
     int r = fat32_vfs_write(file, buffer, size, pos);
     kmutex_unlock(&fat32_lock);
     return r;
@@ -2688,11 +2689,18 @@ static int fat32_geometry_from_bpb(const struct fat32_bpb *bpb, uint32_t partiti
     uint64_t fat_lba = (uint64_t)partition_lba + reserved;
     uint64_t data_lba = fat_lba + (uint64_t)num_fats * sectors_per_fat;
 
-    if (data_lba >= device_blocks) {
+    // The volume ends where its BPB says, which may be well before the device does.
+    uint64_t total = bpb->total_sectors_32 ? bpb->total_sectors_32 : bpb->total_sectors_16;
+    uint64_t end = device_blocks;
+    if (total != 0 && partition_lba + total < end) {
+        end = partition_lba + total;
+    }
+
+    if (data_lba >= end) {
         return -EINVAL;
     }
 
-    uint64_t cluster_count = (device_blocks - data_lba) / spc;
+    uint64_t cluster_count = (end - data_lba) / spc;
     if (cluster_count == 0) {
         return -EINVAL;
     }

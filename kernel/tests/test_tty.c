@@ -19,7 +19,7 @@
 static volatile int writer_done;
 static volatile int writer_ret;
 static struct task *writer_task;
-static char writer_buf[2 * TTY_BUFFER_SIZE];
+static char writer_buf[2 * TTY_TX_SIZE];
 
 static void task_tty_writer(void)
 {
@@ -31,7 +31,7 @@ static void task_tty_writer(void)
 static size_t rx_pending(void)
 {
     unsigned long flags = spin_lock_irqsave(&console_tty.lock);
-    size_t n = (console_tty.rx_head + TTY_BUFFER_SIZE - console_tty.rx_tail) % TTY_BUFFER_SIZE;
+    size_t n = (console_tty.rx_head + TTY_RX_SIZE - console_tty.rx_tail) % TTY_RX_SIZE;
     spin_unlock_irqrestore(&console_tty.lock, flags);
     return n;
 }
@@ -80,10 +80,10 @@ void test_tty_scheduler(void)
     {
         rx_discard();
         unsigned long dropped = console_tty.rx_dropped;
-        for (int i = 0; i < TTY_BUFFER_SIZE + 9; i++) {
+        for (int i = 0; i < TTY_RX_SIZE + 9; i++) {
             tty_handle_rx(&console_tty, 'x');
         }
-        TEST_ASSERT_EQ("rx: the ring keeps all but one slot", rx_pending(), TTY_BUFFER_SIZE - 1);
+        TEST_ASSERT_EQ("rx: the ring keeps all but one slot", rx_pending(), TTY_RX_SIZE - 1);
         TEST_ASSERT_EQ("rx: each byte past it is counted", console_tty.rx_dropped - dropped, 10);
         rx_discard();
     }
@@ -139,7 +139,7 @@ void test_tty_scheduler(void)
         test_sigusr1_clear();
 
         TEST_ASSERT("write: a signal ends the wait", writer_done);
-        TEST_ASSERT_EQ("write: what was queued counts as written", writer_ret, TTY_BUFFER_SIZE - 1);
+        TEST_ASSERT_EQ("write: what was queued counts as written", writer_ret, TTY_TX_SIZE - 1);
 
         // Spaces, not sent: a writer the signal did not release refills the ring and is drained.
         tx_discard();

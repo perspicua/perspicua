@@ -86,6 +86,11 @@ int main(void)
     EXPECT("cat < /tsh_missing | wc -l > " SCRATCH "; cat " SCRATCH,
            "sh: /tsh_missing: No such file or directory\n       0\n", 0);
 
+    // Output the file refuses is an error, whether a program or a builtin wrote it.
+    EXPECT("seq 1 3 > /proc/loglevel; echo $?", "write error\n1\n", 0);
+    EXPECT("echo nosuchlevel > /proc/loglevel; echo $?", "write error\n1\n", 0);
+    EXPECT("cat < /bin/sh.elf > /proc/loglevel || echo failed", "write error\nfailed\n", 0);
+
     // 127 for a command that is not there, 126 for one that is and will not run.
     EXPECT("echo hi > " SCRATCH "; " SCRATCH "; echo $?",
            "sh: " SCRATCH ": Exec format error\n126\n", 0);

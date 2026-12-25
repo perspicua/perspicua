@@ -146,7 +146,14 @@ static void run_parent_builtin(Command *cmd)
             g_last_status = 1;
         } else {
             struct job job = stopped_jobs[--stopped_count];
+            // The terminal first: a job that wakes without it stops again at its next read.
+            if (g_job_control) {
+                tcsetpgrp(0, job.pgid);
+            }
             if (kill(-job.pgid, SIGCONT) < 0) {
+                if (g_job_control) {
+                    tcsetpgrp(0, getpgid(0));
+                }
                 fprintf(stderr, "sh: fg: job %d has ended\n", job.pgid);
                 g_last_status = 1;
             } else {
@@ -377,8 +384,7 @@ static void execute_pipeline(char *pipe_string, int background)
             }
             if (is_output_builtin(cmds[i].argv[0])) {
                 run_output_builtin(&cmds[i]);
-                fflush(stdout);
-                _exit(0);
+                exit(0);
             }
             // In a pipeline or the background, true, cd and the rest run in a subshell (POSIX).
             if (is_parent_builtin(cmds[i].argv[0])) {

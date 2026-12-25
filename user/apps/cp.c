@@ -1,5 +1,5 @@
 /*
- * cp.c - Copies a file, into a directory under its own name when the destination is one.
+ * cp.c - Copies files, into a directory under their own names when the destination is one.
  */
 
 #include <stddef.h>
@@ -100,8 +100,13 @@ static int copy_file(const char *src, const char *dst)
         return 1;
     }
 
-    // Opening dst truncates it, so a dst that is src must be caught before that.
+    // Opening dst truncates it, so a src that is a directory or dst itself is caught before that.
     struct stat st;
+    if (fstat(in, &st) == 0 && S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "cp: '%s' is a directory\n", src);
+        close(in);
+        return 1;
+    }
     if (stat(dst, &st) == 0) {
         char a[PATH_LEN], b[PATH_LEN];
         if (canonical(src, a, sizeof(a)) < 0 || canonical(dst, b, sizeof(b)) < 0) {
@@ -147,27 +152,40 @@ done:
     return rc;
 }
 
+static int copy_to(const char *src, const char *dst, int into_dir)
+{
+    if (!into_dir) {
+        return copy_file(src, dst);
+    }
+
+    char target[PATH_LEN];
+    size_t n = strlen(dst);
+    const char *sep = (n > 0 && dst[n - 1] == '/') ? "" : "/";
+    int len = snprintf(target, sizeof(target), "%s%s%s", dst, sep, basename_of(src));
+    if (len < 0 || len >= (int)sizeof(target)) {
+        fprintf(stderr, "cp: path too long: '%s'\n", dst);
+        return 1;
+    }
+    return copy_file(src, target);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "usage: cp SRC DST\n");
+        fprintf(stderr, "usage: cp SRC... DST\n");
         return 1;
     }
 
-    const char *src = argv[1];
-    const char *dst = argv[2];
-
-    char target[PATH_LEN];
-    if (is_dir(dst)) {
-        size_t n = strlen(dst);
-        const char *sep = (n > 0 && dst[n - 1] == '/') ? "" : "/";
-        int len = snprintf(target, sizeof(target), "%s%s%s", dst, sep, basename_of(src));
-        if (len < 0 || len >= (int)sizeof(target)) {
-            fprintf(stderr, "cp: path too long: '%s'\n", dst);
-            return 1;
-        }
-        dst = target;
+    const char *dst = argv[argc - 1];
+    int into_dir = is_dir(dst);
+    if (argc > 3 && !into_dir) {
+        fprintf(stderr, "cp: '%s' is not a directory\n", dst);
+        return 1;
     }
 
-    return copy_file(src, dst);
+    int rc = 0;
+    for (int i = 1; i < argc - 1; i++) {
+        rc |= copy_to(argv[i], dst, into_dir);
+    }
+    return rc;
 }

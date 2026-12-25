@@ -647,7 +647,7 @@ static int64_t kill_handler(struct exception_trap_frame *tf)
 
         uint32_t target_pgid = (uint32_t)abs_pgid;
 
-        // Allowed for a member, a group the caller's pid names, or a member's parent.
+        // Allowed for a member's session, a group the caller's pid names, or a member's parent.
         int allowed = proc->pgid == target_pgid || proc->pid == target_pgid;
         int exists = 0;
         unsigned long irqf = spin_lock_irqsave(&process_table_lock);
@@ -655,7 +655,8 @@ static int64_t kill_handler(struct exception_trap_frame *tf)
             struct process *p = process_table[i];
             if (p && p->state == PROCESS_STATE_RUNNING && p->pgid == target_pgid) {
                 exists = 1;
-                allowed |= p->parent_pid == proc->pid || proc->parent_pid == p->pid;
+                allowed |=
+                    p->sid == proc->sid || p->parent_pid == proc->pid || proc->parent_pid == p->pid;
             }
         }
         spin_unlock_irqrestore(&process_table_lock, irqf);
