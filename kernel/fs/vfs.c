@@ -192,6 +192,14 @@ void vfs_test_drop_names(void)
 }
 #endif
 
+// Unlike strncpy, does not clear the rest of the buffer.
+static void copy_path(char to[VFS_MAX_PATH_LEN], const char *path)
+{
+    size_t len = strnlen(path, VFS_MAX_PATH_LEN - 1);
+    memcpy(to, path, len);
+    to[len] = '\0';
+}
+
 /*
  * Vnodes made anew by each lookup, by directory and name, so that lookups of one file share one.
  * The table holds no reference: vfs_vnode_put takes a vnode out as its last one goes.
@@ -583,8 +591,7 @@ static struct vfs_vnode *mount_point(const char *path, int *made, int *error)
     }
 
     char kpath[VFS_MAX_PATH_LEN];
-    strncpy(kpath, path, VFS_MAX_PATH_LEN - 1);
-    kpath[VFS_MAX_PATH_LEN - 1] = '\0';
+    copy_path(kpath, path);
     const char *parent_path, *name;
     vfs_split_parent(kpath, &parent_path, &name);
 
@@ -822,8 +829,7 @@ struct vfs_vnode *vfs_resolve_path(const char *path, struct vfs_vnode *cwd, int 
     }
 
     char filepath[VFS_MAX_PATH_LEN];
-    strncpy(filepath, path, VFS_MAX_PATH_LEN - 1);
-    filepath[VFS_MAX_PATH_LEN - 1] = '\0';
+    copy_path(filepath, path);
 
     char *saveptr = NULL;
     for (char *token = strtok_r(filepath, "/", &saveptr); token;
@@ -936,8 +942,7 @@ struct vfs_file *vfs_open_file(const char *path, int flags, uint32_t pid, int *e
 
         // Split path into parent + name, resolve parent, call create
         char kpath[VFS_MAX_PATH_LEN];
-        strncpy(kpath, path, VFS_MAX_PATH_LEN - 1);
-        kpath[VFS_MAX_PATH_LEN - 1] = '\0';
+        copy_path(kpath, path);
 
         const char *parent_path, *name;
         vfs_split_parent(kpath, &parent_path, &name);
@@ -1549,8 +1554,7 @@ int vfs_mkdir(const char *path)
     }
 
     char kpath[VFS_MAX_PATH_LEN];
-    strncpy(kpath, path, VFS_MAX_PATH_LEN);
-    kpath[VFS_MAX_PATH_LEN - 1] = '\0';
+    copy_path(kpath, path);
 
     const char *name;
     int error = 0;
@@ -1575,8 +1579,7 @@ int vfs_mkdir(const char *path)
 int vfs_rmdir(const char *path)
 {
     char kpath[VFS_MAX_PATH_LEN];
-    strncpy(kpath, path, VFS_MAX_PATH_LEN);
-    kpath[VFS_MAX_PATH_LEN - 1] = '\0';
+    copy_path(kpath, path);
 
     const char *name;
     int error = 0;
@@ -1611,8 +1614,7 @@ int vfs_unlink(const char *path)
     }
 
     char kpath[VFS_MAX_PATH_LEN];
-    strncpy(kpath, path, VFS_MAX_PATH_LEN);
-    kpath[VFS_MAX_PATH_LEN - 1] = '\0';
+    copy_path(kpath, path);
 
     const char *name;
     int error = 0;
@@ -1720,12 +1722,10 @@ int vfs_rename(const char *oldpath, const char *newpath)
     }
 
     char kold[VFS_MAX_PATH_LEN];
-    strncpy(kold, oldpath, VFS_MAX_PATH_LEN);
-    kold[VFS_MAX_PATH_LEN - 1] = '\0';
+    copy_path(kold, oldpath);
 
     char knew[VFS_MAX_PATH_LEN];
-    strncpy(knew, newpath, VFS_MAX_PATH_LEN);
-    knew[VFS_MAX_PATH_LEN - 1] = '\0';
+    copy_path(knew, newpath);
 
     struct process *p = process_current();
     if (!p) {
