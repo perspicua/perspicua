@@ -66,6 +66,13 @@ uint64_t timer_ticks_to_us(uint64_t ticks)
     return freq == 0 ? 0 : ticks / freq * 1000000 + ticks % freq * 1000000 / freq;
 }
 
+uint64_t timer_get_time_ns(void)
+{
+    uint64_t freq = read_cntfrq();
+    uint64_t ticks = read_cntpct();
+    return freq == 0 ? 0 : ticks / freq * 1000000000 + ticks % freq * 1000000000 / freq;
+}
+
 unsigned long timer_get_system_time(void)
 {
     unsigned long freq = read_cntfrq();

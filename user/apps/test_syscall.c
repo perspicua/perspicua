@@ -163,6 +163,33 @@ static void test_time_syscalls(void)
                  > (long long)ts_real.tv_sec * 1000000000 + ts_real.tv_nsec);
 }
 
+static long long monotonic_ns(void)
+{
+    struct timespec ts = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static void test_clock_resolution(void)
+{
+    printf("[ TEST ] Running clock resolution tests...\n");
+
+    int backwards = 0, fine_ns = 0, fine_us = 0;
+    long long last = 0;
+    for (int i = 0; i < 100; i++) {
+        long long now = monotonic_ns();
+        backwards += now < last;
+        fine_ns += now % 1000000 != 0;
+        last = now;
+        struct timeval tv = {0, 0};
+        gettimeofday(&tv, NULL);
+        fine_us += tv.tv_usec % 1000 != 0;
+    }
+    CHECK(backwards == 0);
+    CHECK(fine_ns > 50);
+    CHECK(fine_us > 50);
+}
+
 static void test_nanosleep(void)
 {
     printf("[ TEST ] Running nanosleep tests...\n");
@@ -1436,6 +1463,7 @@ int main(void)
     test_oversized_rw();
     test_getppid();
     test_time_syscalls();
+    test_clock_resolution();
     test_nanosleep();
     test_fstat();
     test_truncate();

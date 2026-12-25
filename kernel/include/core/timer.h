@@ -11,6 +11,9 @@
 
 unsigned long timer_get_system_time(void);
 
+// The same clock in nanoseconds, as fine as the counter runs.
+uint64_t timer_get_time_ns(void);
+
 // The generic timer's free-running count, and a span of it in milliseconds.
 uint64_t timer_ticks(void);
 uint64_t timer_ticks_to_ms(uint64_t ticks);
