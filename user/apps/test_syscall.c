@@ -1127,19 +1127,18 @@ static void test_kill_across_groups(void)
 // A short sleep is rounded up to the clock's next millisecond once, not once per layer.
 static void test_short_sleep(void)
 {
-    long best = 1000000;
-    for (int round = 0; round < 8; round++) {
+    // The best of many: a busy host only ever makes a sleep longer.
+    long best = 1000000000;
+    for (int i = 0; i < 200; i++) {
         struct timespec from, to, ms = {0, 1000000};
         clock_gettime(CLOCK_MONOTONIC, &from);
-        for (int i = 0; i < 20; i++) {
-            nanosleep(&ms, NULL);
-        }
+        nanosleep(&ms, NULL);
         clock_gettime(CLOCK_MONOTONIC, &to);
-        long took = (to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000;
+        long took = (to.tv_sec - from.tv_sec) * 1000000000 + to.tv_nsec - from.tv_nsec;
         best = took < best ? took : best;
     }
-    CHECK(best >= 20);
-    CHECK(best <= 50);
+    CHECK(best >= 1000000);
+    CHECK(best <= 2500000);
 }
 
 // Leads a group that keeps forking children which outlive a missed signal, until killed.
