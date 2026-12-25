@@ -139,6 +139,31 @@ static void print_columnar(char **names, int count)
     }
 }
 
+static int by_name(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static int stat_in(const char *dir, const char *name, struct stat *st)
+{
+    char full[512];
+    int len = snprintf(full, sizeof(full), "%s/%s", dir, name);
+    return len < (int)sizeof(full) ? stat(full, st) : -1;
+}
+
+// Puts a / after the name of a directory.
+static void mark_dir(const char *dir, char **name)
+{
+    struct stat st;
+    size_t len = strlen(*name);
+    char *marked;
+    if (stat_in(dir, *name, &st) == 0 && S_ISDIR(st.st_mode)
+        && (marked = realloc(*name, len + 2)) != NULL) {
+        strcpy(marked + len, "/");
+        *name = marked;
+    }
+}
+
 static int list_path_with_options(const char *path, int long_format, int show_all)
 {
     struct stat st;
@@ -161,81 +186,65 @@ static int list_path_with_options(const char *path, int long_format, int show_al
         return 1;
     }
 
-    if (long_format) {
-        print_header();
-    }
-
-    // Columns at a terminal, one per line when piped, so `ls | wc -l` counts entries.
     char **names = NULL;
     int count = 0, cap = 0;
-
-    struct dirent *ent;
-    char full_path[512];
-    int path_len = strlen(path);
     int rc = 0;
 
+    struct dirent *ent;
     while ((ent = readdir(dirp)) != NULL) {
         if (ent->d_name[0] == '.' && !show_all) {
             continue;
         }
-
-        if (long_format) {
-            struct stat entry_st;
-            int len;
-            if (strcmp(path, ".") == 0) {
-                len = snprintf(full_path, sizeof(full_path), "%s", ent->d_name);
-            } else {
-                const char *sep = (path[path_len - 1] == '/') ? "" : "/";
-                len = snprintf(full_path, sizeof(full_path), "%s%s%s", path, sep, ent->d_name);
-            }
-            if (len < 0 || len >= (int)sizeof(full_path)) {
-                fprintf(stderr, "ls: path too long: '%s'\n", ent->d_name);
-                rc = 1;
-                continue;
-            }
-
-            if (stat(full_path, &entry_st) < 0) {
-                printf("?---------      ?       ?       ?        ?  %s\n", ent->d_name);
-            } else {
-                print_entry(ent->d_name, &entry_st, long_format);
-            }
-        } else {
-            if (count == cap) {
-                int bigger_cap = cap ? cap * 2 : 64;
-                char **bigger = realloc(names, sizeof(char *) * (size_t)bigger_cap);
-                if (!bigger) {
-                    fprintf(stderr, "ls: out of memory listing '%s'\n", path);
-                    rc = 1;
-                    break;
-                }
-                names = bigger;
-                cap = bigger_cap;
-            }
-            if (!(names[count] = strdup(ent->d_name))) {
-                fprintf(stderr, "ls: out of memory listing '%s'\n", path);
+        if (count == cap) {
+            int bigger_cap = cap ? cap * 2 : 64;
+            char **bigger = realloc(names, sizeof(char *) * (size_t)bigger_cap);
+            if (!bigger) {
                 rc = 1;
                 break;
             }
-            count++;
+            names = bigger;
+            cap = bigger_cap;
         }
+        if (!(names[count] = strdup(ent->d_name))) {
+            rc = 1;
+            break;
+        }
+        count++;
+    }
+    closedir(dirp);
+    if (rc != 0) {
+        fprintf(stderr, "ls: out of memory listing '%s'\n", path);
     }
 
-    closedir(dirp);
+    qsort(names, (size_t)count, sizeof(char *), by_name);
 
-    if (!long_format) {
-        if (stdout_is_tty()) {
-            print_columnar(names, count);
-        } else {
-            for (int i = 0; i < count; i++) {
-                printf("%s\n", names[i]);
+    // Columns at a terminal, one per line when piped, so `ls | wc -l` counts entries.
+    if (long_format) {
+        print_header();
+        for (int i = 0; i < count; i++) {
+            if (stat_in(path, names[i], &st) < 0) {
+                fprintf(stderr, "ls: cannot stat '%s/%s'\n", path, names[i]);
+                rc = 1;
+                printf("?---------      ?       ?       ?        ?  %s\n", names[i]);
+            } else {
+                print_entry(names[i], &st, long_format);
             }
         }
+    } else if (stdout_is_tty()) {
         for (int i = 0; i < count; i++) {
-            free(names[i]);
+            mark_dir(path, &names[i]);
         }
-        free(names);
+        print_columnar(names, count);
+    } else {
+        for (int i = 0; i < count; i++) {
+            printf("%s\n", names[i]);
+        }
     }
 
+    for (int i = 0; i < count; i++) {
+        free(names[i]);
+    }
+    free(names);
     return rc;
 }
 
