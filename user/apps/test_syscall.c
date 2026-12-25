@@ -984,6 +984,46 @@ static int exit_status_of(int code)
 }
 
 // Statuses are 8 bits; waitpid finds children by group; init and live groups are protected.
+// Each level holds over 256 bytes of stack.
+static int recurse(int levels)
+{
+    volatile char frame[256];
+    frame[0] = (char)levels;
+    return levels == 0 ? 0 : recurse(levels - 1) + frame[0];
+}
+
+static int kmsg_has(const char *text)
+{
+    static char log[4096 + 1];
+    int fd = open("/proc/kmsg", O_RDONLY);
+    int found = 0;
+    size_t held = 0;
+    int n;
+    while ((n = read(fd, log + held, sizeof(log) - 1 - held)) > 0) {
+        held += (size_t)n;
+        log[held] = '\0';
+        found |= strstr(log, text) != NULL;
+        size_t keep = held < 64 ? held : 64;
+        memmove(log, log + held - keep, keep);
+        held = keep;
+    }
+    close(fd);
+    return found;
+}
+
+static void test_stack_overflow_report(void)
+{
+    printf("[ TEST ] Running stack overflow report test...\n");
+
+    int pid = fork();
+    if (pid == 0) {
+        _exit(recurse(4096));
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WEXITSTATUS(status) == 128 + SIGSEGV);
+    CHECK(kmsg_has("Likely stack overflow"));
+}
+
 static void test_wait_and_kill(void)
 {
     printf("[ TEST ] Running exit status, waitpid group and kill tests...\n");
@@ -1408,6 +1448,7 @@ int main(void)
     test_exec_limits_and_fds();
     test_bad_arguments();
     test_procfs_pid_files();
+    test_stack_overflow_report();
     test_wait_and_kill();
     test_kill_across_groups();
     test_short_sleep();
