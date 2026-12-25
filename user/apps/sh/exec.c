@@ -377,8 +377,7 @@ static void execute_pipeline(char *pipe_string, int background)
             }
             if (is_output_builtin(cmds[i].argv[0])) {
                 run_output_builtin(&cmds[i]);
-                fflush(stdout);
-                _exit(0);
+                exit(0);
             }
             // In a pipeline or the background, true, cd and the rest run in a subshell (POSIX).
             if (is_parent_builtin(cmds[i].argv[0])) {

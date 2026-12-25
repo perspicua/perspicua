@@ -114,7 +114,7 @@ USER_SUITES=(
     "test_syscall:235"
     "test_fcntl:13"
     "test_stop_cont:39"
-    "test_sh:37"
+    "test_sh:40"
     "stress -s 1:1290"
 )
 

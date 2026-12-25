@@ -29,7 +29,11 @@ void exit(int status)
         void (*fn)(void) = atexit_handlers[--atexit_count];
         fn();
     }
-    fflush(stdout);
+    // Output that never arrived is a failure, even when nothing in the program looked.
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        fputs("write error\n", stderr);
+        status = status ? status : 1;
+    }
     _exit(status);
 }
 
