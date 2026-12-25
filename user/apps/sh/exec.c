@@ -282,6 +282,46 @@ static int apply_redirections(Command *cmd)
     return 0;
 }
 
+// Where run_in_shell keeps the shell's own descriptors; a redirection names only 0 to 9.
+#define SAVED_FDS 40
+
+// Runs a builtin, or no command at all, in the shell itself with its redirections around it.
+static void run_in_shell(Command *cmd)
+{
+    enum {
+        UNTOUCHED,
+        WAS_CLOSED,
+        SAVED
+    } state[10] = {UNTOUCHED};
+
+    fflush(stdout);
+    for (int i = 0; i < cmd->nredirs; i++) {
+        int fd = cmd->redirs[i].fd;
+        if (state[fd] == UNTOUCHED) {
+            state[fd] = dup2(fd, SAVED_FDS + fd) < 0 ? WAS_CLOSED : SAVED;
+            fcntl(SAVED_FDS + fd, F_SETFD, FD_CLOEXEC);
+        }
+    }
+
+    if (apply_redirections(cmd) < 0) {
+        g_last_status = 1;
+    } else if (cmd->argc == 0) {
+        g_last_status = 0;
+    } else {
+        run_parent_builtin(cmd);
+    }
+
+    fflush(stdout);
+    for (int fd = 0; fd < 10; fd++) {
+        if (state[fd] == SAVED) {
+            dup2(SAVED_FDS + fd, fd);
+            close(SAVED_FDS + fd);
+        } else if (state[fd] == WAS_CLOSED) {
+            close(fd);
+        }
+    }
+}
+
 static void execute_pipeline(char *pipe_string, int background)
 {
     char *commands_str[MAX_CMDS];
@@ -316,13 +356,15 @@ static void execute_pipeline(char *pipe_string, int background)
             if (num_cmds > 1) {
                 fprintf(stderr, "sh: syntax error: empty command in a pipeline\n");
                 g_last_status = 2;
+            } else if (cmds[i].nredirs > 0) {
+                run_in_shell(&cmds[i]);
             }
             return;
         }
     }
 
     if (num_cmds == 1 && !background && is_parent_builtin(cmds[0].argv[0])) {
-        run_parent_builtin(&cmds[0]);
+        run_in_shell(&cmds[0]);
         return;
     }
 

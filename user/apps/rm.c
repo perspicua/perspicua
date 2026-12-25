@@ -105,12 +105,20 @@ int main(int argc, char **argv)
 {
     int start = 1;
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) {
+            start++;
+            break;
+        }
         if (argv[i][0] == '-' && argv[i][1] != '\0') {
             for (int j = 1; argv[i][j]; j++) {
                 if (argv[i][j] == 'r' || argv[i][j] == 'R') {
                     g_recursive = 1;
                 } else if (argv[i][j] == 'f') {
                     g_force = 1;
+                } else {
+                    fprintf(stderr, "rm: invalid option -- '%c'\nusage: rm [-rf] FILE...\n",
+                            argv[i][j]);
+                    return 1;
                 }
             }
             start++;

@@ -17,6 +17,7 @@
 #include "arch/uaccess.h"
 #include "core/lock.h"
 #include "core/mutex.h"
+#include "core/signals.h"
 #include "mm/slab.h"
 #include "fs/pagecache.h"
 #include "mm/pmm.h"
@@ -43,6 +44,7 @@ static struct kmutex fat32_lock = KMUTEX_INIT;
 
 static struct vfs_vnode_ops fat32_vnode_ops;
 static int fat32_free_cluster_chain(uint32_t start_cluster);
+static int fat32_update_dir_entry(struct vfs_vnode *node);
 
 /*
  * fat32_dir_slot - Where one 32-byte directory entry lives on disk.
@@ -68,6 +70,7 @@ struct fat32_node {
     // resets it. Saves walking the chain from its start for every page of a sequential read.
     uint32_t cursor_index;
     uint32_t cursor_cluster;
+    int entry_behind; // the entry on disk missed an update: fsync and release write it again
     struct fat32_node *next;
 };
 
@@ -157,6 +160,9 @@ static void node_release(struct vfs_vnode *node)
     struct fat32_node *data = node_data(node);
     uint32_t cluster = node_cluster(node);
     int unnamed = dir_removed(node);
+    if (data->entry_behind) {
+        fat32_update_dir_entry(node);
+    }
 
     struct fat32_node **pp = &fat32_nodes;
     while (*pp != data) {
@@ -481,17 +487,27 @@ static int set_fat_entries(uint32_t a, uint32_t a_value, uint32_t b, uint32_t b_
 // Zeroes a cluster from byte offset from on; a partial first sector keeps what lies before it.
 static int zero_cluster_from(uint32_t cluster, uint32_t from)
 {
-    uint8_t sector[512];
+    static const uint8_t zeros[PAGE_SIZE];
     uint32_t base = cluster_to_lba(cluster);
-    for (uint32_t s = from / 512; s < current_fs.sectors_per_cluster; s++) {
-        uint32_t keep = s == from / 512 ? from % 512 : 0;
-        if (keep && data_read(sector, base + s, 1) != 0) {
+    uint32_t s = from / 512;
+    if (from % 512) {
+        uint8_t sector[512];
+        if (data_read(sector, base + s, 1) != 0) {
             return -EIO;
         }
-        memset(sector + keep, 0, sizeof(sector) - keep);
+        memset(sector + from % 512, 0, sizeof(sector) - from % 512);
         if (disk_write(sector, base + s, 1) != 0) {
             return -EIO;
         }
+        s++;
+    }
+    while (s < current_fs.sectors_per_cluster) {
+        uint32_t n = current_fs.sectors_per_cluster - s;
+        n = n < sizeof(zeros) / 512 ? n : sizeof(zeros) / 512;
+        if (disk_write(zeros, base + s, n) != 0) {
+            return -EIO;
+        }
+        s += n;
     }
     return 0;
 }
@@ -526,7 +542,10 @@ static uint32_t extend_cluster_chain(uint32_t last_cluster)
 
     // The new cluster ends the chain before anything links to it.
     if (set_fat_entries(new_cluster, FAT32_CLUSTER_EOC, last_cluster, new_cluster) != 0) {
-        set_fat_entry(new_cluster, 0);
+        // Free only once nothing links to it: a lost cluster is harmless, a shared one is not.
+        if (set_fat_entry(last_cluster, FAT32_CLUSTER_EOC) == 0) {
+            set_fat_entry(new_cluster, 0);
+        }
         return 0;
     }
 
@@ -660,9 +679,11 @@ static uint32_t entry_cluster(const struct fat32_dir_entry *entry)
 static int fat32_update_dir_entry(struct vfs_vnode *node)
 {
     const struct fat32_dir_slot *slot = &node_data(node)->slot;
+    node_data(node)->entry_behind = 0;
     if (slot->lba == 0) {
         return 0;
     }
+    node_data(node)->entry_behind = 1;
 
     struct fat32_dir_entry sector[16];
     if (meta_read(sector, slot->lba, 1) != 0) {
@@ -673,7 +694,11 @@ static int fat32_update_dir_entry(struct vfs_vnode *node)
     entry->cluster_high = (uint16_t)(node_cluster(node) >> 16);
     entry->cluster_low = (uint16_t)(node_cluster(node) & 0xFFFF);
     fat32_stamp_entry(entry, 0);
-    return disk_write(sector, slot->lba, 1) != 0 ? -EIO : 0;
+    if (disk_write(sector, slot->lba, 1) != 0) {
+        return -EIO;
+    }
+    node_data(node)->entry_behind = 0;
+    return 0;
 }
 
 #define PAGE_SECTORS (PAGE_SIZE / 512)
@@ -683,6 +708,17 @@ struct sector_run {
     uint32_t lba;
     uint32_t count;
 };
+
+// The next cluster for a chain that ends early: a negative errno when it cannot grow.
+static int chain_grow(uint32_t last, uint32_t *next)
+{
+    // A gap can be the whole card, zeroed cluster by cluster with the filesystem locked.
+    if (signal_fatal_pending()) {
+        return -EINTR;
+    }
+    *next = extend_cluster_chain(last);
+    return *next != 0 ? 0 : -ENOSPC;
+}
 
 /*
  * chain_seek - Finds cluster number index of the file's chain.
@@ -709,9 +745,9 @@ static int chain_seek(struct vfs_vnode *node, uint32_t index, int grow, uint32_t
             if (!grow) {
                 return -EIO;
             }
-            next = extend_cluster_chain(cluster);
-            if (next == 0) {
-                return -ENOSPC;
+            int err = chain_grow(cluster, &next);
+            if (err != 0) {
+                return err;
             }
         }
         cluster = next;
@@ -760,9 +796,9 @@ static int page_runs(uint32_t cluster, uint32_t first, uint32_t sectors, int gro
                 if (!grow) {
                     return -EIO;
                 }
-                next = extend_cluster_chain(cluster);
-                if (next == 0) {
-                    return -ENOSPC;
+                int err = chain_grow(cluster, &next);
+                if (err != 0) {
+                    return err;
                 }
             }
             cluster = next;
@@ -840,7 +876,8 @@ static int fat32_ensure_start_cluster(struct vfs_vnode *node)
 /*
  * fat32_write_page - Writes a 4KB page to the file's data clusters.
  *
- * Allocates new clusters as needed to accommodate the write position.
+ * Allocates new clusters as needed to accommodate the write position. The whole page is valid
+ * memory, zero past the end of the file, so the last sector is written whole.
  */
 static int fat32_write_page(struct vfs_vnode *node, size_t page_index, void *page_buffer,
                             size_t valid_bytes)
@@ -859,38 +896,49 @@ static int fat32_write_page(struct vfs_vnode *node, size_t page_index, void *pag
         return err;
     }
 
-    uint32_t full = valid_bytes / 512;
-    uint32_t tail = valid_bytes % 512;
     struct sector_run runs[PAGE_SECTORS];
-    int n = page_runs(cluster, (start_offset % bytes_per_cluster) / 512, full + (tail ? 1 : 0), 1,
-                      runs);
+    int n = page_runs(cluster, (start_offset % bytes_per_cluster) / 512, (valid_bytes + 511) / 512,
+                      1, runs);
     if (n < 0) {
         return n;
     }
 
     const uint8_t *src = page_buffer;
     for (int i = 0; i < n; i++) {
-        // Only the page's last sector can be partial, and it keeps the disk's bytes past valid_bytes.
-        uint32_t whole = (tail && i == n - 1) ? runs[i].count - 1 : runs[i].count;
-        if (whole && disk_write(src, runs[i].lba, whole) != 0) {
+        if (disk_write(src, runs[i].lba, runs[i].count) != 0) {
             return -EIO;
         }
-        src += whole * 512;
-
-        if (whole < runs[i].count) {
-            uint8_t sector[512];
-            uint32_t lba = runs[i].lba + whole;
-            if (data_read(sector, lba, 1) != 0) {
-                memset(sector, 0, sizeof(sector));
-            }
-            memcpy(sector, src, tail);
-            if (disk_write(sector, lba, 1) != 0) {
-                return -EIO;
-            }
-        }
+        src += runs[i].count * 512;
     }
 
     return (int)valid_bytes;
+}
+
+// Where a chain is cut to hold length bytes: its new last cluster, and the first one past that;
+// 0 for each there is none of. The first cluster always stays: it is the file's identity.
+static void chain_cut_point(uint32_t start, vfs_off_t length, uint32_t *tail, uint32_t *doomed)
+{
+    uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
+    uint32_t last = start;
+    for (uint32_t i = length > 0 ? (uint32_t)((length - 1) / bytes_per_cluster) : 0; i > 0; i--) {
+        last = get_next_cluster(last);
+    }
+
+    *tail = cluster_valid(last) ? last : 0;
+    uint32_t next = *tail ? get_next_cluster(last) : 0;
+    *doomed = cluster_valid(next) ? next : 0;
+}
+
+// Gives back the clusters past the file's end that a write which failed part-way had added.
+static void chain_trim(struct vfs_vnode *node)
+{
+    uint32_t tail, doomed;
+    chain_cut_point(node_cluster(node), node->file_size, &tail, &doomed);
+    node_data(node)->cursor_index = 0;
+    node_data(node)->cursor_cluster = 0;
+    if (doomed && set_fat_entry(tail, FAT32_CLUSTER_EOC) == 0) {
+        fat32_free_cluster_chain(doomed);
+    }
 }
 
 // user says that buffer is user memory.
@@ -1074,18 +1122,26 @@ static int fat32_vfs_write(struct vfs_file *file, const void *buffer, size_t siz
     }
 
     if (bytes_written == 0) {
+        chain_trim(file->node);
         return err;
     }
 
     // What landed before a failure is the caller's: the offset and the size
     // have to cover it, or a retry overwrites it.
-    *pos += (vfs_off_t)bytes_written;
-    if (*pos > file->node->file_size) {
-        file->node->file_size = *pos;
+    vfs_off_t end = *pos + (vfs_off_t)bytes_written;
+    if (end > file->node->file_size) {
+        file->node->file_size = end;
+    }
+    if (err != 0) {
+        chain_trim(file->node);
     }
 
     // Also the modification time, which moves whether or not the file grew.
-    fat32_update_dir_entry(file->node);
+    err = fat32_update_dir_entry(file->node);
+    if (err != 0) {
+        return err;
+    }
+    *pos = end;
     return (int)bytes_written;
 }
 
@@ -1631,6 +1687,31 @@ static int fat32_free_cluster_chain(uint32_t start_cluster)
     }
     return 0;
 }
+
+#ifdef CONFIG_TESTS
+uint32_t fat32_test_entry_size(const struct vfs_file *file)
+{
+    const struct fat32_dir_slot *slot = &node_data(file->node)->slot;
+    struct fat32_dir_entry sector[16];
+    kmutex_lock(&fat32_lock);
+    int err = meta_read(sector, slot->lba, 1);
+    kmutex_unlock(&fat32_lock);
+    return err == 0 ? sector[slot->index].size : UINT32_MAX;
+}
+#endif
+
+#ifdef CONFIG_TESTS
+uint32_t fat32_test_chain_length(const struct vfs_file *file)
+{
+    kmutex_lock(&fat32_lock);
+    uint32_t n = 0;
+    for (uint32_t c = node_cluster(file->node); cluster_valid(c); c = get_next_cluster(c)) {
+        n++;
+    }
+    kmutex_unlock(&fat32_lock);
+    return n;
+}
+#endif
 
 struct lookup_ctx {
     const char *filename;
@@ -2527,41 +2608,13 @@ static int fat32_truncate(struct vfs_vnode *node, vfs_off_t length)
      * chain, never the reverse.
      */
     uint32_t start_cluster = node_cluster(node);
-    uint32_t new_tail = 0; // cluster to cap with an end-of-chain marker
-    uint32_t doomed = 0;   // first cluster of the chain to release
+    uint32_t new_tail; // cluster to cap with an end-of-chain marker
+    uint32_t doomed;   // first cluster of the chain to release
 
     void *old_internal = node->internal_info;
     vfs_off_t old_size = node->file_size;
 
-    // The start cluster stays even at length 0: it is the file's identity.
-    if (length == 0) {
-        if (cluster_valid(start_cluster)) {
-            new_tail = start_cluster;
-            uint32_t next = get_next_cluster(start_cluster);
-            if (cluster_valid(next)) {
-                doomed = next;
-            }
-        }
-    } else {
-        uint32_t bytes_per_cluster = current_fs.sectors_per_cluster * 512;
-        uint32_t cluster_index = (uint32_t)((length - 1) / bytes_per_cluster);
-        uint32_t last_keep = start_cluster;
-
-        for (uint32_t i = 0; i < cluster_index; i++) {
-            if (!cluster_valid(last_keep)) {
-                break;
-            }
-            last_keep = get_next_cluster(last_keep);
-        }
-
-        if (cluster_valid(last_keep)) {
-            new_tail = last_keep;
-            uint32_t next = get_next_cluster(last_keep);
-            if (cluster_valid(next)) {
-                doomed = next;
-            }
-        }
-    }
+    chain_cut_point(start_cluster, length, &new_tail, &doomed);
 
     node->file_size = length;
 
@@ -2606,6 +2659,14 @@ static int fat32_op_truncate(struct vfs_vnode *node, vfs_off_t length)
     return r;
 }
 
+static int fat32_op_fsync(struct vfs_vnode *node)
+{
+    kmutex_lock(&fat32_lock);
+    int r = node_data(node)->entry_behind ? fat32_update_dir_entry(node) : 0;
+    kmutex_unlock(&fat32_lock);
+    return r;
+}
+
 static void fat32_op_release(struct vfs_vnode *node)
 {
     kmutex_lock(&fat32_lock);
@@ -2624,6 +2685,7 @@ static struct vfs_vnode_ops fat32_vnode_ops = {
     .lookup = fat32_op_lookup,
     .readdir = fat32_op_readdir,
     .write_page = fat32_op_write_page,
+    .fsync = fat32_op_fsync,
     .mkdir = fat32_op_mkdir,
     .create = fat32_op_create,
     .rmdir = fat32_op_rmdir,

@@ -468,6 +468,28 @@ static unsigned long slab_used_uncached(void)
 }
 
 // Every vnode and name a change to the tree makes is given back.
+// Paths whose last component is empty never reach a filesystem as a name.
+static void test_empty_names(void)
+{
+    struct stat st;
+    int before = times_listed("/", "");
+    TEST_ASSERT_EQ("empty: mkdir /", vfs_mkdir("/"), -EEXIST);
+    TEST_ASSERT_EQ("empty: mkdir //", vfs_mkdir("//"), -EEXIST);
+    TEST_ASSERT_EQ("empty: mkdir nothing", vfs_mkdir(""), -ENOENT);
+    TEST_ASSERT_EQ("empty: open nothing", vfs_open("", O_RDONLY), -ENOENT);
+    TEST_ASSERT_EQ("empty: create nothing", vfs_open("", O_RDWR | O_CREAT), -ENOENT);
+    TEST_ASSERT_EQ("empty: stat nothing", vfs_stat("", &st), -ENOENT);
+    TEST_ASSERT_EQ("empty: chdir nothing", vfs_chdir(""), -ENOENT);
+    vfs_mkdir("/tempty");
+    TEST_ASSERT_EQ("empty: rename to nothing", vfs_rename("/tempty", ""), -ENOENT);
+    TEST_ASSERT_EQ("empty: rename to /", vfs_rename("/tempty", "/"), -EINVAL);
+    TEST_ASSERT_EQ("empty: doubled slashes still work", vfs_mkdir("//tempty//in"), 0);
+    TEST_ASSERT_EQ("empty: clean up inside", vfs_rmdir("/tempty/in"), 0);
+    TEST_ASSERT_EQ("empty: clean up", vfs_rmdir("/tempty"), 0);
+    TEST_ASSERT_EQ("empty: no nameless entry was made", vfs_stat("/_~1", &st), -ENOENT);
+    TEST_ASSERT_EQ("empty: none is listed", times_listed("/", ""), before);
+}
+
 static void test_vnode_leaks(void)
 {
     unsigned long before = slab_used_uncached();
@@ -972,6 +994,7 @@ void test_vfs(void)
     test_vnode_identity();
     test_mounts();
     test_lookup_races();
+    test_empty_names();
     test_vnode_leaks();
 
     TEST_SUITE_END("VFS");

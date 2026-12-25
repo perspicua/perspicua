@@ -15,6 +15,7 @@
 #include "stdlib.h"
 #include "string.h"
 #include "syscall.h"
+#include "term.h"
 #include "wait.h"
 
 #define MAX_HISTORY 32
@@ -26,6 +27,10 @@
 #define CSI_MAX       16 // longest escape sequence read whole
 #define ESC_WAIT_MS   50 // a lone Esc waits this long for the rest of a sequence
 
+#define SIZE_WAIT_MS 300 // a terminal over a network bridge answers in tens of ms
+#define SIZE_QUERY   "\0337\033[999;999H\033[6n\0338"
+#define ASK_CELLS    40 // no terminal is narrower, so a shorter line cannot have wrapped
+
 static char *history[MAX_HISTORY];
 static int history_count = 0;
 static int history_index = -1;
@@ -34,8 +39,20 @@ static int history_index = -1;
 static struct {
     char buffer[CMD_MAX_LEN];
     int displayed;
-    int lines;
+    int lines; // rows from the line it was listed under to the prompt after it
 } last_completion;
+
+// Screen cells from the start of the prompt to the cursor, which is always at the line's end.
+static int shown;
+static int prompt_cells;
+
+static int cols = TERM_COLS;
+static bool cols_asked;  // for the line being edited
+static bool cols_silent; // the terminal never answered, so it is not asked again
+
+// Bytes read while waiting for the size: they are keys, still to be handled.
+static unsigned char typed[512];
+static int typed_len;
 
 void add_to_history(const char *line)
 {
@@ -54,20 +71,92 @@ void add_to_history(const char *line)
     }
 }
 
-void clear_completion_matches(void)
+static int take_typed(unsigned char *b)
+{
+    if (typed_len == 0) {
+        return 0;
+    }
+    *b = typed[0];
+    memmove(typed, typed + 1, (size_t)--typed_len);
+    return 1;
+}
+
+static void ask_columns(void)
+{
+    printf(SIZE_QUERY);
+    fflush(stdout);
+    int flags = fcntl(0, F_GETFL, 0);
+    fcntl(0, F_SETFL, flags | O_NONBLOCK);
+    bool answered = false;
+    int waited = 0;
+    while (waited < SIZE_WAIT_MS && !answered && typed_len < (int)sizeof(typed)) {
+        if (read(0, &typed[typed_len], 1) != 1) {
+            usleep(5000);
+            waited += 5;
+            continue;
+        }
+        typed_len++;
+        for (int p = 0; p < typed_len; p++) {
+            int rows;
+            int used = term_parse_size(typed + p, typed_len - p, &rows, &cols);
+            if (used > 0) {
+                typed_len -= used;
+                memmove(typed + p, typed + p + used, (size_t)(typed_len - p));
+                answered = true;
+                break;
+            }
+        }
+    }
+    fcntl(0, F_SETFL, flags);
+    cols_silent = waited >= SIZE_WAIT_MS && !answered;
+}
+
+// The terminal's width, asked once a line has to be redrawn that is long enough to have wrapped.
+static int columns(void)
+{
+    if (shown >= ASK_CELLS && !cols_asked && !cols_silent) {
+        cols_asked = true;
+        ask_columns();
+    }
+    return cols;
+}
+
+// Leaves the cursor on row shown / columns(). After a row's last cell some terminals wrap at
+// once and some at the next character, so one is printed and returned from.
+static void settle_cursor(void)
+{
+    if (shown > 0 && shown % columns() == 0) {
+        printf(" \r");
+    }
+}
+
+// Erases the prompt and line, however many rows they fill, and leaves the cursor where they began.
+static void erase_line(void)
+{
+    settle_cursor();
+    if (shown / columns() > 0) {
+        printf("\033[%dA", shown / columns());
+    }
+    printf("\r\033[0J");
+    shown = 0;
+}
+
+static void clear_completion_matches(void)
 {
     if (last_completion.lines > 0) {
-        printf("\r\033[%dA\033[0J", last_completion.lines + 1);
+        erase_line();
+        printf("\033[%dA\033[0J", last_completion.lines);
         last_completion.lines = 0;
         last_completion.displayed = 0;
     }
 }
 
-void redraw_line(const char *cmd)
+static void redraw_line(const char *cmd)
 {
-    printf("\r\033[2K");
+    erase_line();
     print_prompt();
     printf("%s", cmd);
+    shown = prompt_cells + (int)strlen(cmd);
 }
 
 // The byte after an ESC, if one comes within ESC_WAIT_MS; -1 when the Esc key stood alone.
@@ -78,7 +167,7 @@ static int read_after_esc(void)
     int got = -1;
     for (int waited = 0; waited < ESC_WAIT_MS; waited += 5) {
         unsigned char b;
-        int r = read(0, &b, 1);
+        int r = take_typed(&b) ? 1 : read(0, &b, 1);
         if (r == 1) {
             got = b;
             break;
@@ -92,6 +181,24 @@ static int read_after_esc(void)
     return got;
 }
 
+// The next byte typed; 0 at the end of input. The flags on stdin are shared with every program
+// that has the terminal, so one of them can leave it non-blocking at any time.
+static int read_byte(char *c)
+{
+    if (take_typed((unsigned char *)c)) {
+        return 1;
+    }
+    int r;
+    while ((r = read(0, c, 1)) < 0) {
+        if (errno == EAGAIN) {
+            fcntl(0, F_SETFL, fcntl(0, F_GETFL, 0) & ~O_NONBLOCK);
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    return r;
+}
+
 int read_key(void)
 {
     // A byte read after ESC that began no sequence: it is the next key.
@@ -102,9 +209,7 @@ int read_key(void)
         held = -1;
         return (unsigned char)c;
     }
-    int r;
-    while ((r = read(0, &c, 1)) < 0 && errno == EINTR) {}
-    if (r <= 0) {
+    if (read_byte(&c) <= 0) {
         return KEY_EOF;
     }
 
@@ -118,14 +223,20 @@ int read_key(void)
             held = intro;
             return 27;
         }
-        // Read whole, so an unused sequence (a late size report) leaves no bytes as typed text.
+        // Read whole, so an unused sequence leaves no bytes as typed text.
+        unsigned char seq[CSI_MAX + 3] = {27, (unsigned char)intro};
         int n = 0;
         do {
-            if (read(0, &final, 1) <= 0) {
+            if (read_byte(&final) <= 0) {
                 return 27;
             }
+            seq[2 + n] = (unsigned char) final;
         } while (intro == '[' && final >= 0x20 && final <= 0x3f && ++n < CSI_MAX);
 
+        int rows;
+        if (term_parse_size(seq, n + 3, &rows, &cols) > 0) {
+            cols_silent = false; // it came late, but the terminal does answer
+        }
         if (final == 'A') {
             return KEY_UP;
         }
@@ -562,20 +673,19 @@ int do_completions(char *cmd_buffer, int *cmd_len, int cursor_pos)
                 (last_completion.displayed && strcmp(cmd_buffer, last_completion.buffer) == 0);
 
             if (!already_displayed) {
+                settle_cursor();
+                int lines = shown / columns() + 1;
                 printf("\n");
                 for (int i = 0; i < match_count; i++) {
                     printf("%s\n", matches[i]);
+                    lines += ((int)strlen(matches[i]) - 1) / cols + 1;
                 }
-                fflush(stdout);
+                shown = 0; // the caller redraws the line below them
 
                 strncpy(last_completion.buffer, cmd_buffer, CMD_MAX_LEN - 1);
                 last_completion.buffer[CMD_MAX_LEN - 1] = '\0';
                 last_completion.displayed = 1;
-                last_completion.lines = match_count;
-
-                print_prompt();
-                printf("%s", cmd_buffer);
-                fflush(stdout);
+                last_completion.lines = lines;
             }
         }
     }
@@ -593,11 +703,10 @@ cleanup:
 void print_prompt(void)
 {
     char cwd[256];
-    if (getcwd(cwd, sizeof(cwd)) != NULL) {
-        printf("perspicua:%s$ ", cwd);
-    } else {
-        printf("perspicua:$ ");
+    if (getcwd(cwd, sizeof(cwd)) == NULL) {
+        cwd[0] = '\0';
     }
+    prompt_cells = printf("perspicua:%s$ ", cwd);
 }
 
 // One whole edited line, with history, backspace, completion and echo; returns its length.
@@ -610,12 +719,9 @@ int sh_read_line(char *buf, size_t size)
     last_completion.displayed = 0;
     last_completion.lines = 0;
     last_completion.buffer[0] = '\0';
+    shown = prompt_cells;
+    cols_asked = false;
 
-    // A program that died with stdin non-blocking would leave read_key spinning.
-    int flags = fcntl(0, F_GETFL, 0);
-    if (flags >= 0 && (flags & O_NONBLOCK)) {
-        fcntl(0, F_SETFL, flags & ~O_NONBLOCK);
-    }
     // A full-screen program killed outright leaves the cursor hidden and line wrap off.
     printf("\033[?25h\033[?7h");
 
@@ -633,20 +739,22 @@ int sh_read_line(char *buf, size_t size)
 
         if (key == '\n' || key == '\r') {
             buf[len] = '\0';
+            if (last_completion.lines > 0) {
+                clear_completion_matches();
+                redraw_line(buf);
+            }
             printf("\n");
-            clear_completion_matches();
             return len;
         } else if (key == KEY_BACKSPACE || key == '\b') {
             if (len > 0) {
-                if (last_completion.displayed) {
+                len--;
+                buf[len] = '\0';
+                if (last_completion.displayed || shown % columns() == 0) {
                     clear_completion_matches();
-                    len--;
-                    buf[len] = '\0';
                     redraw_line(buf);
                 } else {
-                    len--;
-                    buf[len] = '\0';
                     printf("\b \b");
+                    shown--;
                 }
                 last_completion.displayed = 0;
             }
@@ -656,24 +764,22 @@ int sh_read_line(char *buf, size_t size)
                 history_index++;
                 strcpy(buf, history[history_count - 1 - history_index]);
                 len = strlen(buf);
-                redraw_line(buf);
-                last_completion.displayed = 0;
             }
+            redraw_line(buf);
+            last_completion.displayed = 0;
         } else if (key == KEY_DOWN) {
             clear_completion_matches();
             if (history_index > 0) {
                 history_index--;
                 strcpy(buf, history[history_count - 1 - history_index]);
                 len = strlen(buf);
-                redraw_line(buf);
-                last_completion.displayed = 0;
             } else if (history_index == 0) {
                 history_index = -1;
                 buf[0] = '\0';
                 len = 0;
-                redraw_line(buf);
-                last_completion.displayed = 0;
             }
+            redraw_line(buf);
+            last_completion.displayed = 0;
         } else if (key == KEY_TAB) {
             buf[len] = '\0'; // Ensure null-terminated before completion
             do_completions(buf, &len, len);
@@ -689,6 +795,7 @@ int sh_read_line(char *buf, size_t size)
                     buf[len++] = (char)key;
                     buf[len] = '\0'; // Keep null-terminated
                     printf("%c", (char)key);
+                    shown++;
                 }
                 last_completion.displayed = 0;
             }

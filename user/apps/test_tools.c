@@ -109,6 +109,8 @@ static void test_head_tail(void)
     check("a tool that leaves its input unread",
           outputs(flood, "", (char *[]){"head", "-n0", NULL}));
     check("tail -n 2", outputs(fifteen, "14\n15\n", (char *[]){"tail", "-n", "2", NULL}));
+    check("head -2", outputs(fifteen, "1\n2\n", (char *[]){"head", "-2", NULL}));
+    check("tail -2", outputs(fifteen, "14\n15\n", (char *[]){"tail", "-2", NULL}));
     check("tail keeps a missing final newline missing",
           outputs("a\nb", "b", (char *[]){"tail", "-n", "1", NULL}));
     check("tail of a short input is all of it",
@@ -505,6 +507,25 @@ static void test_cp_mv(void)
 
     check("cp d a refused", status_of((char *[]){"cp", FS "/d", FS "/a", NULL}) == 1);
     check("cp d a keeps a", holds(FS "/a", "hello\n"));
+
+    // An option a tool does not know stops it before it touches anything; -- ends them.
+    write_text(FS "/keep", "k\n");
+    check("rm -i refused", status_of((char *[]){"rm", "-i", FS "/keep", NULL}) == 1);
+    check("rm -i keeps the file", holds(FS "/keep", "k\n"));
+    check("rm -- file", status_of((char *[]){"rm", "--", FS "/keep", NULL}) == 0);
+    check("rm -- removed it", size_of(FS "/keep") < 0);
+    check("ls -h refused", status_of((char *[]){"ls", "-h", FS, NULL}) == 1);
+    check("mkdir -v refused", status_of((char *[]){"mkdir", "-v", FS "/v", NULL}) == 1);
+    check("mkdir -v made nothing", size_of(FS "/v") < 0);
+    check("touch -x refused", status_of((char *[]){"touch", "-x", FS "/v", NULL}) == 1);
+    check("touch -x made nothing", size_of(FS "/v") < 0);
+
+    // A directory is not an empty file, on the card or in /proc.
+    static const char *const readers[] = {"cat", "wc", "head", "tail", "sort", "hd"};
+    for (size_t i = 0; i < sizeof(readers) / sizeof(readers[0]); i++) {
+        check(readers[i], status_of((char *[]){(char *)readers[i], FS "/d", NULL}) == 1);
+        check(readers[i], status_of((char *[]){(char *)readers[i], "/proc", NULL}) == 1);
+    }
 
     // Several sources need a directory last; without one, nothing is touched.
     write_text(FS "/m", "one\n");

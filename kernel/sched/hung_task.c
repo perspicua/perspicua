@@ -3,8 +3,8 @@
  *
  * A task is stuck once it has spent the threshold in an uninterruptible wait with no
  * timeout (see wq_uninterruptible_begin); a core is stalled once its tick count has not
- * moved for as long. The detector cannot see a stall of its own core: the hardware
- * watchdog it pets covers that.
+ * moved for as long. The hardware watchdog is petted only while no core is stalled, and so
+ * also covers a stall of the detector's own core.
  */
 
 #include "sched/hung_task.h"
@@ -30,8 +30,7 @@
 // a line each but only the first few backtraces.
 #define HUNG_TASK_BACKTRACES_PER_CHECK 2
 
-// The detector pets the watchdog on every check, so only a detector that stopped running
-// for this long, with its core, resets the board.
+// How long the watchdog goes without a pet, which every pass gives it, before it resets the board.
 #define HUNG_TASK_WATCHDOG_TIMEOUT_S 10
 
 static unsigned long hung_threshold_ms = HUNG_TASK_THRESHOLD_MS;
@@ -196,12 +195,30 @@ unsigned long hung_task_reports(void)
     return count;
 }
 
+static int any_core_stalled(void)
+{
+    int stalled = 0;
+    unsigned long flags = spin_lock_irqsave(&hung_check_lock);
+    for (int cpu = 0; cpu < CPU_MAX_CORES; cpu++) {
+        stalled |= sched_core_online(cpu) && core_stall_reported[cpu];
+    }
+    spin_unlock_irqrestore(&hung_check_lock, flags);
+    return stalled;
+}
+
+void hung_task_pass(void)
+{
+    hung_task_check(timer_get_system_time());
+    if (!any_core_stalled()) {
+        watchdog_pet();
+    }
+}
+
 static int hung_task_thread(void *arg)
 {
     (void)arg;
     while (!kthread_should_stop()) {
-        hung_task_check(timer_get_system_time());
-        watchdog_pet();
+        hung_task_pass();
         kthread_sleep_ms(HUNG_TASK_CHECK_MS);
     }
     return 0;

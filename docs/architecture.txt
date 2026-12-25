@@ -164,10 +164,10 @@ Scheduling and processes
   The hung-task detector (sched/hung_task.h) is a kernel thread that wakes once
   a second. It reports a task that has spent 10 s in an uninterruptible wait
   with no timeout, with its backtrace, and a core whose tick count stopped
-  moving. Every check pets the hardware watchdog, so if the detector itself
-  stops for 10 s the board resets. It starts after the boot-time test suites:
-  its task stays on the heap, and the heap suite's placement checks depend on
-  the layout boot leaves.
+  moving. A check that finds every core ticking pets the hardware watchdog, so
+  the board resets about 20 s after a core stalls, or 10 s after the detector
+  itself does. It starts after the boot-time test suites: its task stays on the
+  heap, and the heap suite's placement checks depend on the layout boot leaves.
   A task that becomes runnable kicks an idle core with an IPI, so it runs at
   once rather than at that core's next tick; a busy core is left its slice. The
   IPIs are named in core/ipi.h, which also has smp_call, to run a function on
@@ -226,9 +226,10 @@ Drivers and interrupts
   The BCM2711 PM block's watchdog (driver/watchdog.h) is armed only when the
   boot command line (cmdline.txt, or QEMU's -append) contains watchdog=on.
   Before a deliberate reset the kernel writes why into a record at physical
-  0x7f000 (core/reboot.h), and the next boot prints it. With watchdog=on and
-  CONFIG_KDB_ON_PANIC off, a panic resets through the watchdog instead of
-  halting; without watchdog=on it halts, so a panic that recurs on every boot
+  0x7f000 (core/reboot.h), and the next boot prints it. With watchdog=on a
+  panic resets through the watchdog: at once with CONFIG_KDB_ON_PANIC off, and
+  with it on after 10 s without a key press, which opens KDB instead. Without
+  watchdog=on it halts or waits in KDB, so a panic that recurs on every boot
   stays on screen instead of resetting forever.
 
 The user/kernel boundary

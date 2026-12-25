@@ -7,13 +7,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "stdio.h"
 #include "string.h"
 
 #include "arch/cpu.h"
 #include "arch/irq.h"
 
+#include "core/klog.h"
 #include "core/mutex.h"
 #include "core/timer.h"
+#include "driver/watchdog.h"
 #include "sched/hung_task.h"
 #include "sched/kthread.h"
 #include "sched/process.h"
@@ -34,6 +37,21 @@ static void check_until_reported(unsigned long before, unsigned long limit_ms)
         }
         sched_sleep_ms(50);
     }
+}
+
+// How many log lines written since pos contain both texts.
+static int logged(uint64_t pos, const char *a, const char *b)
+{
+    static char line[KLOG_LINE_MAX + 1];
+    static char payload[KLOG_PAYLOAD_MAX];
+    struct klog_record rec;
+    uint64_t next;
+    int found = 0;
+    for (; klog_read(&pos, &next, &rec, payload, sizeof(payload)); pos = next) {
+        line[klog_format(&rec, payload, line)] = '\0';
+        found += strstr(line, a) && strstr(line, b);
+    }
+    return found;
 }
 
 static struct kmutex held_mutex = KMUTEX_INIT;
@@ -141,8 +159,13 @@ void test_hung_task(void)
         TEST_ASSERT("hung: a mutex wait is marked uninterruptible",
                     waiter_task && waiter_task->uninterruptible_since != 0);
 
+        uint64_t mark = klog_seek(~0UL);
         unsigned long before = hung_task_reports();
         check_until_reported(before, 10 * TEST_THRESHOLD_MS);
+        char who[32];
+        snprintf(who, sizeof(who), "kernel task %lu ", waiter_task ? waiter_task->id : 0);
+        TEST_ASSERT_EQ("hung: the log names it once", logged(mark, who, "uninterruptible wait"), 1);
+        TEST_ASSERT("hung: with a backtrace", logged(mark, "wait_on_mutex", "+0x") > 0);
         TEST_ASSERT("hung: a task stuck on a mutex is reported", hung_task_reports() > before);
         TEST_ASSERT("hung: the stuck task is the one marked reported",
                     waiter_task && waiter_task->hung_reported);
@@ -179,9 +202,17 @@ void test_hung_task(void)
             TEST_SKIP("hung: no second core to stall", 1);
         } else {
             WAIT_UNTIL(stall_started);
+            uint64_t mark = klog_seek(~0UL);
             unsigned long before = hung_task_reports();
             check_until_reported(before, 3 * TEST_THRESHOLD_MS);
+            char who[32];
+            snprintf(who, sizeof(who), "cpu%d ", other);
+            TEST_ASSERT_EQ("hung: the log names the core", logged(mark, who, "no timer tick"), 1);
             TEST_ASSERT("hung: a core without ticks is reported", hung_task_reports() > before);
+            unsigned long pets = watchdog_test_pets();
+            hung_task_pass();
+            TEST_ASSERT_EQ("hung: a stalled core keeps the watchdog from being petted",
+                           watchdog_test_pets(), pets);
         }
         // Restored before the join and before the suite ends: the detector thread starts
         // after the boot-time suites and must not inherit the lowered threshold.
@@ -189,6 +220,14 @@ void test_hung_task(void)
         if (k) {
             kthread_join(k);
         }
+
+        // One pass may still see the old silence, before the core's next tick.
+        unsigned long pets = watchdog_test_pets();
+        for (int i = 0; i < 20 && watchdog_test_pets() == pets; i++) {
+            sched_sleep_ms(50);
+            hung_task_pass();
+        }
+        TEST_ASSERT("hung: with every core ticking it is petted", watchdog_test_pets() > pets);
     }
 
     // A report names a process only through its own task, not a pid slot reused since.

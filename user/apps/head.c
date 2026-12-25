@@ -40,6 +40,11 @@ int main(int argc, char **argv)
             return 2;
         }
         i++;
+    } else if (i < argc && argv[i][0] == '-' && argv[i][1] >= '0' && argv[i][1] <= '9') {
+        lines = atol(argv[i++] + 1); // -5 for -n 5
+    } else if (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
+        fprintf(stderr, "head: invalid option '%s'\nusage: head [-n LINES] [FILE...]\n", argv[i]);
+        return 2;
     }
 
     if (i == argc) {

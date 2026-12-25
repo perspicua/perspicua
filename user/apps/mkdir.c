@@ -38,6 +38,12 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "-p") == 0) {
             parents = 1;
             start++;
+        } else if (strcmp(argv[i], "--") == 0) {
+            start++;
+            break;
+        } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
+            fprintf(stderr, "mkdir: invalid option '%s'\nusage: mkdir [-p] DIR...\n", argv[i]);
+            return 1;
         } else {
             break;
         }

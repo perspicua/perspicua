@@ -131,6 +131,8 @@ typedef struct {
 // Blocks per command: under the 16-bit count register, and short enough to finish inside one timeout.
 #define SD_MAX_BLOCKS 128
 
+#define SD_TRIES 3
+
 static sdhci_regs_t *regs = NULL;
 
 static void sd_reg_set(volatile uint32_t *reg, uint32_t bits)
@@ -463,11 +465,41 @@ static int sd_transfer(size_t block, size_t count, uint32_t *in, const uint32_t 
     return res;
 }
 
+#ifdef CONFIG_TESTS
+static int sd_faults;
+
+void sd_test_fail_next(int transfers)
+{
+    __atomic_store_n(&sd_faults, transfers, __ATOMIC_RELEASE);
+}
+#endif
+
+// sd_transfer, tried again after an error: one glitch on the bus is not a failed request.
+static int sd_transfer_retry(size_t block, size_t count, uint32_t *in, const uint32_t *out)
+{
+    int res = 0;
+    for (int tries = 1; tries <= SD_TRIES; tries++) {
+        res = sd_transfer(block, count, in, out);
+#ifdef CONFIG_TESTS
+        if (__atomic_load_n(&sd_faults, __ATOMIC_ACQUIRE) > 0) {
+            __atomic_fetch_sub(&sd_faults, 1, __ATOMIC_ACQ_REL);
+            res = -EIO;
+        }
+#endif
+        if (res == 0) {
+            return 0;
+        }
+        pr_warn("sd: %s of %lu blocks at %lu failed (%d), try %d of %d\n", in ? "read" : "write",
+                count, block, res, tries, SD_TRIES);
+    }
+    return res;
+}
+
 static int sd_read_locked(uint32_t *buf, size_t start_block, size_t num_blocks)
 {
     for (size_t done = 0; done < num_blocks;) {
         size_t n = num_blocks - done < SD_MAX_BLOCKS ? num_blocks - done : SD_MAX_BLOCKS;
-        int res = sd_transfer(start_block + done, n, buf + done * 128, NULL);
+        int res = sd_transfer_retry(start_block + done, n, buf + done * 128, NULL);
         if (res != 0) {
             pr_err("sd: read of %lu blocks at %lu failed (%d)\n", n, start_block + done, res);
             return res;
@@ -481,7 +513,7 @@ static int sd_write_locked(const uint32_t *buf, size_t start_block, size_t num_b
 {
     for (size_t done = 0; done < num_blocks;) {
         size_t n = num_blocks - done < SD_MAX_BLOCKS ? num_blocks - done : SD_MAX_BLOCKS;
-        int res = sd_transfer(start_block + done, n, NULL, buf + done * 128);
+        int res = sd_transfer_retry(start_block + done, n, NULL, buf + done * 128);
         if (res != 0) {
             pr_err("sd: write of %lu blocks at %lu failed (%d)\n", n, start_block + done, res);
             return res;
@@ -491,11 +523,12 @@ static int sd_write_locked(const uint32_t *buf, size_t start_block, size_t num_b
     return 0;
 }
 
-// Block 0 carries the 0x55AA signature whether it holds an MBR or a FAT boot sector.
+// Block 0 carries the 0x55AA signature whether it holds an MBR or a FAT boot sector. One try:
+// a bus that needs a second is not one to choose.
 static int sd_read_test(void)
 {
     static uint32_t sector[128];
-    if (sd_read_locked(sector, 0, 1) != 0) {
+    if (sd_transfer(0, 1, sector, NULL) != 0) {
         return -EIO;
     }
     const uint8_t *bytes = (const uint8_t *)sector;

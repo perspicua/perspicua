@@ -59,17 +59,17 @@ KERNEL_SUITES=(
     "Timer:21"
     "Kernel Log:38"
     "Reboot:8"
-    "SD Driver:43"
+    "SD Driver:48"
     "Page Cache:32"
     "Block Requests:31"
     "Mailbox:4"
     "MMU Dynamic Mapping:46"
     "MMU Per-Process Page Tables:86"
-    "VFS:188"
-    "FAT32:212"
+    "VFS:202"
+    "FAT32:225"
     "FAT32 Corrupt Media:15"
     "Pipe:45"
-    "Procfs:33"
+    "Procfs:36"
     "Devices:47"
     "Mutex:27"
     "Semaphore:34"
@@ -91,7 +91,7 @@ KERNEL_SUITES=(
     "TTY:16"
     "Kernel Timers:23"
     "Kernel Threads:17"
-    "Hung Task:11"
+    "Hung Task:14"
     "IPI:22"
     "Signals:54"
 )
@@ -280,6 +280,14 @@ if [ "$suites_finished" -eq 1 ]; then
     else
         job_control_failures+=("Ctrl-Z did not stop a foreground pipeline")
     fi
+
+    # A full-screen program started with & waits its turn: keys still go to this same shell.
+    printf 'export KEPT=yes; ptop &\n' >&3
+    sleep 1
+    printf '\033[C' >&3
+    sleep 0.3
+    printf 'echo JC-BGTUI-$KEPT\n' >&3
+    wait_briefly '^JC-BGTUI-yes$' 10 || job_control_failures+=("ptop & took the keyboard from the shell")
 fi
 
 if [ "$suites_finished" -eq 1 ]; then

@@ -247,12 +247,20 @@ int main(int argc, char **argv)
 
     // Very simple flag parsing
     for (int i = 1; i < argc; i++) {
-        if (argv[i][0] == '-') {
+        if (strcmp(argv[i], "--") == 0) {
+            start_idx++;
+            break;
+        }
+        if (argv[i][0] == '-' && argv[i][1] != '\0') {
             for (int j = 1; argv[i][j] != '\0'; j++) {
                 if (argv[i][j] == 'l') {
                     long_format = 1;
                 } else if (argv[i][j] == 'a') {
                     show_all = 1;
+                } else {
+                    fprintf(stderr, "ls: invalid option -- '%c'\nusage: ls [-la] [PATH...]\n",
+                            argv[i][j]);
+                    return 1;
                 }
             }
             start_idx++;

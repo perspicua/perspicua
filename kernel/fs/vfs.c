@@ -806,6 +806,11 @@ static struct vfs_vnode *walk_step(struct vfs_vnode *dir, const char *name, int 
  */
 struct vfs_vnode *vfs_resolve_path(const char *path, struct vfs_vnode *cwd, int *error)
 {
+    if (path[0] == '\0') {
+        *error = -ENOENT;
+        return NULL;
+    }
+
     struct vfs_vnode *curr = cwd;
     if (path[0] == '/' || !cwd) {
         unsigned long flags = spin_lock_irqsave(&vfs_lock);
@@ -845,6 +850,11 @@ struct vfs_vnode *vfs_resolve_path(const char *path, struct vfs_vnode *cwd, int 
 static int make_name(struct vfs_vnode *parent, const char *name,
                      int (*make)(struct vfs_vnode *parent, const char *name))
 {
+    // Only "/" splits into a parent and no name.
+    if (name[0] == '\0') {
+        return -EEXIST;
+    }
+
     int err;
     struct vfs_vnode *there = walk_step(parent, name, &err);
     if (there) {
@@ -965,6 +975,12 @@ struct vfs_file *vfs_open_file(const char *path, int flags, uint32_t pid, int *e
             *err = error;
             return NULL;
         }
+    }
+
+    if (node->type == VFS_VNODE_TYPE_DIR && (flags & O_ACCMODE) != O_RDONLY) {
+        vfs_vnode_put(node);
+        *err = -EISDIR;
+        return NULL;
     }
 
     if ((flags & O_TRUNC) && node->type == VFS_VNODE_TYPE_REGULAR
@@ -1123,6 +1139,9 @@ static int read_at(struct vfs_file *f, void *buffer, size_t count, vfs_off_t *po
     int mode = f->flags & O_ACCMODE;
     if (mode != O_RDONLY && mode != O_RDWR) {
         return -EBADF;
+    }
+    if (f->node->type == VFS_VNODE_TYPE_DIR) {
+        return -EISDIR;
     }
     const struct vfs_vnode_ops *ops = f->node->ops;
     if (!ops->read) {
@@ -1525,6 +1544,10 @@ int vfs_getcwd(char *buf, size_t size)
 
 int vfs_mkdir(const char *path)
 {
+    if (path[0] == '\0') {
+        return -ENOENT;
+    }
+
     char kpath[VFS_MAX_PATH_LEN];
     strncpy(kpath, path, VFS_MAX_PATH_LEN);
     kpath[VFS_MAX_PATH_LEN - 1] = '\0';
@@ -1647,7 +1670,7 @@ static int rename_in(struct vfs_vnode *old_parent, const char *name_old,
         return -EXDEV;
     }
     if (strcmp(name_old, ".") == 0 || strcmp(name_old, "..") == 0 || strcmp(name_new, ".") == 0
-        || strcmp(name_new, "..") == 0) {
+        || strcmp(name_new, "..") == 0 || name_old[0] == '\0' || name_new[0] == '\0') {
         return -EINVAL;
     }
 
@@ -1692,6 +1715,10 @@ static int rename_in(struct vfs_vnode *old_parent, const char *name_old,
 
 int vfs_rename(const char *oldpath, const char *newpath)
 {
+    if (oldpath[0] == '\0' || newpath[0] == '\0') {
+        return -ENOENT;
+    }
+
     char kold[VFS_MAX_PATH_LEN];
     strncpy(kold, oldpath, VFS_MAX_PATH_LEN);
     kold[VFS_MAX_PATH_LEN - 1] = '\0';
@@ -1737,6 +1764,9 @@ int vfs_fsync(int fd)
     }
 
     int result = pagecache_writeback(f->node);
+    if (result >= 0 && f->node->ops && f->node->ops->fsync) {
+        result = f->node->ops->fsync(f->node);
+    }
 
     vfs_file_put(f);
     return result >= 0 ? 0 : result;

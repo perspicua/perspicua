@@ -24,6 +24,11 @@ void watchdog_start(unsigned int timeout_s);
 // Restarts the countdown armed by watchdog_start.
 void watchdog_pet(void);
 
+#ifdef CONFIG_TESTS
+// How often watchdog_pet was called, armed or not.
+unsigned long watchdog_test_pets(void);
+#endif
+
 void watchdog_stop(void);
 
 // Resets the board at once. Halts instead when there is no watchdog to reset through.

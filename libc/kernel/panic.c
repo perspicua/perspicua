@@ -20,6 +20,7 @@
 #include "core/timer.h"
 #include "debug/backtrace.h"
 #include "debug/kdb.h"
+#include "driver/uart.h"
 #include "driver/watchdog.h"
 #include "sched/sched.h"
 
@@ -158,6 +159,26 @@ static void panic_dump_task(void)
     panic_printf("  TTBR0    : 0x%016lx\n", t->ttbr0);
 }
 
+#ifdef CONFIG_KDB_ON_PANIC
+    #define PANIC_KDB_WAIT_S 10
+
+// Whether someone at the console presses a key within PANIC_KDB_WAIT_S. The key is taken.
+static int panic_key_pressed(void)
+{
+    while (uart_rx_ready()) {
+        uart_getc();
+    }
+    uint64_t end = timer_ticks() + timer_ms_to_ticks(PANIC_KDB_WAIT_S * 1000);
+    while (timer_ticks() < end) {
+        if (uart_rx_ready()) {
+            uart_getc();
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
 void panic_full(const char *msg, const char *file, int line, unsigned long fp,
                 struct exception_trap_frame *tf)
 {
@@ -192,8 +213,15 @@ void panic_full(const char *msg, const char *file, int line, unsigned long fp,
     }
 
 #ifdef CONFIG_KDB_ON_PANIC
-    // Someone is at the console to debug: the watchdog must not cut the session short.
+    // The watchdog must not cut a session short, but with nobody there the board resets itself.
     watchdog_stop();
+    if (watchdog_enabled()) {
+        panic_printf("\n--- Press a key for KDB; resetting in %d s ---\n", PANIC_KDB_WAIT_S);
+        if (!panic_key_pressed()) {
+            panic_printf("\n--- Resetting through the watchdog ---\n\n");
+            reboot_with_reason(REBOOT_REASON_PANIC);
+        }
+    }
     panic_printf("\n--- Entering KDB (type 'continue' to halt) ---\n\n");
 
     if (tf) {

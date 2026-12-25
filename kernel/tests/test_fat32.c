@@ -107,6 +107,54 @@ static int stat_unreadable(const char *path)
     return res;
 }
 
+// Whether every byte of path is c, read from the card.
+static int all_bytes(const char *path, char c, size_t size)
+{
+    int fd = vfs_open(path, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    pagecache_invalidate(vfs_test_file_at(fd)->node);
+    int same = vfs_read(fd, big_readback, BIG_SIZE) == (int)size;
+    for (size_t i = 0; same && i < size; i++) {
+        same = big_readback[i] == (uint8_t)c;
+    }
+    vfs_close(fd);
+    return same;
+}
+
+static int fill_file(const char *path, char c, size_t size, int flags)
+{
+    memset(big_pattern, c, size);
+    int fd = vfs_open(path, O_WRONLY | O_CREAT | flags);
+    int n = fd < 0 ? fd : vfs_write(fd, big_pattern, size);
+    if (fd >= 0) {
+        vfs_close(fd);
+    }
+    return n;
+}
+
+// Appends to a file with the nth card request failing, then looks for a cluster it shares with
+// a file made after a reboot, when the search for a free one starts over.
+static int append_failing_at(unsigned long nth, unsigned long *left)
+{
+    const char *one = "/tfailone.tmp";
+    const char *two = "/tfailtwo.tmp";
+    fill_file(one, 'a', 4096, O_TRUNC);
+
+    block_test_fail_nth(nth);
+    fill_file(one, 'a', 4096, O_APPEND);
+    *left = block_test_fail_nth(0);
+
+    fat32_test_set_alloc_hint(2);
+    fill_file(two, 'b', 8192, O_TRUNC);
+    fill_file(one, 'a', 4096, O_APPEND);
+    int ok = all_bytes(two, 'b', 8192);
+    vfs_unlink(one);
+    vfs_unlink(two);
+    return ok;
+}
+
 void test_fat32(void)
 {
     TEST_SUITE_BEGIN("FAT32");
@@ -1056,6 +1104,81 @@ void test_fat32(void)
         TEST_ASSERT_EQ("an unreadable directory", stat_unreadable("/tunread.txt"), -EIO);
         TEST_ASSERT_EQ("the file is there once it reads", vfs_stat("/tunread.txt", &st), 0);
         TEST_ASSERT_EQ("clean up", vfs_unlink("/tunread.txt"), 0);
+    }
+
+    // an append that fails at any request leaves no cluster in two files
+    {
+        unsigned long left = 0;
+        int shared = 0;
+        unsigned long nth = 1;
+        for (; nth <= 200 && left == 0; nth++) {
+            shared += !append_failing_at(nth, &left);
+        }
+        TEST_ASSERT("setup: the sweep covered the whole append", nth > 10 && left != 0);
+        TEST_ASSERT_EQ("a failed append never shares a cluster with a later file", shared, 0);
+    }
+
+    // a write into part of a sector keeps the rest of it, whichever request fails
+    {
+        const char *path = "/tfailrmw.tmp";
+        int lost = 0;
+        unsigned long left = 0;
+        for (unsigned long nth = 1; nth <= 20 && left == 0; nth++) {
+            fill_file(path, 'a', 400, O_TRUNC);
+            block_test_fail_nth(nth);
+            fill_file(path, 'a', 10, 0);
+            left = block_test_fail_nth(0);
+            lost += !all_bytes(path, 'a', 400);
+        }
+        TEST_ASSERT("setup: the sweep covered the whole write", left != 0);
+        TEST_ASSERT_EQ("a failed request never zeroes the bytes around a write", lost, 0);
+        vfs_unlink(path);
+    }
+
+    // a write reports a size that did not reach the card, and fsync or close puts it there
+    {
+        const char *path = "/tfailsize.tmp";
+        int silent = 0, unsynced = 0, unclosed = 0;
+        unsigned long left = 0;
+        for (unsigned long nth = 1; nth <= 20 && left == 0; nth++) {
+            for (int sync = 0; sync < 2; sync++) {
+                fill_file(path, 'a', 400, O_TRUNC);
+                int fd = vfs_open(path, O_WRONLY | O_APPEND);
+                block_test_fail_nth(nth);
+                int n = vfs_write(fd, "a", 1);
+                left = block_test_fail_nth(0);
+                struct stat st;
+                vfs_fstat(fd, &st);
+                int synced = sync ? vfs_fsync(fd) : 0;
+                size_t size = (size_t)st.st_size;
+                if (sync) {
+                    unsynced += synced != 0 || fat32_test_entry_size(vfs_test_file_at(fd)) != size;
+                }
+                vfs_close(fd);
+                silent += left == 0 && n == 1;
+                unclosed += !all_bytes(path, 'a', size);
+            }
+        }
+        TEST_ASSERT("setup: the sweep covered the whole append", left != 0);
+        TEST_ASSERT_EQ("a write whose size did not land fails", silent, 0);
+        TEST_ASSERT_EQ("fsync writes the size", unsynced, 0);
+        TEST_ASSERT_EQ("close writes the size", unclosed, 0);
+        vfs_unlink(path);
+    }
+
+    // a write far past the end that fails gives back the clusters it had added
+    {
+        int fd = vfs_open("/tfailgap.tmp", O_RDWR | O_CREAT | O_TRUNC);
+        TEST_ASSERT_EQ("setup: one byte", vfs_write(fd, "a", 1), 1);
+        block_test_fail_nth(60);
+        int n = vfs_pwrite(fd, "b", 1, 64L * 1024);
+        TEST_ASSERT_EQ("setup: the failure landed in the gap", block_test_fail_nth(0), 0);
+        TEST_ASSERT("the write fails", n < 0);
+        TEST_ASSERT_EQ("and the file has one cluster",
+                       fat32_test_chain_length(vfs_test_file_at(fd)), 1);
+        TEST_ASSERT_EQ("the same write works", vfs_pwrite(fd, "b", 1, 64L * 1024), 1);
+        vfs_close(fd);
+        vfs_unlink("/tfailgap.tmp");
     }
 
     // two empty files have no cluster to tell them apart by
