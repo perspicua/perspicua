@@ -247,6 +247,12 @@ if [ "$suites_finished" -eq 1 ]; then
     printf 'echo JC-CTRLZ\n' >&3
     wait_briefly '^JC-CTRLZ$' 10 || job_control_failures+=("Ctrl-Z at the prompt stopped the shell")
 
+    # Ctrl-C drops the line being typed, so what follows it is a command of its own.
+    printf 'echo JC-DROPPED' >&3
+    sleep 0.3
+    printf '\003echo JC-CTRLC-$?\n' >&3
+    wait_briefly '^JC-CTRLC-130$' 10 || job_control_failures+=("Ctrl-C at the prompt kept the typed line")
+
     # A terminal's size report that lands at the prompt is read whole and dropped, not typed.
     printf '\033[24;80Recho LE-CPR\n' >&3
     wait_briefly '^LE-CPR$' 10 || job_control_failures+=("a size report at the prompt became typed text")

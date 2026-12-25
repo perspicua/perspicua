@@ -93,7 +93,9 @@ static int run_noninteractive(char *line)
 // Job-control signals are for the shell's jobs: a stopped shell leaves nobody reading the console.
 static void take_terminal(void)
 {
-    signal(SIGINT, SIG_IGN);
+    // Without SA_RESTART, so that it ends the read of a key.
+    struct sigaction intr = {.sa_handler = handle_sigint};
+    sigaction(SIGINT, &intr, NULL);
     signal(SIGQUIT, SIG_IGN);
     signal(SIGTSTP, SIG_IGN);
     signal(SIGTTOU, SIG_IGN);

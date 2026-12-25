@@ -181,15 +181,29 @@ static int read_after_esc(void)
     return got;
 }
 
-// The next byte typed; 0 at the end of input. The flags on stdin are shared with every program
-// that has the terminal, so one of them can leave it non-blocking at any time.
+static volatile int interrupted;
+
+void handle_sigint(int sig)
+{
+    (void)sig;
+    interrupted = 1;
+}
+
+// The next byte typed; 0 at the end of input or once Ctrl-C was. The flags on stdin are shared with
+// every program that has the terminal, so one of them can leave it non-blocking at any time.
 static int read_byte(char *c)
 {
+    if (interrupted) {
+        return 0;
+    }
     if (take_typed((unsigned char *)c)) {
         return 1;
     }
     int r;
     while ((r = read(0, c, 1)) < 0) {
+        if (interrupted) {
+            return 0;
+        }
         if (errno == EAGAIN) {
             fcntl(0, F_SETFL, fcntl(0, F_GETFL, 0) & ~O_NONBLOCK);
         } else if (errno != EINTR) {
@@ -204,12 +218,20 @@ int read_key(void)
     // A byte read after ESC that began no sequence: it is the next key.
     static int held = -1;
     char c;
-    if (held >= 0) {
+    if (held >= 0 && !interrupted) {
         c = (char)held;
         held = -1;
         return (unsigned char)c;
     }
-    if (read_byte(&c) <= 0) {
+    int got = read_byte(&c);
+    if (interrupted) {
+        // The terminal drops what was typed before a Ctrl-C, so a byte read with it came after.
+        interrupted = 0;
+        typed_len = 0;
+        held = got > 0 ? (unsigned char)c : -1;
+        return KEY_INTR;
+    }
+    if (got <= 0) {
         return KEY_EOF;
     }
 
@@ -745,6 +767,15 @@ int sh_read_line(char *buf, size_t size)
             }
             printf("\n");
             return len;
+        } else if (key == KEY_INTR) {
+            if (last_completion.lines > 0) {
+                clear_completion_matches();
+                redraw_line(buf);
+            }
+            printf("^C\n");
+            buf[0] = '\0';
+            g_last_status = 128 + SIGINT;
+            return 0;
         } else if (key == KEY_BACKSPACE || key == '\b') {
             if (len > 0) {
                 len--;
