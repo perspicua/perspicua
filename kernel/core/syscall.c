@@ -1410,6 +1410,11 @@ static int64_t mmap_handler(struct exception_trap_frame *tf)
         }
 
         for (size_t i = 0; i < pages_needed; i++) {
+            // Zeroing the largest mapping takes seconds.
+            if (i % 256 == 255 && signal_fatal_pending()) {
+                fail_err = -EINTR;
+                goto mmap_fail;
+            }
             void *kaddr = pmm_alloc_page();
             if (!kaddr) {
                 goto mmap_fail;

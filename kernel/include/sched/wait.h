@@ -36,6 +36,9 @@ void wq_prepare(struct wait_queue *wq, struct wait_entry *e);
 void wq_finish(struct wait_queue *wq, struct wait_entry *e);
 int wq_wake_one(struct wait_queue *wq);
 void wq_wake_all(struct wait_queue *wq);
+// The same with wq->lock held.
+int wq_wake_one_locked(struct wait_queue *wq);
+void wq_wake_all_locked(struct wait_queue *wq);
 int wq_signal_pending(void);
 
 // Deadlines are absolute system times in ms; 0 means no timeout.

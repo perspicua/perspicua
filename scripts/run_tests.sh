@@ -65,8 +65,8 @@ KERNEL_SUITES=(
     "Mailbox:4"
     "MMU Dynamic Mapping:46"
     "MMU Per-Process Page Tables:86"
-    "VFS:202"
-    "FAT32:249"
+    "VFS:206"
+    "FAT32:261"
     "FAT32 Corrupt Media:15"
     "Pipe:47"
     "Procfs:36"
@@ -109,9 +109,9 @@ LOCKDEP_MARKER="lockdep: initialized kernel lock dependency validator"
 # command's first word names the suite: it must print "<name>: all N tests passed" and exit 0.
 USER_SUITES=(
     "test_restart:20"
-    "test_tools:162"
+    "test_tools:164"
     "test_libc:461"
-    "test_syscall:248"
+    "test_syscall:251"
     "test_fcntl:13"
     "test_stop_cont:43"
     "test_sh:52"
@@ -275,6 +275,11 @@ if [ "$suites_finished" -eq 1 ]; then
     wait_briefly '^LE-abc-$' 10 || job_control_failures+=("the cursor keys did not edit the line")
     printf 'junk\025echo LE-U-\303\251\n' >&3
     wait_briefly '^LE-U-é$' 10 || job_control_failures+=("Ctrl-U or a UTF-8 letter went wrong")
+    # A line too long to hold is refused, not cut to size and run.
+    printf 'echo LE-CUT;%600s\necho LE-LONG-$?\n' ' ' >&3
+    if ! wait_briefly '^LE-LONG-2$' 10 || tr -d '\r' <"$LOG" | grep -q '^LE-CUT$'; then
+        job_control_failures+=("a line too long to hold was run cut short")
+    fi
     # Ctrl-D on an empty line leaves the inner shell and its variable.
     printf 'sh\n' >&3
     sleep 0.5
@@ -343,7 +348,6 @@ kill "$qemu_pid" 2>/dev/null
 wait "$qemu_pid" 2>/dev/null
 qemu_pid=""
 
-# The kernel keeps no FSInfo, so a wrong free-cluster summary is expected and anything else is not.
 card_report=""
 if command -v fsck.fat >/dev/null; then
     card_report="$(fsck.fat -n "$CARD" 2>&1)"
@@ -389,7 +393,7 @@ if grep -q "$PANIC_MARKER" "$LOG"; then
     status=1
 fi
 
-if printf '%s\n' "$card_report" | grep -qE 'Reclaimed|[Oo]rphan|[Cc]ross-linked|[Ll]ost'; then
+if printf '%s\n' "$card_report" | grep -qE 'Reclaimed|[Oo]rphan|[Cc]ross-linked|[Ll]ost|summary'; then
     echo "FAIL: the card image is inconsistent after the run"
     printf '%s\n' "$card_report" | sed 's/^/  /'
     status=1

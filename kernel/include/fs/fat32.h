@@ -120,7 +120,15 @@ struct fat32_fs {
 
     // Highest cluster the data area can address; anything above is corrupt.
     uint32_t max_cluster;
+
+    // The free-cluster count kept in the FSInfo sector.
+    uint32_t fsinfo_lba;    // 0 when the volume has none
+    uint32_t free_clusters; // or FAT32_FREE_UNKNOWN
+    uint32_t next_free;     // where the card says to start looking for a free cluster
+    int fsinfo_behind;      // the count changed since it was written
 };
+
+#define FAT32_FREE_UNKNOWN 0xFFFFFFFFU
 
 int fat32_init(const char *device_name);
 
@@ -160,6 +168,9 @@ int fat32_test_dotdot(struct vfs_vnode *dir, uint32_t *out);
 
 // The name an entry with no long name is shown under.
 void fat32_test_entry_name(const struct fat32_dir_entry *entry, char out[FAT32_LFN_BUF_SIZE]);
+
+// The free clusters the FSInfo sector on the card claims, and those the FAT has.
+int fat32_test_free_counts(uint32_t *recorded, uint32_t *real);
 
 // The mounted volume's cluster size in bytes.
 uint32_t fat32_test_cluster_bytes(void);

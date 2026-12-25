@@ -1228,6 +1228,24 @@ void test_fat32(void)
         vfs_unlink("/tfailgap.tmp");
     }
 
+    // an empty file holds no cluster: new, after a write that failed, and once truncated
+    {
+        int fd = vfs_open("/tnoclust.tmp", O_RDWR | O_CREAT | O_TRUNC);
+        struct vfs_file *file = vfs_test_file_at(fd);
+        TEST_ASSERT_EQ("a new file has no cluster", fat32_test_chain_length(file), 0);
+        block_test_fail_nth(60);
+        int n = vfs_pwrite(fd, "b", 1, 64L * 1024);
+        TEST_ASSERT_EQ("setup: the write failed part-way", block_test_fail_nth(0), 0);
+        TEST_ASSERT("the write fails", n < 0);
+        TEST_ASSERT_EQ("and leaves it none", fat32_test_chain_length(file), 0);
+        TEST_ASSERT_EQ("then one is written", vfs_pwrite(fd, "abc", 3, 0), 3);
+        TEST_ASSERT_EQ("which takes a cluster", fat32_test_chain_length(file), 1);
+        TEST_ASSERT_EQ("truncate it", vfs_ftruncate(fd, 0), 0);
+        TEST_ASSERT_EQ("and the cluster is given back", fat32_test_chain_length(file), 0);
+        vfs_close(fd);
+        vfs_unlink("/tnoclust.tmp");
+    }
+
     // on a card that fills up, a write lands what fits and leaves the chain that long
     {
         const uint32_t cluster = fat32_test_cluster_bytes();
@@ -1339,6 +1357,29 @@ void test_fat32(void)
         TEST_ASSERT_EQ("a failed write leaves nothing stale past the end", stale, 0);
     }
 
+    // whichever request of a rename fails, lookups agree with the card on where the file is
+    {
+        int wrong = 0, failed = 0;
+        unsigned long left = 0;
+        for (unsigned long nth = 1; nth <= 40 && left == 0; nth++) {
+            struct stat st;
+            vfs_close(vfs_open("/TRENOLD.TMP", O_WRONLY | O_CREAT));
+            vfs_stat("/TRENNEW.TMP", &st); // remembered as absent
+            block_test_fail_nth(nth);
+            failed += vfs_rename("/TRENOLD.TMP", "/TRENNEW.TMP") != 0;
+            left = block_test_fail_nth(0);
+            int old_seen = vfs_stat("/TRENOLD.TMP", &st);
+            int new_seen = vfs_stat("/TRENNEW.TMP", &st);
+            vfs_test_drop_names();
+            wrong += vfs_stat("/TRENOLD.TMP", &st) != old_seen;
+            wrong += vfs_stat("/TRENNEW.TMP", &st) != new_seen;
+            vfs_unlink("/TRENOLD.TMP");
+            vfs_unlink("/TRENNEW.TMP");
+        }
+        TEST_ASSERT("setup: the sweep covered the whole rename", left != 0 && failed > 0);
+        TEST_ASSERT_EQ("a failed rename leaves no stale name", wrong, 0);
+    }
+
     // two empty files have no cluster to tell them apart by
     {
         struct stat st;
@@ -1357,6 +1398,13 @@ void test_fat32(void)
         TEST_ASSERT_EQ("with what was written to it", st.st_size, 4);
         vfs_close(a);
         TEST_ASSERT_EQ("clean up", vfs_unlink("/tempty_b"), 0);
+    }
+
+    // after everything above, failures included, the card's free count is what its FAT says
+    {
+        uint32_t recorded = 0, real = 0;
+        TEST_ASSERT_EQ("free count read", fat32_test_free_counts(&recorded, &real), 0);
+        TEST_ASSERT_EQ("the card records how many clusters are free", recorded, real);
     }
 
     TEST_SUITE_END("FAT32");

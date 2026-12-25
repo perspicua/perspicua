@@ -569,6 +569,26 @@ void test_vfs(void)
         TEST_ASSERT_EQ("stat reports size", (int)st.st_size, 29);
     }
 
+    // an open with no descriptor left leaves the file as it was, and makes none
+    {
+        int fds[VFS_MAX_FDS];
+        int n = 0;
+        while (n < VFS_MAX_FDS && (fds[n] = vfs_open(SCRATCH_FILE, O_RDONLY)) >= 0) {
+            n++;
+        }
+        int refused = vfs_open(SCRATCH_FILE, O_WRONLY | O_TRUNC);
+        int no_new = vfs_open("/tnofd.tmp", O_WRONLY | O_CREAT);
+        while (n > 0) {
+            vfs_close(fds[--n]);
+        }
+        struct stat st = {0};
+        TEST_ASSERT_EQ("no descriptor: open fails", refused, -ENFILE);
+        TEST_ASSERT_EQ("no descriptor: and does not truncate",
+                       vfs_stat(SCRATCH_FILE, &st) == 0 ? (int)st.st_size : -1, 29);
+        TEST_ASSERT_EQ("no descriptor: nor create", no_new, -ENFILE);
+        TEST_ASSERT_EQ("no descriptor: no file was made", vfs_stat("/tnofd.tmp", &st), -ENOENT);
+    }
+
     // reopening must see the persisted contents, not a fresh file
     {
         int fd = vfs_open(SCRATCH_FILE, O_RDONLY);

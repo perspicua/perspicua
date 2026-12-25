@@ -22,35 +22,29 @@ void completion_reinit(struct completion *c)
         PANIC("completion_reinit: waiters still queued");
     }
 
-    __atomic_store_n(&c->done, 0, __ATOMIC_SEQ_CST);
+    c->done = 0;
     spin_unlock_irqrestore(&c->wq.lock, flags);
 }
 
+// done is read and changed under wq.lock only: a waiter that sees it raised may free the
+// completion at once, and must not while the completer is still in it.
 int completion_done(struct completion *c)
 {
-    unsigned int done = __atomic_load_n(&c->done, __ATOMIC_ACQUIRE);
-    return done != 0;
+    unsigned long flags = spin_lock_irqsave(&c->wq.lock);
+    int done = c->done != 0;
+    spin_unlock_irqrestore(&c->wq.lock, flags);
+    return done;
 }
 
 int completion_try_wait(struct completion *c)
 {
-    unsigned int done = __atomic_load_n(&c->done, __ATOMIC_ACQUIRE);
-
-    while (done > 0) {
-        if (done == COMPLETION_ALL) {
-            return 1;
-        }
-
-        unsigned int expected = done;
-
-        if (__atomic_compare_exchange_n(&c->done, &expected, done - 1, 0, __ATOMIC_ACQ_REL,
-                                        __ATOMIC_ACQUIRE)) {
-            return 1;
-        }
-        done = expected;
+    unsigned long flags = spin_lock_irqsave(&c->wq.lock);
+    int done = c->done != 0;
+    if (done && c->done != COMPLETION_ALL) {
+        c->done--;
     }
-
-    return 0;
+    spin_unlock_irqrestore(&c->wq.lock, flags);
+    return done;
 }
 
 void completion_wait(struct completion *c)
@@ -89,30 +83,21 @@ int completion_wait_timeout(struct completion *c, unsigned long timeout_ms)
 
 void complete(struct completion *c)
 {
-    unsigned int done = __atomic_load_n(&c->done, __ATOMIC_ACQUIRE);
-
-    for (;;) {
-        unsigned int expected = done;
-        if (done == COMPLETION_ALL) {
-            break;
-        }
-
-        if (done == COMPLETION_ALL - 1) {
-            PANIC("completion: done would overflow");
-        }
-
-        if (__atomic_compare_exchange_n(&c->done, &expected, done + 1, 0, __ATOMIC_ACQ_REL,
-                                        __ATOMIC_ACQUIRE)) {
-            break;
-        }
-        done = expected;
+    unsigned long flags = spin_lock_irqsave(&c->wq.lock);
+    if (c->done == COMPLETION_ALL - 1) {
+        PANIC("completion: done would overflow");
     }
-
-    wq_wake_one(&c->wq);
+    if (c->done != COMPLETION_ALL) {
+        c->done++;
+    }
+    wq_wake_one_locked(&c->wq);
+    spin_unlock_irqrestore(&c->wq.lock, flags);
 }
 
 void complete_all(struct completion *c)
 {
-    __atomic_store_n(&c->done, COMPLETION_ALL, __ATOMIC_SEQ_CST);
-    wq_wake_all(&c->wq);
+    unsigned long flags = spin_lock_irqsave(&c->wq.lock);
+    c->done = COMPLETION_ALL;
+    wq_wake_all_locked(&c->wq);
+    spin_unlock_irqrestore(&c->wq.lock, flags);
 }
