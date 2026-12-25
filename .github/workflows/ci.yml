@@ -67,6 +67,11 @@ jobs:
         if: matrix.name == 'default'
         run: just crash_timeout=120 crash-test heap
 
+      # A hang resets the board, and the next boot says that is why.
+      - name: Watchdog Crash Test
+        if: matrix.name == 'default'
+        run: just crash_timeout=120 crash-test watchdog
+
       # The suites pass just as well if the handlers are never reached.
       - name: UBSan Crash Test
         if: matrix.name == 'ubsan'
