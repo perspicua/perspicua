@@ -526,7 +526,10 @@ static uint32_t extend_cluster_chain(uint32_t last_cluster)
 
     // The new cluster ends the chain before anything links to it.
     if (set_fat_entries(new_cluster, FAT32_CLUSTER_EOC, last_cluster, new_cluster) != 0) {
-        set_fat_entry(new_cluster, 0);
+        // Free only once nothing links to it: a lost cluster is harmless, a shared one is not.
+        if (set_fat_entry(last_cluster, FAT32_CLUSTER_EOC) == 0) {
+            set_fat_entry(new_cluster, 0);
+        }
         return 0;
     }
 
