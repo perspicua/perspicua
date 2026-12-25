@@ -312,6 +312,13 @@ int term_open(void)
         return -1;
     }
 
+    // In the background it stops here until brought forward, and leaves the terminal alone.
+    int fg;
+    while ((fg = tcgetpgrp(0)) > 0 && fg != getpgid(0)) {
+        kill(-getpgid(0), SIGTTIN);
+        usleep(10 * 1000);
+    }
+
     saved_flags = fcntl(0, F_GETFL, 0);
     can_ask = is_terminal(0) && is_terminal(1);
     if (ensure_screen()) {

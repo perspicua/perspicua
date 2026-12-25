@@ -280,6 +280,14 @@ if [ "$suites_finished" -eq 1 ]; then
     else
         job_control_failures+=("Ctrl-Z did not stop a foreground pipeline")
     fi
+
+    # A full-screen program started with & waits its turn: keys still go to this same shell.
+    printf 'export KEPT=yes; ptop &\n' >&3
+    sleep 1
+    printf '\033[C' >&3
+    sleep 0.3
+    printf 'echo JC-BGTUI-$KEPT\n' >&3
+    wait_briefly '^JC-BGTUI-yes$' 10 || job_control_failures+=("ptop & took the keyboard from the shell")
 fi
 
 if [ "$suites_finished" -eq 1 ]; then

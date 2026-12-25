@@ -92,6 +92,21 @@ static int read_after_esc(void)
     return got;
 }
 
+// The next byte typed; 0 at the end of input. The flags on stdin are shared with every program
+// that has the terminal, so one of them can leave it non-blocking at any time.
+static int read_byte(char *c)
+{
+    int r;
+    while ((r = read(0, c, 1)) < 0) {
+        if (errno == EAGAIN) {
+            fcntl(0, F_SETFL, fcntl(0, F_GETFL, 0) & ~O_NONBLOCK);
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    return r;
+}
+
 int read_key(void)
 {
     // A byte read after ESC that began no sequence: it is the next key.
@@ -102,9 +117,7 @@ int read_key(void)
         held = -1;
         return (unsigned char)c;
     }
-    int r;
-    while ((r = read(0, &c, 1)) < 0 && errno == EINTR) {}
-    if (r <= 0) {
+    if (read_byte(&c) <= 0) {
         return KEY_EOF;
     }
 
@@ -121,7 +134,7 @@ int read_key(void)
         // Read whole, so an unused sequence (a late size report) leaves no bytes as typed text.
         int n = 0;
         do {
-            if (read(0, &final, 1) <= 0) {
+            if (read_byte(&final) <= 0) {
                 return 27;
             }
         } while (intro == '[' && final >= 0x20 && final <= 0x3f && ++n < CSI_MAX);
@@ -611,11 +624,6 @@ int sh_read_line(char *buf, size_t size)
     last_completion.lines = 0;
     last_completion.buffer[0] = '\0';
 
-    // A program that died with stdin non-blocking would leave read_key spinning.
-    int flags = fcntl(0, F_GETFL, 0);
-    if (flags >= 0 && (flags & O_NONBLOCK)) {
-        fcntl(0, F_SETFL, flags & ~O_NONBLOCK);
-    }
     // A full-screen program killed outright leaves the cursor hidden and line wrap off.
     printf("\033[?25h\033[?7h");
 
