@@ -40,6 +40,7 @@ char *sh_strndup(const char *s, size_t len);
 
 // Catches Ctrl-C, which abandons the line being typed.
 void handle_sigint(int sig);
+bool sigint_pending(void); // caught, and not yet returned as KEY_INTR
 int read_key(void);
 int sh_read_line(char *buf, size_t size);
 void add_to_history(const char *line);

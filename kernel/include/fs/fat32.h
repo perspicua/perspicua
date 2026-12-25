@@ -72,7 +72,7 @@ struct fat32_dir_entry {
     uint8_t name[8];
     uint8_t ext[3];
     uint8_t attributes;
-    uint8_t reserved;
+    uint8_t case_flags;
     uint8_t create_time_ms;
     uint16_t create_time;
     uint16_t create_date;
@@ -83,6 +83,9 @@ struct fat32_dir_entry {
     uint16_t cluster_low;
     uint32_t size;
 } __attribute__((packed));
+
+// Room for any name, long or short, and its terminator.
+#define FAT32_LFN_BUF_SIZE 256
 
 /*
  * struct fat32_lfn_entry - Long file name support for FAT.
@@ -154,6 +157,9 @@ int fat32_test_geometry_from_bpb(const struct fat32_bpb *bpb, uint32_t partition
 
 // The cluster a directory's ".." entry records.
 int fat32_test_dotdot(struct vfs_vnode *dir, uint32_t *out);
+
+// The name an entry with no long name is shown under.
+void fat32_test_entry_name(const struct fat32_dir_entry *entry, char out[FAT32_LFN_BUF_SIZE]);
 
 // The mounted volume's cluster size in bytes.
 uint32_t fat32_test_cluster_bytes(void);

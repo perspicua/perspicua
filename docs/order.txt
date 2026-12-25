@@ -586,9 +586,9 @@ before Phase 5 item 1. The rest (1, 2, 3, 4, 7, 8) is independent of these.
    2. Core /dev nodes: /dev/null, /dev/zero, /dev/full, /dev/tty, /dev/random+urandom
       Effort: S | Unlocks: scripts, test fixtures, and anything expecting a real /dev
       Done: `cat /dev/zero | wc -c` style pipelines behave.
-      Note: devfs registers "console", "fb0", and block devices ("sd0" via
-        block.c) today — no /dev/null-style pseudo-devices. /dev/random needs an
-        entropy source: the DTB describes the BCM2711's RNG200
+      Note: devfs registers "console", "null", "fb0", and block devices ("sd0"
+        via block.c) today; /dev/null is the only pseudo-device. /dev/random needs
+        an entropy source: the DTB describes the BCM2711's RNG200
         (brcm,bcm2711-rng200), and the generic timer's low bits are the fallback.
 
    3. Wall-clock time
@@ -614,8 +614,8 @@ before Phase 5 item 1. The rest (1, 2, 3, 4, 7, 8) is independent of these.
       Scope: glob (*, ?, [..]); if/for/while and subshells; a script file given
         as an argument; jobs and bg.
       Done: a multi-line shell script runs correctly.
-      Note: line editing with a 32-entry history, tab completion, ;, &, && and
-        ||, descriptor redirections (2>, 2>&1) and fg over up to eight stopped
+      Note: line editing with a cursor and a 32-entry history, tab completion, ;, &,
+        && and ||, descriptor redirections (2>, 2>&1) and fg over up to eight stopped
         jobs exist (user/apps/sh/). sh runs a script from stdin or -c, but takes
         no script file argument.
 

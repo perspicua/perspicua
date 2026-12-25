@@ -104,7 +104,8 @@ when ALL of the following are true:
   - The kernel printed none of FAIL_MARKERS, the errors that do not panic.
   - Job control and line editing at the live prompt held: Ctrl-Z at an idle
     prompt and a background `sh &` leave the shell reading, `fg` on a stopped
-    pipeline waits for every stage, and a terminal size report, the Delete key
+    pipeline waits for every stage, Ctrl-C ends a whole line, the cursor keys,
+    Ctrl-U and Ctrl-D edit or leave, and a terminal size report, the Delete key
     and a lone Esc leave no stray bytes on the command line.
   - Every line of the console burst, typed without waiting for each echo, came
     back intact. On a failure the harness prints /proc/tty's drop and error

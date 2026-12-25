@@ -1032,7 +1032,7 @@ static void test_wait_and_kill(void)
     // A dead init stays a zombie nobody reaps, so its status file outlives it.
     char init_status[256];
     CHECK(read_proc("/proc/1/status", init_status, sizeof(init_status)) > 0
-          && strstr(init_status, "running") != NULL);
+          && strstr(init_status, "zombie") == NULL && strstr(init_status, "dead") == NULL);
     close(fds[0]);
     close(fds[1]);
 

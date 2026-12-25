@@ -14,6 +14,7 @@ unsigned long timer_get_system_time(void);
 // The generic timer's free-running count, and a span of it in milliseconds.
 uint64_t timer_ticks(void);
 uint64_t timer_ticks_to_ms(uint64_t ticks);
+uint64_t timer_ticks_to_us(uint64_t ticks);
 
 // The count at which timer_get_system_time() reaches ms; KTIMER_NEVER where that overflows.
 uint64_t timer_ms_to_ticks(uint64_t ms);

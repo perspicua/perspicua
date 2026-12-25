@@ -191,6 +191,10 @@ void test_tty_scheduler(void)
                     r.x == mid.x + 2 * w && fb_console_test_cell(mid.x, mid.y, 1) == ' '
                         && fb_console_test_cell(mid.x + w, mid.y, 1) == 'z');
 
+        r = feed("\xe2\x94\x80z", mid);
+        TEST_ASSERT("fb: a character of several bytes is one blank",
+                    r.x == mid.x + 2 * w && fb_console_test_cell(mid.x + w, mid.y, 1) == 'z');
+
         fb_console_hide(1);
         feed("hid", mid);
         TEST_ASSERT("fb: nothing is drawn while a program has the screen",

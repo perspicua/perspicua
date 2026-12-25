@@ -57,7 +57,7 @@ KERNEL_SUITES=(
     "Heap Properties:16"
     "Guard Pool:29"
     "Timer:21"
-    "Kernel Log:38"
+    "Kernel Log:39"
     "Reboot:8"
     "SD Driver:48"
     "Page Cache:32"
@@ -66,7 +66,7 @@ KERNEL_SUITES=(
     "MMU Dynamic Mapping:46"
     "MMU Per-Process Page Tables:86"
     "VFS:202"
-    "FAT32:237"
+    "FAT32:249"
     "FAT32 Corrupt Media:15"
     "Pipe:47"
     "Procfs:36"
@@ -88,7 +88,7 @@ KERNEL_SUITES=(
     "RWSEM-MultiTask:48"
     "Spinlock-MultiTask:3"
     "Per-CPU:6"
-    "TTY:21"
+    "TTY:22"
     "Kernel Timers:23"
     "Kernel Threads:17"
     "Hung Task:14"
@@ -109,12 +109,12 @@ LOCKDEP_MARKER="lockdep: initialized kernel lock dependency validator"
 # command's first word names the suite: it must print "<name>: all N tests passed" and exit 0.
 USER_SUITES=(
     "test_restart:20"
-    "test_tools:137"
+    "test_tools:162"
     "test_libc:461"
     "test_syscall:248"
     "test_fcntl:13"
-    "test_stop_cont:39"
-    "test_sh:50"
+    "test_stop_cont:43"
+    "test_sh:52"
     "stress -s 1:1290"
 )
 
@@ -253,6 +253,14 @@ if [ "$suites_finished" -eq 1 ]; then
     printf '\003echo JC-CTRLC-$?\n' >&3
     wait_briefly '^JC-CTRLC-130$' 10 || job_control_failures+=("Ctrl-C at the prompt kept the typed line")
 
+    # At a job it ends the whole line, not just the command that was running.
+    printf 'sleep 5; echo JC-REST; false || echo JC-REST\n' >&3
+    sleep 0.5
+    printf '\003echo JC-LIST-$?\n' >&3
+    if ! wait_briefly '^JC-LIST-130$' 10 || tr -d '\r' <"$LOG" | grep -q '^JC-REST$'; then
+        job_control_failures+=("Ctrl-C at a job did not stop the rest of its line")
+    fi
+
     # A terminal's size report that lands at the prompt is read whole and dropped, not typed.
     printf '\033[24;80Recho LE-CPR\n' >&3
     wait_briefly '^LE-CPR$' 10 || job_control_failures+=("a size report at the prompt became typed text")
@@ -261,6 +269,19 @@ if [ "$suites_finished" -eq 1 ]; then
     wait_briefly '^LE-DEL-ab$' 10 || job_control_failures+=("Delete at the prompt typed its sequence")
     printf '\033echo LE-ESC\n' >&3
     wait_briefly '^LE-ESC$' 10 || job_control_failures+=("the key after a lone Esc was lost")
+
+    # Keys that move and cut: x goes in at the start and out again, b in the middle.
+    printf 'echo LE-ac\033[Db\033[F-\033[Hx\033[D\033[3~\n' >&3
+    wait_briefly '^LE-abc-$' 10 || job_control_failures+=("the cursor keys did not edit the line")
+    printf 'junk\025echo LE-U-\303\251\n' >&3
+    wait_briefly '^LE-U-é$' 10 || job_control_failures+=("Ctrl-U or a UTF-8 letter went wrong")
+    # Ctrl-D on an empty line leaves the inner shell and its variable.
+    printf 'sh\n' >&3
+    sleep 0.5
+    printf 'export INNER=yes\n\004' >&3
+    sleep 0.5
+    printf 'echo LE-D-$INNER.\n' >&3
+    wait_briefly '^LE-D-\.$' 10 || job_control_failures+=("Ctrl-D did not leave the shell")
 
     printf 'sh &\n' >&3
     printf 'echo JC-BGSH\n' >&3

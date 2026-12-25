@@ -514,6 +514,23 @@ static void test_cp_mv(void)
     check("rm -i keeps the file", holds(FS "/keep", "k\n"));
     check("rm -- file", status_of((char *[]){"rm", "--", FS "/keep", NULL}) == 0);
     check("rm -- removed it", size_of(FS "/keep") < 0);
+    {
+        char out[OUT_MAX];
+        mkdir(FS "/ls", 0755);
+        write_text(FS "/ls/b", "");
+        write_text(FS "/ls/a", "");
+        mkdir(FS "/ls/C", 0755);
+        run(NULL, out, (char *[]){"ls", FS "/ls", NULL});
+        char *c = strstr(out, "C\n"), *a = strstr(out, "a\n"), *b = strstr(out, "b\n");
+        check("ls sorts names, and marks no directory in a pipe", c && a && b && c < a && a < b);
+        run(NULL, out, (char *[]){"ls", "-l", FS "/ls", NULL});
+        c = strstr(out, " C\n"), a = strstr(out, " a\n"), b = strstr(out, " b\n");
+        check("ls -l sorts too", c && a && b && c < a && a < b);
+        unlink(FS "/ls/b");
+        unlink(FS "/ls/a");
+        rmdir(FS "/ls/C");
+        rmdir(FS "/ls");
+    }
     check("ls -h refused", status_of((char *[]){"ls", "-h", FS, NULL}) == 1);
     check("mkdir -v refused", status_of((char *[]){"mkdir", "-v", FS "/v", NULL}) == 1);
     check("mkdir -v made nothing", size_of(FS "/v") < 0);

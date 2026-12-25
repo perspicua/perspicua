@@ -865,6 +865,32 @@ void test_fat32(void)
         TEST_ASSERT("the file is gone", vfs_stat(name, &st) != 0);
     }
 
+    // a name in capitals is listed that way, whether made or given by a rename
+    {
+        TEST_ASSERT_EQ("mkdir in capitals", vfs_mkdir("/TFCAPS"), 0);
+        TEST_ASSERT_EQ("listed in capitals", count_listed("/", "TFCAPS"), 1);
+        TEST_ASSERT_EQ("rename to small letters", vfs_rename("/TFCAPS", "/tfcaps"), 0);
+        TEST_ASSERT_EQ("listed in small letters", count_listed("/", "tfcaps"), 1);
+        TEST_ASSERT_EQ("and no longer in capitals", count_listed("/", "TFCAPS"), 0);
+        TEST_ASSERT_EQ("cleanup the capitals", vfs_rmdir("/tfcaps"), 0);
+
+        struct fat32_dir_entry entry = {0};
+        memcpy(entry.name, "README  ", 8);
+        memcpy(entry.ext, "TXT", 3);
+        const struct {
+            uint8_t flags;
+            const char *shown;
+        } cases[] = {
+            {0, "README.TXT"}, {0x08, "readme.TXT"}, {0x10, "README.txt"}, {0x18, "readme.txt"}};
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char shown[256];
+            entry.case_flags = cases[i].flags;
+            fat32_test_entry_name(&entry, shown);
+            TEST_ASSERT("a short name is shown in the case it records",
+                        strcmp(shown, cases[i].shown) == 0);
+        }
+    }
+
     // rename replaces an existing target of the same kind, and refuses the rest
     {
         const char *src = "/tfrsrc.tmp";
@@ -1216,6 +1242,15 @@ void test_fat32(void)
         int refused = vfs_write(fd, big_pattern, 100);
         int gap = vfs_pwrite(fd, "g", 1, 10 * (vfs_off_t)cluster);
         fat32_test_leave_free(0);
+
+        // With one cluster left a directory gets it, and the next gets none.
+        fat32_test_leave_free(1);
+        int last_dir = vfs_mkdir("/tfulla");
+        int no_dir = vfs_mkdir("/tfullb");
+        fat32_test_leave_free(0);
+        TEST_ASSERT_EQ("full card: the last cluster makes a directory", last_dir, 0);
+        TEST_ASSERT_EQ("full card: then mkdir finds no space", no_dir, -ENOSPC);
+        vfs_rmdir("/tfulla");
 
         TEST_ASSERT_EQ("full card: what fits is written", landed, (int)fits);
         TEST_ASSERT_EQ("full card: then nothing is", refused, -ENOSPC);

@@ -273,8 +273,8 @@ static void test_vnode_identity(void)
     TEST_ASSERT_EQ("rename: the directory it is in", vfs_rename("/tident/sub", "/tident/was"), 0);
     TEST_ASSERT("rename: getcwd follows", strcmp(cwd(), "/tident/was") == 0);
     TEST_ASSERT_EQ("rename: to upper case", vfs_rename("/tident/was", "/tident/UP"), 0);
-    TEST_ASSERT_EQ("rename: is listed in lower", times_listed("/tident", "up"), 1);
-    TEST_ASSERT("rename: getcwd agrees", strcmp(cwd(), "/tident/up") == 0);
+    TEST_ASSERT_EQ("rename: is listed in upper", times_listed("/tident", "UP"), 1);
+    TEST_ASSERT("rename: getcwd agrees", strcmp(cwd(), "/tident/UP") == 0);
     TEST_ASSERT_EQ("rename: and back", vfs_rename("/tident/up", "/tident/was"), 0);
     TEST_ASSERT("rename: a relative path still works",
                 strcmp(read_file("moved.txt"), "one+more") == 0);
