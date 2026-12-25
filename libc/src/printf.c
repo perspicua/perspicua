@@ -591,9 +591,7 @@ static int vprintk(int to_console, const char *fmt, va_list args)
     int taken = printf_lock_take();
 
     // The record's own time, so a console line and its copy in the log agree.
-    unsigned long ms = timer_ticks_to_ms(ticks);
-    unsigned long sec = ms / 1000;
-    unsigned long rem_ms = ms % 1000;
+    unsigned long us = timer_ticks_to_us(ticks);
 
     char stack_buf[PRINTF_BUF_SIZE];
     struct fmt_buf fb = {
@@ -606,7 +604,7 @@ static int vprintk(int to_console, const char *fmt, va_list args)
 
     // Shares the body's sink so the line reaches the UART as a single write.
     char ts_buf[32];
-    snprintf(ts_buf, sizeof(ts_buf), "[%5lu.%06lu] ", sec, rem_ms * 1000);
+    snprintf(ts_buf, sizeof(ts_buf), "[%5lu.%06lu] ", us / 1000000, us % 1000000);
     for (const char *t = ts_buf; *t; t++) {
         fb_putc(&fb, *t);
     }

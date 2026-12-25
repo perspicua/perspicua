@@ -289,6 +289,11 @@ void test_klog(void)
         size_t len = klog_format(&rec, "hi", line);
         TEST_ASSERT("klog: format adds a missing newline",
                     len == 23 && memcmp(line, "[    0.000000 cpu2] hi\n", len) == 0);
+        rec.ticks = timer_ms_to_ticks(1000);
+        rec.ticks += rec.ticks / 1000 * 5 / 2;
+        klog_format(&rec, "hi", line);
+        TEST_ASSERT("klog: the stamp counts microseconds", memcmp(line, "[    1.0025", 11) == 0);
+        rec.ticks = 0;
         rec.length = 3;
         TEST_ASSERT_EQ("klog: format keeps the message's own newline",
                        klog_format(&rec, "hi\n", line), len);

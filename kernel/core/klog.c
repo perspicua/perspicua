@@ -167,9 +167,9 @@ int klog_read(uint64_t *pos, uint64_t *next, struct klog_record *rec, void *payl
 
 size_t klog_format(const struct klog_record *rec, const void *payload, char *line)
 {
-    unsigned long ms = timer_ticks_to_ms(rec->ticks);
-    size_t len = (size_t)snprintf(line, KLOG_LINE_MAX, "[%5lu.%06lu cpu%u] ", ms / 1000,
-                                  ms % 1000 * 1000, rec->cpu);
+    unsigned long us = timer_ticks_to_us(rec->ticks);
+    size_t len = (size_t)snprintf(line, KLOG_LINE_MAX, "[%5lu.%06lu cpu%u] ", us / 1000000,
+                                  us % 1000000, rec->cpu);
 
     if (rec->type == KLOG_SYSCALL_ENTER || rec->type == KLOG_SYSCALL_EXIT) {
         return len + syscall_trace_format(rec, payload, line + len, KLOG_LINE_MAX - len);
