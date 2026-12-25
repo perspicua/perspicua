@@ -2688,11 +2688,18 @@ static int fat32_geometry_from_bpb(const struct fat32_bpb *bpb, uint32_t partiti
     uint64_t fat_lba = (uint64_t)partition_lba + reserved;
     uint64_t data_lba = fat_lba + (uint64_t)num_fats * sectors_per_fat;
 
-    if (data_lba >= device_blocks) {
+    // The volume ends where its BPB says, which may be well before the device does.
+    uint64_t total = bpb->total_sectors_32 ? bpb->total_sectors_32 : bpb->total_sectors_16;
+    uint64_t end = device_blocks;
+    if (total != 0 && partition_lba + total < end) {
+        end = partition_lba + total;
+    }
+
+    if (data_lba >= end) {
         return -EINVAL;
     }
 
-    uint64_t cluster_count = (device_blocks - data_lba) / spc;
+    uint64_t cluster_count = (end - data_lba) / spc;
     if (cluster_count == 0) {
         return -EINVAL;
     }
