@@ -32,7 +32,7 @@ default: build
 
 # Kernel configuration lives in CMakeLists.txt, which is the only list of it.
 # Override from here by passing cmake flags, e.g.
-#   just cmake_args="-DCONFIG_NR_CPUS=2 -DCONFIG_LOCKDEP=OFF" build
+#   just cmake_args="-DCONFIG_NR_CPUS=2 -DCONFIG_LOCKDEP=ON" build
 # An override lasts for that one command: the next one without it is back to the defaults.
 cmake_args := ""
 
