@@ -94,6 +94,14 @@ int main(void)
     EXPECT("echo hi > /bin; echo $?", "sh: /bin: Is a directory\n1\n", 0);
     EXPECT("echo hi >> /proc; echo $?", "sh: /proc: Is a directory\n1\n", 0);
 
+    // A redirection applies to a builtin the shell runs itself, and to no command at all.
+    EXPECT("echo data > " SCRATCH "; > " SCRATCH "; echo $?; wc -c < " SCRATCH, "0\n       0\n", 0);
+    EXPECT("echo data > " SCRATCH "; : > " SCRATCH "; wc -c < " SCRATCH, "       0\n", 0);
+    EXPECT("cd /nosuch 2> " SCRATCH "; echo $?; cat " SCRATCH,
+           "1\nsh: cd: /nosuch: No such file or directory\n", 0);
+    EXPECT("true > /nosuch/f; echo $?", "sh: /nosuch/f: No such file or directory\n1\n", 0);
+    EXPECT("false > " SCRATCH "; echo $?; echo still here", "1\nstill here\n", 0);
+
     // 127 for a command that is not there, 126 for one that is and will not run.
     EXPECT("echo hi > " SCRATCH "; " SCRATCH "; echo $?",
            "sh: " SCRATCH ": Exec format error\n126\n", 0);
