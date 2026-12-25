@@ -79,7 +79,7 @@ jobs:
 
   # The kernel that ships has no test code compiled in, so it is built on its own.
   build:
-    name: build (${{ matrix.type }}, CONFIG_TESTS=OFF)
+    name: build (${{ matrix.name }}, CONFIG_TESTS=OFF)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     container:
@@ -87,7 +87,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        type: [ RelWithDebInfo, Release ]
+        include:
+          - { name: RelWithDebInfo, type: RelWithDebInfo, args: "" }
+          - { name: Release, type: Release, args: "" }
+          - { name: lockdep-off, type: RelWithDebInfo, args: "-DCONFIG_LOCKDEP=OFF" }
 
     steps:
       - name: Install dependencies
@@ -107,8 +110,8 @@ jobs:
           just-version: 1.55.1
 
       - name: Build
-        run: just build ${{ matrix.type }}
+        run: just cmake_args="${{ matrix.args }}" build ${{ matrix.type }}
 
       # Test-only code could hide a boot failure, so the shipping kernel gets its own tree and a boot.
       - name: Boot
-        run: just boot_timeout=120 boot-test ${{ matrix.type }}
+        run: just cmake_args="${{ matrix.args }}" boot_timeout=120 boot-test ${{ matrix.type }}

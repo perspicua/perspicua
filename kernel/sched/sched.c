@@ -386,6 +386,7 @@ static struct task *create_idle_task(int core_id)
     return t;
 }
 
+#if defined(CONFIG_LOCKDEP) || defined(CONFIG_TESTS)
 static int task_in_run_queue(const struct task *t)
 {
     int found = 0;
@@ -402,7 +403,6 @@ static int task_in_run_queue(const struct task *t)
     return found;
 }
 
-#if defined(CONFIG_LOCKDEP) || defined(CONFIG_TESTS)
 // Every pointer the scheduler's own reference covers.
 static int task_on_any_list(struct task *t)
 {
