@@ -275,6 +275,11 @@ if [ "$suites_finished" -eq 1 ]; then
     wait_briefly '^LE-abc-$' 10 || job_control_failures+=("the cursor keys did not edit the line")
     printf 'junk\025echo LE-U-\303\251\n' >&3
     wait_briefly '^LE-U-é$' 10 || job_control_failures+=("Ctrl-U or a UTF-8 letter went wrong")
+    # A line too long to hold is refused, not cut to size and run.
+    printf 'echo LE-CUT;%600s\necho LE-LONG-$?\n' ' ' >&3
+    if ! wait_briefly '^LE-LONG-2$' 10 || tr -d '\r' <"$LOG" | grep -q '^LE-CUT$'; then
+        job_control_failures+=("a line too long to hold was run cut short")
+    fi
     # Ctrl-D on an empty line leaves the inner shell and its variable.
     printf 'sh\n' >&3
     sleep 0.5

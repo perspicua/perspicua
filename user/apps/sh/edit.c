@@ -55,6 +55,7 @@ static int prompt_cells;
 // The cursor is where printing left it: at a row's end, some terminals have wrapped it already
 // and some do at the next character.
 static bool just_printed;
+static bool overflowed; // something typed did not fit in the line
 
 static int cols = TERM_COLS;
 static int rows = TERM_ROWS;
@@ -881,6 +882,7 @@ static int word_before(const char *buf, int pos)
 static int cut(char *buf, int from, int to)
 {
     if (from < to) {
+        overflowed = false;
         memmove(buf + from, buf + to, strlen(buf + to) + 1);
         draw_from(buf, from, from);
     }
@@ -892,6 +894,7 @@ static int insert(char *buf, size_t size, int pos, const char *s, int n)
 {
     size_t len = strlen(buf);
     if (len + (size_t)n >= size) {
+        overflowed = true;
         return pos;
     }
     memmove(buf + pos + n, buf + pos, len - (size_t)pos + 1);
@@ -920,6 +923,7 @@ static int utf8_length(int first)
 static int show_history(char *buf, int back)
 {
     history_index = back;
+    overflowed = false;
     strcpy(buf, back < 0 ? "" : history[history_count - 1 - back]);
     draw_from(buf, 0, (int)strlen(buf));
     return (int)strlen(buf);
@@ -932,6 +936,7 @@ int sh_read_line(char *buf, size_t size)
     char part[4];
     int part_len = 0; // bytes so far of a character that takes several
     buf[0] = '\0';
+    overflowed = false;
 
     history_index = -1;
     last_completion.displayed = 0;
@@ -993,6 +998,11 @@ int sh_read_line(char *buf, size_t size)
             case '\r':
                 move_to(line_cells);
                 printf("\n");
+                if (overflowed) {
+                    fprintf(stderr, "sh: line longer than %d bytes\n", (int)size - 1);
+                    g_last_status = 2;
+                    return 0;
+                }
                 return len;
             case KEY_INTR:
                 move_to(line_cells);
