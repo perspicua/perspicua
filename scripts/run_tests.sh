@@ -270,6 +270,19 @@ if [ "$suites_finished" -eq 1 ]; then
     printf '\033echo LE-ESC\n' >&3
     wait_briefly '^LE-ESC$' 10 || job_control_failures+=("the key after a lone Esc was lost")
 
+    # Keys that move and cut: x goes in at the start and out again, b in the middle.
+    printf 'echo LE-ac\033[Db\033[F-\033[Hx\033[D\033[3~\n' >&3
+    wait_briefly '^LE-abc-$' 10 || job_control_failures+=("the cursor keys did not edit the line")
+    printf 'junk\025echo LE-U-\303\251\n' >&3
+    wait_briefly '^LE-U-é$' 10 || job_control_failures+=("Ctrl-U or a UTF-8 letter went wrong")
+    # Ctrl-D on an empty line leaves the inner shell and its variable.
+    printf 'sh\n' >&3
+    sleep 0.5
+    printf 'export INNER=yes\n\004' >&3
+    sleep 0.5
+    printf 'echo LE-D-$INNER.\n' >&3
+    wait_briefly '^LE-D-\.$' 10 || job_control_failures+=("Ctrl-D did not leave the shell")
+
     printf 'sh &\n' >&3
     printf 'echo JC-BGSH\n' >&3
     wait_briefly '^JC-BGSH$' 10 || job_control_failures+=("a background sh took the terminal")

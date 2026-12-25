@@ -222,6 +222,8 @@ static void run_output_builtin(Command *cmd)
         printf("Built-ins: help, echo, clear, pwd, cd, exit, export, unset, env, "
                "true, false, :, fg\n");
         printf("Operators: | < > >> 2> 2>> 2>&1 & ; && ||\n");
+        printf("Keys: arrows Home End Delete Tab  ^A ^E ends  ^U ^K ^W cut  ^L clear  "
+               "^C drop  ^D leave\n");
         printf("Scripting: $?  $$  $VAR  ${VAR}  'single'  \"double\"  # comments\n");
     } else if (strcmp(cmd->argv[0], "env") == 0) {
         if (environ) {

@@ -163,8 +163,8 @@ static void put_char(char c)
                 cursor_col--;
                 clear_cells(cursor_row, cursor_col, cursor_col + 1);
             }
-        } else {
-            // The font has no glyph past ASCII.
+        } else if ((c & 0xC0) != 0x80) {
+            // The font has no glyph past ASCII, so a character of several bytes is one blank.
             cells[cursor_row][cursor_col] = (unsigned char)c < 128 ? c : ' ';
             row_dirty[cursor_row] = 1;
             if (++cursor_col == cols) {
