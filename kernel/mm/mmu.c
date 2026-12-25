@@ -403,6 +403,35 @@ unsigned long *mmu_create_user_pgd(void)
 }
 
 // No mmu_lock: the table must already be private, out of the process table and off TTBR0.
+// Pages of one table on their way to pmm_hold_many or pmm_free_many.
+struct page_batch {
+    void (*apply)(const unsigned long *phys, size_t n);
+    size_t n;
+    unsigned long phys[64];
+};
+
+static void batch_start(struct page_batch *b, void (*apply)(const unsigned long *, size_t))
+{
+    b->apply = apply;
+    b->n = 0;
+}
+
+static void batch_flush(struct page_batch *b)
+{
+    if (b->n > 0) {
+        b->apply(b->phys, b->n);
+        b->n = 0;
+    }
+}
+
+static void batch_add(struct page_batch *b, unsigned long phys)
+{
+    b->phys[b->n++] = phys;
+    if (b->n == sizeof(b->phys) / sizeof(b->phys[0])) {
+        batch_flush(b);
+    }
+}
+
 void mmu_destroy_user_pgd(unsigned long *pgd)
 {
     if (!pgd) {
@@ -438,15 +467,15 @@ void mmu_destroy_user_pgd(unsigned long *pgd)
             }
 
             unsigned long *l3 = (unsigned long *)P2V(l2e & PTE_ADDR);
+            struct page_batch batch;
+            batch_start(&batch, pmm_free_many);
             for (unsigned long k = 0; k < PT_ENTRIES; k++) {
                 unsigned long l3e = l3[k];
                 if ((l3e & PTE_VALID) && (l3e & PTE_PAGE)) {
-                    void *vaddr = (void *)P2V(l3e & PTE_ADDR);
-                    if (pmm_is_managed(vaddr)) {
-                        pmm_free_page(vaddr);
-                    }
+                    batch_add(&batch, l3e & PTE_ADDR);
                 }
             }
+            batch_flush(&batch);
             pmm_free_page(l3);
         }
         pmm_free_page(l2);
@@ -508,6 +537,8 @@ unsigned long *mmu_copy_user_pgd(unsigned long *parent_pgd)
 
             child_pmd[j] = V2P((uintptr_t)child_pte) | MMU_PTE_VALID | MMU_PTE_TABLE;
 
+            struct page_batch batch;
+            batch_start(&batch, pmm_hold_many);
             for (unsigned long k = 0; k < PT_ENTRIES; k++) {
                 unsigned long pte = parent_pte[k];
                 if (!(pte & MMU_PTE_VALID)) {
@@ -518,11 +549,9 @@ unsigned long *mmu_copy_user_pgd(unsigned long *parent_pgd)
                     pte = (pte & ~MMU_AP_RO) | MMU_AP_RO | MMU_PTE_COW;
                 }
                 child_pte[k] = pte;
-                void *v_pa = (void *)P2V(pte & PTE_ADDR);
-                if (pmm_is_managed(v_pa)) {
-                    pmm_hold_page(v_pa);
-                }
+                batch_add(&batch, pte & PTE_ADDR);
             }
+            batch_flush(&batch);
 
             // One table per hold: only the caller's own tables are read, and the child's are private.
             spin_unlock_irqrestore(&mmu_lock, irq);

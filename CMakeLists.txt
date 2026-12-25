@@ -14,7 +14,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Kernel Configuration (Kconfig-lite)
 option(CONFIG_SMP      "Enable symmetric multiprocessing (multi-core)" ON)
 option(CONFIG_TESTS    "Build in-kernel test suites and run them at boot" OFF)
-# It costs every lock on every core, so by default it checks the test builds and stays out of the kernel that ships.
+# On in test builds only: it costs every lock on every core.
 option(CONFIG_LOCKDEP  "Enable lock dependency validator (debug)" ${CONFIG_TESTS})
 # With watchdog=on on the boot command line a panic resets the board: at once when
 # this is OFF, and after 10 s without a key press when it is ON.
