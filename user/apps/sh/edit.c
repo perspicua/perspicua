@@ -189,6 +189,11 @@ void handle_sigint(int sig)
     interrupted = 1;
 }
 
+bool sigint_pending(void)
+{
+    return interrupted;
+}
+
 // The next byte typed; 0 at the end of input or once Ctrl-C was. The flags on stdin are shared with
 // every program that has the terminal, so one of them can leave it non-blocking at any time.
 static int read_byte(char *c)

@@ -23,6 +23,9 @@ int g_last_status = 0;
 // Off for sh -c: jobs then stay in the shell's group and the terminal is never handed over.
 bool g_job_control = true;
 
+// Ctrl-C ended a foreground job, so the rest of its line does not run.
+static bool job_interrupted;
+
 #define MAX_JOBS 8
 
 // A stopped job: its group, and the members not yet reaped when it stopped.
@@ -128,6 +131,7 @@ static int wait_foreground(int pgid, const int *pids, int count)
         tcsetpgrp(0, shell_pgid);
     }
     sigprocmask(SIG_SETMASK, &old_mask, NULL);
+    job_interrupted = g_job_control && last_status == 128 + SIGINT;
     return last_status;
 }
 
@@ -509,6 +513,12 @@ static void run_pipeline_segment(char *cmd, int background)
     free(expanded);
 }
 
+// Ctrl-C between two jobs reaches the shell itself.
+static bool line_stopped(void)
+{
+    return job_interrupted || sigint_pending();
+}
+
 enum {
     CONN_ALWAYS,
     CONN_AND,
@@ -518,7 +528,7 @@ enum {
 // Runs each command whose connector the status so far allows.
 static void run_links(char **cmds, const int *conn, int n, int background)
 {
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n && !line_stopped(); i++) {
         int run;
         if (conn[i] == CONN_AND) {
             run = (g_last_status == 0);
@@ -642,7 +652,8 @@ void execute_line(char *line)
         }
     }
 
-    for (int i = 0; i < num_lists; i++) {
+    job_interrupted = false;
+    for (int i = 0; i < num_lists && !line_stopped(); i++) {
         run_conditional_list(lists[i], background[i]);
     }
 

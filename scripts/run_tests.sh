@@ -253,6 +253,14 @@ if [ "$suites_finished" -eq 1 ]; then
     printf '\003echo JC-CTRLC-$?\n' >&3
     wait_briefly '^JC-CTRLC-130$' 10 || job_control_failures+=("Ctrl-C at the prompt kept the typed line")
 
+    # At a job it ends the whole line, not just the command that was running.
+    printf 'sleep 5; echo JC-REST; false || echo JC-REST\n' >&3
+    sleep 0.5
+    printf '\003echo JC-LIST-$?\n' >&3
+    if ! wait_briefly '^JC-LIST-130$' 10 || tr -d '\r' <"$LOG" | grep -q '^JC-REST$'; then
+        job_control_failures+=("Ctrl-C at a job did not stop the rest of its line")
+    fi
+
     # A terminal's size report that lands at the prompt is read whole and dropped, not typed.
     printf '\033[24;80Recho LE-CPR\n' >&3
     wait_briefly '^LE-CPR$' 10 || job_control_failures+=("a size report at the prompt became typed text")
