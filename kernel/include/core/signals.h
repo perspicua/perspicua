@@ -26,6 +26,9 @@ struct process;
 // p has an undelivered signal it does not block.
 int signal_pending(const struct process *p);
 
+// The current process has a signal waiting that will kill it, so long work should stop.
+int signal_fatal_pending(void);
+
 // True when sp is inside p's alternate signal stack.
 int signal_on_altstack(const struct process *p, uintptr_t sp);
 

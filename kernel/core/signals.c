@@ -68,6 +68,20 @@ int signal_pending(const struct process *p)
     return p && (p->pending_signals & ~p->blocked_signals) != 0;
 }
 
+int signal_fatal_pending(void)
+{
+    struct process *p = process_current();
+    sigset_t waiting = p ? p->pending_signals & ~p->blocked_signals : 0;
+    for (; waiting; waiting &= waiting - 1) {
+        int sig = __builtin_ctz(waiting) + 1;
+        if (p->signal_handlers[sig - 1].sa_handler == SIG_DFL
+            && signal_default_action[sig] == SIGNAL_DEFAULT_TERM) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int signal_on_altstack(const struct process *p, uintptr_t sp)
 {
     uintptr_t base = (uintptr_t)p->sigaltstack.ss_sp;

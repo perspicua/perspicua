@@ -1166,6 +1166,21 @@ void test_fat32(void)
         vfs_unlink(path);
     }
 
+    // a write far past the end that fails gives back the clusters it had added
+    {
+        int fd = vfs_open("/tfailgap.tmp", O_RDWR | O_CREAT | O_TRUNC);
+        TEST_ASSERT_EQ("setup: one byte", vfs_write(fd, "a", 1), 1);
+        block_test_fail_nth(60);
+        int n = vfs_pwrite(fd, "b", 1, 64L * 1024);
+        TEST_ASSERT_EQ("setup: the failure landed in the gap", block_test_fail_nth(0), 0);
+        TEST_ASSERT("the write fails", n < 0);
+        TEST_ASSERT_EQ("and the file has one cluster",
+                       fat32_test_chain_length(vfs_test_file_at(fd)), 1);
+        TEST_ASSERT_EQ("the same write works", vfs_pwrite(fd, "b", 1, 64L * 1024), 1);
+        vfs_close(fd);
+        vfs_unlink("/tfailgap.tmp");
+    }
+
     // two empty files have no cluster to tell them apart by
     {
         struct stat st;
