@@ -96,6 +96,10 @@ int main(void)
     EXPECT("echo nosuchlevel > /proc/loglevel; echo $?", "write error\n1\n", 0);
     EXPECT("cat < /bin/sh.elf > /proc/loglevel || echo failed", "write error\nfailed\n", 0);
 
+    // /dev/null takes any output, holds none of it, and reads as an empty file.
+    EXPECT("seq 1 5000 > /dev/null; echo $?; cat /dev/null; wc -c < /dev/null", "0\n       0\n", 0);
+    EXPECT("nosuchcmd > /dev/null 2>&1; echo $?; echo a >> /dev/null; echo $?", "127\n0\n", 0);
+
     EXPECT("echo hi > /bin; echo $?", "sh: /bin: Is a directory\n1\n", 0);
     EXPECT("echo hi >> /proc; echo $?", "sh: /proc: Is a directory\n1\n", 0);
 

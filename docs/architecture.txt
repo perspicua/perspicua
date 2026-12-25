@@ -189,7 +189,7 @@ Filesystems
   name cache, and every change to a directory goes through vfs_tree_mutex and
   drops what it made stale. FAT32 is the on-disk root and is serialized under a
   sleeping mutex (recursive because page-cache eviction re-enters write_page).
-  devfs exposes device nodes (console, fb0, block devices); procfs exposes
+  devfs exposes device nodes (console, null, fb0, block devices); procfs exposes
   kernel state as text; pipes round out the set. One page cache (fs/pagecache.h)
   holds every cached byte of disk: a file's pages, and a block device's pages for
   the FAT, directories and raw /dev access, on one LRU under one 4 MB cap. File
