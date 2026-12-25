@@ -33,7 +33,7 @@ static uint8_t row_dirty[MAX_ROWS];
 // Never taken from IRQ context, so drawing leaves IRQs on.
 static spinlock_t fb_console_lock = SPINLOCK_INIT;
 static int console_hidden;
-static int screen_lost; // a program drew over the console's area
+static int screen_lost; // a program drew over the text
 
 // The size of one fb_console_write under the lock.
 #define WRITE_CHUNK 1024
@@ -71,7 +71,7 @@ static void draw_changes(void)
         return;
     }
     if (screen_lost) {
-        graphics_draw_rect(0, CONSOLE_Y_OFFSET, fb_info.width, fb_info.height, 0x00000000, 1);
+        graphics_clear(0x00000000);
         memset(shown, ' ', sizeof(shown));
         memset(row_dirty, 1, rows);
         screen_lost = 0;
@@ -133,7 +133,6 @@ static void csi_dispatch(char final)
             cursor_col = at_most(csi_count >= 1 && csi_params[1] ? csi_params[1] - 1 : 0, cols - 1);
             break;
         case 'J':
-            // The dashboard above the console area stays.
             if (mode == 0) {
                 clear_cells(cursor_row, cursor_col, cols);
                 clear_rows(cursor_row + 1, rows);
