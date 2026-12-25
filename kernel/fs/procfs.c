@@ -27,6 +27,7 @@
 #include "driver/fb.h"
 #include "driver/mailbox.h"
 #include "driver/uart.h"
+#include "fs/pipe.h"
 #include "fs/vfs.h"
 #include "mm/heap.h"
 #include "mm/pmm.h"
@@ -626,7 +627,9 @@ static int procfs_pid_fd_entry_read(struct vfs_file *file, void *buffer, size_t 
     }
 
     char path_buf[VFS_MAX_PATH_LEN];
-    size_t len = procfs_get_vnode_path(target_node, path_buf, sizeof(path_buf));
+    size_t len = pipe_is_pipe(target_node)
+                     ? (size_t)snprintf(path_buf, sizeof(path_buf), "pipe")
+                     : procfs_get_vnode_path(target_node, path_buf, sizeof(path_buf));
     vfs_vnode_put(target_node);
 
     if (len > 0 && len < sizeof(path_buf) - 1) {

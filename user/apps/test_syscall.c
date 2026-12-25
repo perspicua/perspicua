@@ -980,6 +980,13 @@ static void test_procfs_pid_files(void)
     close(fd);
     unlink("procfd.txt");
 
+    int ends[2];
+    CHECK(pipe(ends) == 0);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", ends[0]);
+    CHECK(read_proc(path, buf, sizeof(buf)) > 0 && strcmp(buf, "pipe\n") == 0);
+    close(ends[0]);
+    close(ends[1]);
+
     int garbled = 0, unreaped = 0;
     for (int round = 0; round < 50; round++) {
         int child = fork();
