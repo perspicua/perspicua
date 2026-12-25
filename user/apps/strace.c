@@ -16,6 +16,16 @@
 #define TRACE_MARK "] syscall: pid "
 #define LOST_MARK  "(records lost"
 
+// Lines on their way to stderr, which is unbuffered: one write each would be slow.
+static char out[8192];
+static size_t out_len;
+
+static void flush_lines(void)
+{
+    fwrite(out, 1, out_len, stderr);
+    out_len = 0;
+}
+
 // Prints the traced calls logged since the last time, keeping a line's start until its end arrives.
 static void print_new_calls(int log)
 {
@@ -31,12 +41,17 @@ static void print_new_calls(int log)
             if (buf[i] == '\n') {
                 line[len] = '\0';
                 if (strstr(line, TRACE_MARK) || strncmp(line, LOST_MARK, strlen(LOST_MARK)) == 0) {
-                    fputs(line, stderr);
+                    if (out_len + len > sizeof(out)) {
+                        flush_lines();
+                    }
+                    memcpy(out + out_len, line, len);
+                    out_len += len;
                 }
                 len = 0;
             }
         }
     }
+    flush_lines();
 }
 
 int main(int argc, char **argv)
