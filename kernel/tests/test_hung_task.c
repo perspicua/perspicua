@@ -14,6 +14,7 @@
 
 #include "core/mutex.h"
 #include "core/timer.h"
+#include "driver/watchdog.h"
 #include "sched/hung_task.h"
 #include "sched/kthread.h"
 #include "sched/process.h"
@@ -182,6 +183,10 @@ void test_hung_task(void)
             unsigned long before = hung_task_reports();
             check_until_reported(before, 3 * TEST_THRESHOLD_MS);
             TEST_ASSERT("hung: a core without ticks is reported", hung_task_reports() > before);
+            unsigned long pets = watchdog_test_pets();
+            hung_task_pass();
+            TEST_ASSERT_EQ("hung: a stalled core keeps the watchdog from being petted",
+                           watchdog_test_pets(), pets);
         }
         // Restored before the join and before the suite ends: the detector thread starts
         // after the boot-time suites and must not inherit the lowered threshold.
@@ -189,6 +194,14 @@ void test_hung_task(void)
         if (k) {
             kthread_join(k);
         }
+
+        // One pass may still see the old silence, before the core's next tick.
+        unsigned long pets = watchdog_test_pets();
+        for (int i = 0; i < 20 && watchdog_test_pets() == pets; i++) {
+            sched_sleep_ms(50);
+            hung_task_pass();
+        }
+        TEST_ASSERT("hung: with every core ticking it is petted", watchdog_test_pets() > pets);
     }
 
     // A report names a process only through its own task, not a pid slot reused since.

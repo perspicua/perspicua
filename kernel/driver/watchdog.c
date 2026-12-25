@@ -76,8 +76,20 @@ void watchdog_start(unsigned int timeout_s)
     arm_countdown(armed_ticks);
 }
 
+#ifdef CONFIG_TESTS
+static unsigned long pets;
+
+unsigned long watchdog_test_pets(void)
+{
+    return __atomic_load_n(&pets, __ATOMIC_RELAXED);
+}
+#endif
+
 void watchdog_pet(void)
 {
+#ifdef CONFIG_TESTS
+    __atomic_fetch_add(&pets, 1, __ATOMIC_RELAXED);
+#endif
     if (watchdog_available() && armed_ticks != 0) {
         arm_countdown(armed_ticks);
     }

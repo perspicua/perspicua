@@ -18,6 +18,9 @@ void hung_task_init(void);
 // each silent core once per silence; returns how many this check reported.
 int hung_task_check(unsigned long now);
 
+// The detector thread's pass: a check, then a pet for the watchdog unless a core is silent.
+void hung_task_pass(void);
+
 // How long a task waits, or a core goes without a tick, before it is reported. Returns the
 // previous value; tests lower it.
 unsigned long hung_task_set_threshold_ms(unsigned long ms);
