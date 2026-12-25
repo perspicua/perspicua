@@ -16,6 +16,7 @@
 #include "fs/pagecache.h"
 #include "fs/vfs.h"
 #include "mm/pmm.h"
+#include "mm/slab.h"
 
 #define RAM_BLOCK_SIZE 512
 // Two whole pages of eight blocks and a partial third, so the device's end falls inside a page.
@@ -147,7 +148,8 @@ static int page_holds(struct vfs_vnode *node, size_t page_index, size_t from, si
 
 static void test_file_pages(void)
 {
-    static struct vfs_vnode dirty_file = {.ops = &counting_ops, .internal_info = (void *)0xd1};
+    static struct vfs_vnode dirty_file = {
+        .ops = &counting_ops, .internal_info = (void *)0xd1, .refcount = ATOMIC_INIT(1)};
     static struct vfs_vnode filler = {.ops = &counting_ops, .internal_info = (void *)0xf1};
     file_writebacks = 0;
 
@@ -189,6 +191,53 @@ static void test_file_pages(void)
         pagecache_clear_dirty(&dirty_file, 0);
         pagecache_discard(&counting_ops, dirty_file.internal_info);
     }
+}
+
+// A file whose last descriptor closes while sync is writing its page.
+static int closing_released;
+static int closing_released_early;
+
+static void closing_release(struct vfs_vnode *node)
+{
+    closing_released++;
+    pagecache_discard(node->ops, node->internal_info);
+}
+
+static int closing_write_page(struct vfs_vnode *node, size_t page_index, void *data,
+                              size_t valid_bytes)
+{
+    (void)page_index;
+    (void)data;
+    (void)valid_bytes;
+    vfs_vnode_put(node);
+    closing_released_early = closing_released;
+    return 0;
+}
+
+static void test_sync_against_close(void)
+{
+    static struct vfs_vnode_ops closing_ops = {.write_page = closing_write_page,
+                                               .release = closing_release};
+    void *id = (void *)0xc1;
+    struct vfs_vnode *node = slab_alloc(sizeof(*node));
+    TEST_ASSERT("sync: a vnode to close", node != NULL);
+    if (!node) {
+        return;
+    }
+    memset(node, 0, sizeof(*node));
+    node->ops = &closing_ops;
+    node->internal_info = id;
+    atomic_set(&node->refcount, 1);
+
+    TEST_ASSERT("sync: the page went in", add_filled_page(node, 0, 0xC1));
+    pagecache_mark_dirty(node, 0);
+    TEST_ASSERT_EQ("sync: writes a file closed under it", pagecache_sync(), 1);
+    TEST_ASSERT_EQ("sync: the vnode outlives the write", closing_released_early, 0);
+    TEST_ASSERT_EQ("sync: and is freed after it", closing_released, 1);
+
+    struct vfs_vnode probe = {.ops = &closing_ops, .internal_info = id};
+    TEST_ASSERT("sync: no page of the freed file stays cached",
+                pagecache_get_page(&probe, 0) == NULL);
 }
 
 void test_pagecache(void)
@@ -296,5 +345,6 @@ void test_pagecache(void)
 
     pagecache_drop_device(&ram_dev);
     test_file_pages();
+    test_sync_against_close();
     TEST_SUITE_END("Page Cache");
 }

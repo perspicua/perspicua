@@ -60,7 +60,7 @@ KERNEL_SUITES=(
     "Kernel Log:38"
     "Reboot:8"
     "SD Driver:43"
-    "Page Cache:26"
+    "Page Cache:32"
     "Block Requests:31"
     "Mailbox:4"
     "MMU Dynamic Mapping:46"

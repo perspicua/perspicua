@@ -272,6 +272,8 @@ void pagecache_clear_dirty(struct vfs_vnode *node, size_t page_index)
 static int write_back_matching(struct vfs_vnode *node)
 {
     int pages_written = 0;
+    // The last page's vnode. Its put waits until that page is unpinned: a final one discards it.
+    struct vfs_vnode *held = NULL;
     unsigned long flags = spin_lock_irqsave(&pagecache_lock);
 
     for (size_t h = 0; h < PAGECACHE_HASH_SIZE; h++) {
@@ -282,13 +284,14 @@ static int write_back_matching(struct vfs_vnode *node)
                 curr->dirty && writer && writer->ops && writer->ops->write_page
                 && (!node
                     || (curr->owner_ops == node->ops && curr->owner_id == node->internal_info));
-            if (!wanted) {
+            if (!wanted || (!node && !atomic_inc_not_zero(&writer->refcount))) {
                 curr = curr->next;
                 continue;
             }
 
             curr->pincount++;
             spin_unlock_irqrestore(&pagecache_lock, flags);
+            vfs_vnode_put(held);
 
             int result = writer->ops->write_page(writer, curr->page_index, curr->data, PAGE_SIZE);
 
@@ -300,10 +303,12 @@ static int write_back_matching(struct vfs_vnode *node)
             struct page_cache_entry *next = curr->next;
             curr->pincount--;
             curr = next;
+            held = node ? NULL : writer;
         }
     }
 
     spin_unlock_irqrestore(&pagecache_lock, flags);
+    vfs_vnode_put(held);
     return pages_written;
 }
 
