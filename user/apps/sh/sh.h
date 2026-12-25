@@ -38,11 +38,9 @@ char *sh_strndup(const char *s, size_t len);
 #define KEY_EOF (-1) // end of input, or a read error that will not go away
 int read_key(void);
 int sh_read_line(char *buf, size_t size);
-void redraw_line(const char *cmd);
 void add_to_history(const char *line);
 void print_prompt(void);
 int do_completions(char *cmd_buffer, int *cmd_len, int cursor_pos);
-void clear_completion_matches(void);
 
 // parse.c; each returns -1, having said why on stderr, when the line cannot run as written
 void strip_comment(char *line);
