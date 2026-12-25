@@ -36,6 +36,10 @@ static DEFINE_PER_CPU(struct lockdep_core, lockdep_core);
 static uintptr_t lock_nodes[MAX_LOCK_NODES];
 static int num_lock_nodes = 0;
 
+    // Open addressing over lock_nodes, at most half full: a slot holds a node's index + 1.
+    #define NODE_SLOTS (2 * MAX_LOCK_NODES)
+static uint16_t node_slots[NODE_SLOTS];
+
 // 1 once a lock found the table full, 2 once that has been reported.
 static int lockdep_table_full;
 
@@ -93,10 +97,13 @@ static inline void set_edge(int a, int b)
 
 static int get_or_create_node(uintptr_t lock)
 {
-    for (int i = 0; i < num_lock_nodes; i++) {
+    unsigned int slot = (unsigned int)((lock * 0x9E3779B97F4A7C15UL) >> 32) % NODE_SLOTS;
+    while (node_slots[slot]) {
+        int i = node_slots[slot] - 1;
         if (lock_nodes[i] == lock) {
             return i;
         }
+        slot = (slot + 1) % NODE_SLOTS;
     }
     if (num_lock_nodes >= MAX_LOCK_NODES) {
         if (lockdep_table_full == 0) {
@@ -106,6 +113,7 @@ static int get_or_create_node(uintptr_t lock)
     }
     int idx = num_lock_nodes++;
     lock_nodes[idx] = lock;
+    node_slots[slot] = (uint16_t)(idx + 1);
     return idx;
 }
 
@@ -168,6 +176,20 @@ static int lockdep_order(int held_node, int new_node)
     return 0;
 }
 
+// Until lockdep_leave this core's locks go unrecorded, an interrupt's included, so its list of
+// held ones needs no lock. The barriers keep the compiler from moving updates to it outside.
+static inline void lockdep_enter(struct lockdep_core *core)
+{
+    core->disabled = 1;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+}
+
+static inline void lockdep_leave(struct lockdep_core *core)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    core->disabled = 0;
+}
+
 void lockdep_init(void)
 {
     pr_info("lockdep: initialized kernel lock dependency validator\n");
@@ -192,13 +214,22 @@ void lockdep_acquire(spinlock_t *lock)
         return;
     }
 
-    core->disabled = 1;
+    lockdep_enter(core);
+
+    // A lock taken with none held orders nothing yet; it gets its node when a second one follows.
+    int count = core->held_count;
+    if (count == 0) {
+        core->held_locks[0] = (uintptr_t)lock;
+        core->held_count = 1;
+        lockdep_leave(core);
+        return;
+    }
+
     raw_spin_lock(&lockdep_lock);
 
-    int count = core->held_count;
     if (count >= MAX_HELD_LOCKS) {
         raw_spin_unlock(&lockdep_lock);
-        core->disabled = 0;
+        lockdep_leave(core);
         PANIC("lockdep: max held locks exceeded");
     }
 
@@ -231,7 +262,7 @@ void lockdep_acquire(spinlock_t *lock)
     core->held_count = count + 1;
 
     raw_spin_unlock(&lockdep_lock);
-    core->disabled = 0;
+    lockdep_leave(core);
 
     lockdep_report_full();
     if (violation) {
@@ -248,8 +279,7 @@ void lockdep_release(spinlock_t *lock)
         return;
     }
 
-    core->disabled = 1;
-    raw_spin_lock(&lockdep_lock);
+    lockdep_enter(core);
 
     int count = core->held_count;
     uintptr_t addr = (uintptr_t)lock;
@@ -269,14 +299,12 @@ void lockdep_release(spinlock_t *lock)
         core->held_count = count - 1;
     } else {
         // Logged, not fatal: an unbalanced release is a bug, not a reason to halt.
-        raw_spin_unlock(&lockdep_lock);
-        core->disabled = 0;
+        lockdep_leave(core);
         pr_err("lockdep: attempting to release unheld lock at %p\n", (void *)addr);
         return;
     }
 
-    raw_spin_unlock(&lockdep_lock);
-    core->disabled = 0;
+    lockdep_leave(core);
 }
 
 void lockdep_acquire_sleep(const void *lock)
@@ -291,7 +319,7 @@ void lockdep_acquire_sleep(const void *lock)
     unsigned long flags = irq_save();
     struct lockdep_core *core = &this_cpu(lockdep_core);
 
-    core->disabled = 1;
+    lockdep_enter(core);
     raw_spin_lock(&lockdep_lock);
 
     char cycle_msg[80];
@@ -306,7 +334,7 @@ void lockdep_acquire_sleep(const void *lock)
 
     if (t->lockdep_depth == LOCKDEP_TASK_HELD) {
         raw_spin_unlock(&lockdep_lock);
-        core->disabled = 0;
+        lockdep_leave(core);
         irq_restore(flags);
         PANIC("lockdep: max held sleeping locks exceeded");
     }
@@ -334,7 +362,7 @@ void lockdep_acquire_sleep(const void *lock)
     t->lockdep_held[t->lockdep_depth++] = lock;
 
     raw_spin_unlock(&lockdep_lock);
-    core->disabled = 0;
+    lockdep_leave(core);
     irq_restore(flags);
 
     lockdep_report_full();
