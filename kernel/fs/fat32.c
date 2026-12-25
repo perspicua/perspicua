@@ -30,7 +30,6 @@
  */
 #define FAT32_LFN_CHARS_PER_ENTRY 13
 #define FAT32_LFN_MAX_SEQ         20
-#define FAT32_LFN_BUF_SIZE        256
 
 static struct fat32_fs current_fs;
 
@@ -1818,6 +1817,7 @@ static int fat32_write_dir_entries(uint32_t dir_cluster, const char *filename,
     }
 
     int n_lfn = 0;
+    short_entry->case_flags = 0; // a renamed entry brings those of its old name
     if (name_fits_83(filename)) {
         name_as_83(filename, short_entry->name, short_entry->ext);
     } else {
@@ -2060,18 +2060,22 @@ static int fat32_dir_walk(uint32_t parent_cluster, int grow_chain, fat32_dir_wal
     return -ENOENT;
 }
 
-static size_t append_lower(char *out, size_t len, const uint8_t *chars, int count)
+// Set in an entry when its short name, or that name's extension, was given in lower case.
+#define CASE_LOWER_BASE 0x08
+#define CASE_LOWER_EXT  0x10
+
+static size_t append_short(char *out, size_t len, const uint8_t *chars, int count, int lower)
 {
     for (int i = 0; i < count; i++) {
         uint8_t c = chars[i];
         if (c != ' ' && c != 0) {
-            out[len++] = (char)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+            out[len++] = (char)(lower && c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
         }
     }
     return len;
 }
 
-// The name an entry is shown under: its long name, or its short one in lower case.
+// The name an entry is shown under: its long name, or its short one in the case it records.
 static void entry_name(const struct fat32_dir_entry *entry, const char *lfn,
                        char out[FAT32_LFN_BUF_SIZE])
 {
@@ -2081,10 +2085,10 @@ static void entry_name(const struct fat32_dir_entry *entry, const char *lfn,
         return;
     }
 
-    size_t len = append_lower(out, 0, entry->name, 8);
+    size_t len = append_short(out, 0, entry->name, 8, entry->case_flags & CASE_LOWER_BASE);
     if (entry->ext[0] != ' ' && entry->ext[0] != 0) {
         out[len++] = '.';
-        len = append_lower(out, len, entry->ext, 3);
+        len = append_short(out, len, entry->ext, 3, entry->case_flags & CASE_LOWER_EXT);
     }
     out[len] = '\0';
 }
@@ -2542,6 +2546,7 @@ static int fat32_rename(struct vfs_vnode *old_parent, const char *old_name,
         struct fat32_dir_entry taken = ctx.entry;
         memcpy(taken.name, target.entry.name, sizeof(taken.name));
         memcpy(taken.ext, target.entry.ext, sizeof(taken.ext));
+        taken.case_flags = target.entry.case_flags;
         sector[target.slot.index] = taken;
         if (disk_write(sector, target.slot.lba, 1) != 0) {
             return -EIO;
@@ -3106,6 +3111,11 @@ int fat32_test_read_volume(struct block_device *dev)
 {
     struct fat32_fs fs = {0};
     return fat32_read_volume(dev, &fs);
+}
+
+void fat32_test_entry_name(const struct fat32_dir_entry *entry, char out[FAT32_LFN_BUF_SIZE])
+{
+    entry_name(entry, NULL, out);
 }
 
 int fat32_test_scan_root(struct block_device *dev, const char *name, int *found, int *readdir_ret)
