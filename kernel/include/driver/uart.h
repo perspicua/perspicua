@@ -64,6 +64,9 @@ void uart_tx_put(char c);
 
 char uart_getc(void);
 
+// Whether uart_getc has a byte to return at once.
+int uart_rx_ready(void);
+
 void uart_write_locked(const char *buf, size_t len);
 
 // With uart_tx_lock held: a kernel message is part-way out, and the tty ring must wait.

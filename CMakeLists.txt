@@ -14,9 +14,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Kernel Configuration (Kconfig-lite)
 option(CONFIG_SMP      "Enable symmetric multiprocessing (multi-core)" ON)
 option(CONFIG_LOCKDEP  "Enable lock dependency validator (debug)" ON)
-# OFF halts in a wfe loop instead: there is no watchdog driver yet to reboot
-# from, so this is "let an unattended board sit dark" rather than "recover" --
-# see order.txt Phase 2 item 9.
+# With watchdog=on on the boot command line a panic resets the board: at once when
+# this is OFF, and after 10 s without a key press when it is ON.
 option(CONFIG_KDB_ON_PANIC "Drop into the interactive debugger on a kernel panic (blocks on UART input)" ON)
 option(CONFIG_TESTS    "Build in-kernel test suites and run them at boot" OFF)
 option(CONFIG_UBSAN    "Panic on undefined behaviour in the kernel (-fsanitize=undefined)" OFF)
