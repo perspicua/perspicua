@@ -139,7 +139,9 @@ Memory
   and terminates the faulting process with SIGKILL to avoid unbounded fault loops.
 
 Scheduling and processes
-  Per-core runqueues with round-robin selection. A task's timed wakeup is a
+  Per-core runqueues with round-robin selection. A woken task is queued ahead of
+  new and preempted ones, and one an interrupt wakes preempts a busy core; the
+  tick sends whoever is running to the back. A task's timed wakeup is a
   kernel timer embedded in it (sleep_timer), separate from its runqueue link
   (conflating the two was a past source of list corruption). A task can be
   switched out anywhere except while it holds a spinlock; a reschedule refused

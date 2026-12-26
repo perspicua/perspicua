@@ -81,7 +81,7 @@ KERNEL_SUITES=(
     "ELF Loader:51"
     "Syscall Bounds:61"
     "Fault Injection:58"
-    "Scheduler:135"
+    "Scheduler:142"
     "WaitQueue-MultiTask:119"
     "Semaphore-MultiTask:60"
     "Completion-MultiTask:36"

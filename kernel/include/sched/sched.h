@@ -90,6 +90,7 @@ struct task {
     uint32_t pid;
     unsigned char *stack;
     struct task *rq_next;
+    int rq_woken; // queued by a wakeup, not by its creation or a preemption
     // Readies a BLOCKED task at its sleep or wait deadline.
     struct ktimer sleep_timer;
     int skip_signals;
