@@ -256,7 +256,9 @@ BOOTING
 --------------------------------------------------------------------------------
 THE WATCHDOG AND WHAT SURVIVES A RESET
 --------------------------------------------------------------------------------
-cmdline.txt holds the kernel's command line. With watchdog=on in it the kernel
+cmdline.txt holds the kernel's command line, its options separated by spaces.
+With quiet in it only warnings and errors reach the console, which saves about
+0.2 s of boot; `dmesg` still has everything. With watchdog=on in it the kernel
 arms the PM block's watchdog: a kernel that stops, or a core that stalls, resets
 the board within about 20 s, and so does a panic, 10 s after its report unless
 you press a key, which opens the debugger instead. Each boot prints why the last

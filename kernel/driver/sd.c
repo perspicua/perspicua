@@ -319,8 +319,9 @@ static int sd_init_host(void)
     while (mmio_read_relaxed(&regs->clk_control) & (7 << 24))
         ;
 
-    mmio_write(&regs->int_en, 0xFFFFFFFF);
-    mmio_write(&regs->int_mask, 0xFFFFFFFF);
+    // Only what sd_wait_interrupt waits for: a transfer polls the status register for its buffer.
+    mmio_write(&regs->int_en, INT_STALE_MASK);
+    mmio_write(&regs->int_mask, INT_STALE_MASK);
 
     // Request 3.3V power
     mmio_write(&regs->host_control, (mmio_read(&regs->host_control) & ~0xF00) | 0xE00);

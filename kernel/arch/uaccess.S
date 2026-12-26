@@ -7,10 +7,19 @@
 .section ".text"
 
 /*
- * Both copies align the destination, move 16 bytes at a time and finish byte by byte. x0-x2 always
- * describe what is left, so a fault in the 16-byte loop carries on in the byte loop, which stops
- * at the exact byte. Each returns the bytes not copied.
+ * Both copies align the destination, move 64 bytes at a time, then 16, and finish byte by byte.
+ * x0-x2 always describe what is left, so a fault in one loop carries on in the next smaller one,
+ * and the byte loop stops at the exact byte. Each returns the bytes not copied.
  */
+
+// A user access that goes on at \fixup if it faults.
+.macro user fixup, insn:vararg
+.Luser\@:
+    \insn
+    .pushsection "__ex_table", "a"
+    .quad .Luser\@, \fixup
+    .popsection
+.endm
 
 // uaccess_copy_from(dest = x0, src = x1, n = x2)
 .global uaccess_copy_from
@@ -27,6 +36,27 @@ uaccess_copy_from:
     sub x2, x2, #1
     b .Lfrom_align
 .Lfrom_aligned:
+    subs x4, x2, #64
+    b.lo .Lfrom_pairs
+.Lfrom_block:
+    user .Lfrom_pairs, ldtr x5, [x1]
+    user .Lfrom_pairs, ldtr x6, [x1, #8]
+    user .Lfrom_pairs, ldtr x7, [x1, #16]
+    user .Lfrom_pairs, ldtr x8, [x1, #24]
+    user .Lfrom_pairs, ldtr x9, [x1, #32]
+    user .Lfrom_pairs, ldtr x10, [x1, #40]
+    user .Lfrom_pairs, ldtr x11, [x1, #48]
+    user .Lfrom_pairs, ldtr x12, [x1, #56]
+    add x1, x1, #64
+    stp x5, x6, [x0]
+    stp x7, x8, [x0, #16]
+    stp x9, x10, [x0, #32]
+    stp x11, x12, [x0, #48]
+    add x0, x0, #64
+    mov x2, x4
+    subs x4, x4, #64
+    b.hs .Lfrom_block
+.Lfrom_pairs:
     subs x4, x2, #16
     b.lo .Lfrom_bytes
 .Lfrom_pair:
@@ -67,6 +97,27 @@ uaccess_copy_to:
     sub x2, x2, #1
     b .Lto_align
 .Lto_aligned:
+    subs x4, x2, #64
+    b.lo .Lto_pairs
+.Lto_block:
+    ldp x5, x6, [x1]
+    ldp x7, x8, [x1, #16]
+    ldp x9, x10, [x1, #32]
+    ldp x11, x12, [x1, #48]
+    user .Lto_pairs, sttr x5, [x0]
+    user .Lto_pairs, sttr x6, [x0, #8]
+    user .Lto_pairs, sttr x7, [x0, #16]
+    user .Lto_pairs, sttr x8, [x0, #24]
+    user .Lto_pairs, sttr x9, [x0, #32]
+    user .Lto_pairs, sttr x10, [x0, #40]
+    user .Lto_pairs, sttr x11, [x0, #48]
+    user .Lto_pairs, sttr x12, [x0, #56]
+    add x0, x0, #64
+    add x1, x1, #64
+    mov x2, x4
+    subs x4, x4, #64
+    b.hs .Lto_block
+.Lto_pairs:
     subs x4, x2, #16
     b.lo .Lto_bytes
 .Lto_pair:

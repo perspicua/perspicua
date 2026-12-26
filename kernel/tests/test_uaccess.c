@@ -43,7 +43,7 @@ static void leave_pgd(unsigned long irqf, unsigned long saved_ttbr0)
     irq_restore(irqf);
 }
 
-#define COPY_AREA 160
+#define COPY_AREA 192
 
 // The copy itself, which has no stack frame of its own.
 size_t uaccess_copy_from(void *dest, const void *src, size_t n);
@@ -74,7 +74,7 @@ static void test_copy_shapes(unsigned long *pgd, unsigned char *page)
     int from_ok = 1, to_ok = 1, from_edge = 1, to_edge = 1;
 
     unsigned long irqf = enter_pgd(pgd, &ttbr0);
-    for (size_t n = 0; n <= 70; n++) {
+    for (size_t n = 0; n <= 150; n += n < 70 ? 1 : 5) {
         for (size_t off = 0; off < 16 * 16; off++) {
             size_t doff = off / 16, soff = off % 16;
 
@@ -97,7 +97,7 @@ static void test_copy_shapes(unsigned long *pgd, unsigned char *page)
     // n bytes, of which the last past are on the unmapped page
     unsigned char *edge = page + PAGE_SIZE - COPY_AREA;
     unsigned char *uedge = user + PAGE_SIZE - COPY_AREA;
-    for (size_t reach = 0; reach <= 50; reach++) {
+    for (size_t reach = 0; reach <= 140; reach += reach < 70 ? 1 : 3) {
         for (size_t mix = 0; mix < 16 * 3; mix++) {
             size_t koff = mix % 16, past = 1 + mix / 16 * 20, start = COPY_AREA - reach;
 

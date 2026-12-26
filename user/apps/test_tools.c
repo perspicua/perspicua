@@ -610,6 +610,12 @@ static void test_small_tools(void)
           outputs(NULL,
                   "00000000  41 42 43 0a                                       |ABC.|\n00000004\n",
                   (char *[]){"hd", FS "/h", NULL}));
+    check("hd reads stdin across short lines",
+          outputs("0123456789abcdefXY",
+                  "00000000  30 31 32 33 34 35 36 37  38 39 61 62 63 64 65 66  "
+                  "|0123456789abcdef|\n00000010  58 59                              "
+                  "               |XY|\n00000012\n",
+                  (char *[]){"hd", NULL}));
     write_file(FS "/rep", 48);
     check("hd collapses repeated lines", outputs(NULL,
                                                  "00000000  78 78 78 78 78 78 78 78  78 78 78 78 "

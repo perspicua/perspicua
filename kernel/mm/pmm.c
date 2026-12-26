@@ -25,7 +25,8 @@
 
 #define PMM_PFN_NULL 0xFFFFFFFFU
 
-#define PMM_PAGE_SLAB 0x01U
+#define PMM_PAGE_SLAB     0x01U
+#define PMM_PAGE_RESERVED 0x02U // set by pmm_init, for good
 
 struct pmm_page {
     uint32_t next;
@@ -136,7 +137,7 @@ static int range_overlaps_reserved_pfns(unsigned long start_pfn, unsigned long e
 
 static inline int pfn_is_reserved(unsigned long pfn)
 {
-    return range_overlaps_reserved_pfns(pfn, pfn + 1);
+    return (__atomic_load_n(&pmm_page_array[pfn].flags, __ATOMIC_RELAXED) & PMM_PAGE_RESERVED) != 0;
 }
 
 static void pmm_list_add(unsigned int order, unsigned long pfn)
@@ -409,7 +410,8 @@ void pmm_init(void)
 
     unsigned long pfn = 0;
     while (pfn < pmm_num_pages) {
-        if (pfn_is_reserved(pfn)) {
+        if (range_overlaps_reserved_pfns(pfn, pfn + 1)) {
+            pmm_page_array[pfn].flags = PMM_PAGE_RESERVED;
             pfn++;
             continue;
         }
@@ -656,7 +658,8 @@ int pmm_is_managed(void *ptr)
     return pfn < pmm_num_pages && !pfn_is_reserved(pfn);
 }
 
-// From the page's metadata, never its contents, which belong to whoever allocated it.
+// From the page's metadata, never its contents, which belong to whoever allocated it. No lock:
+// the flag does not change while the caller holds an object in the page.
 int pmm_is_slab(void *ptr)
 {
     if (!pmm_is_managed(ptr)) {
@@ -664,10 +667,7 @@ int pmm_is_slab(void *ptr)
     }
 
     unsigned long pfn = V2P((unsigned long)ptr) / PAGE_SIZE;
-    unsigned long irq = spin_lock_irqsave(&pmm_lock);
-    int is_slab = (pmm_page_array[pfn].flags & PMM_PAGE_SLAB) != 0;
-    spin_unlock_irqrestore(&pmm_lock, irq);
-    return is_slab;
+    return (__atomic_load_n(&pmm_page_array[pfn].flags, __ATOMIC_ACQUIRE) & PMM_PAGE_SLAB) != 0;
 }
 
 void pmm_set_slab(void *ptr, int is_slab)
@@ -684,11 +684,7 @@ void pmm_set_slab(void *ptr, int is_slab)
         PANIC("pmm: slab flag set on a free page");
     }
 
-    if (is_slab) {
-        pmm_page_array[pfn].flags |= PMM_PAGE_SLAB;
-    } else {
-        pmm_page_array[pfn].flags &= (uint8_t)~PMM_PAGE_SLAB;
-    }
+    __atomic_store_n(&pmm_page_array[pfn].flags, is_slab ? PMM_PAGE_SLAB : 0, __ATOMIC_RELEASE);
 
     spin_unlock_irqrestore(&pmm_lock, irq);
 }

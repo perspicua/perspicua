@@ -30,47 +30,58 @@ static void print_line(unsigned long offset, const unsigned char *buf, int n)
     printf("|\n");
 }
 
+// Prints the n bytes at offset, or a * for the first of the full lines that repeat the last one.
+static void dump_line(unsigned long offset, const unsigned char *line, int n)
+{
+    static unsigned char prev[16];
+    static int have_prev, squelched;
+
+    // Only full lines collapse, so a partial last line always shows.
+    if (n == 16 && have_prev && memcmp(line, prev, 16) == 0) {
+        if (!squelched) {
+            printf("*\n");
+            squelched = 1;
+        }
+        return;
+    }
+    squelched = 0;
+    print_line(offset, line, n);
+    memcpy(prev, line, (size_t)n);
+    have_prev = n == 16;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
-        fprintf(stderr, "usage: hd <file>\n");
-        return 1;
-    }
-
-    int fd = open(argv[1], O_RDONLY);
+    const char *name = argc > 1 ? argv[1] : "stdin";
+    int fd = argc > 1 ? open(argv[1], O_RDONLY) : 0;
     if (fd < 0) {
-        fprintf(stderr, "hd: cannot open %s\n", argv[1]);
+        fprintf(stderr, "hd: cannot open %s\n", name);
         return 1;
     }
 
-    unsigned char buf[16], prev[16];
-    int n, have_prev = 0, squelched = 0;
+    static unsigned char buf[4096];
     unsigned long offset = 0;
-
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        // Only full lines collapse, so a partial last line always shows.
-        if (n == 16 && have_prev && memcmp(buf, prev, 16) == 0) {
-            if (!squelched) {
-                printf("*\n");
-                squelched = 1;
-            }
-            offset += (unsigned long)n;
-            continue;
+    int held = 0; // read, but short of a full line
+    int n;
+    while ((n = read(fd, buf + held, sizeof(buf) - (size_t)held)) > 0) {
+        held += n;
+        int at = 0;
+        for (; held - at >= 16; at += 16) {
+            dump_line(offset, buf + at, 16);
+            offset += 16;
         }
-
-        squelched = 0;
-        print_line(offset, buf, n);
-        memcpy(prev, buf, (size_t)n);
-        have_prev = (n == 16);
-        offset += (unsigned long)n;
+        held -= at;
+        memmove(buf, buf + at, (size_t)held);
     }
 
     if (n < 0) {
-        fprintf(stderr, "hd: %s: %s\n", argv[1], strerror(errno));
-        close(fd);
+        fprintf(stderr, "hd: %s: %s\n", name, strerror(errno));
         return 1;
     }
+    if (held > 0) {
+        dump_line(offset, buf, held);
+        offset += (unsigned long)held;
+    }
     printf("%08lx\n", offset);
-    close(fd);
     return 0;
 }
