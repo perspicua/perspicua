@@ -57,8 +57,8 @@ struct name_entry {
     char name[];
 };
 
-#define NAME_CACHE_MAX  256
-#define NAME_CACHE_HASH 128
+#define NAME_CACHE_MAX  512
+#define NAME_CACHE_HASH 256
 
 static struct name_entry *name_hash[NAME_CACHE_HASH];
 static struct name_entry *name_lru_head;
