@@ -380,6 +380,31 @@ static void ref_task(void *arg)
     ref_task_ran = 1;
 }
 
+static volatile int order_ran[4];
+static int order_count;
+
+struct order_arg {
+    int id;
+    struct completion *go; // waited for first, or NULL
+};
+
+static void order_task(void *p)
+{
+    struct order_arg *arg = p;
+    if (arg->go) {
+        completion_wait(arg->go);
+    }
+    order_ran[__atomic_fetch_add(&order_count, 1, __ATOMIC_ACQ_REL)] = arg->id;
+}
+
+static volatile int wake_fired;
+
+static void wake_from_timer(void *go)
+{
+    complete(go);
+    wake_fired = 1;
+}
+
 void test_scheduler(void)
 {
     TEST_SUITE_BEGIN("Scheduler");
@@ -1068,6 +1093,65 @@ void test_scheduler(void)
             TEST_ASSERT_EQ("ref: the stack is allocated", pmm_page_refcount(stack), 1);
             sched_task_put(t);
             TEST_ASSERT_EQ("ref: the last put frees the stack", pmm_page_refcount(stack), 0);
+        }
+    }
+
+    // woken tasks run before new ones, each kind in its own order
+    {
+        static struct completion go[2];
+        static struct order_arg args[4] = {{0, &go[0]}, {1, &go[1]}, {2, NULL}, {3, NULL}};
+        struct task *t[4];
+        order_count = 0;
+        int made = 1;
+        for (int i = 0; i < 4; i++) {
+            t[i] = sched_task_get(sched_create_kernel_task(order_task, &args[i], SCHED_ANY_CPU));
+            made &= t[i] != NULL;
+        }
+        TEST_ASSERT("order: tasks created", made);
+        if (made) {
+            for (int i = 0; i < 2; i++) {
+                completion_init(&go[i]);
+                sched_enqueue(t[i]);
+                WAIT_UNTIL(task_blocked(t[i]) && t[i]->on_core == -1);
+            }
+            // No other core takes a kernel task, so the four wait here until IRQs are back on.
+            unsigned long flags = irq_save();
+            sched_enqueue(t[2]);
+            sched_enqueue(t[3]);
+            complete(&go[0]);
+            complete(&go[1]);
+            irq_restore(flags);
+            WAIT_UNTIL(__atomic_load_n(&order_count, __ATOMIC_ACQUIRE) == 4);
+            TEST_ASSERT_EQ("order: the first woken", order_ran[0], 0);
+            TEST_ASSERT_EQ("order: then the second", order_ran[1], 1);
+            TEST_ASSERT_EQ("order: then the first new one", order_ran[2], 2);
+            TEST_ASSERT_EQ("order: then the last", order_ran[3], 3);
+            for (int i = 0; i < 4; i++) {
+                sched_task_put(t[i]);
+            }
+        }
+    }
+
+    // a task an interrupt wakes runs at once, not at the busy core's next tick
+    {
+        static struct completion go;
+        static struct order_arg arg = {7, &go};
+        static struct ktimer timer;
+        completion_init(&go);
+        ktimer_init(&timer, wake_from_timer, &go);
+        order_count = 0;
+        wake_fired = 0;
+        struct task *t = sched_task_get(sched_create_kernel_task(order_task, &arg, SCHED_ANY_CPU));
+        TEST_ASSERT("irq wake: task created", t != NULL);
+        if (t) {
+            sched_enqueue(t);
+            WAIT_UNTIL(task_blocked(t) && t->on_core == -1);
+            ktimer_arm(&timer, timer_ticks() + timer_ms_to_ticks(3));
+            while (!wake_fired) {}
+            int ran = __atomic_load_n(&order_count, __ATOMIC_ACQUIRE);
+            TEST_ASSERT_EQ("irq wake: it ran before the interrupted task went on", ran, 1);
+            WAIT_UNTIL(order_count);
+            sched_task_put(t);
         }
     }
 
