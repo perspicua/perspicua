@@ -11,6 +11,10 @@ void fb_console_init(void);
 
 void fb_console_write(const char *buf, size_t n);
 
+// For the panic report, once the other cores are told to halt: takes no lock, since a halted core
+// may hold it, and shows the text even where a program was drawing.
+void fb_console_panic_write(const char *buf, size_t n);
+
 // Keeps console text off the screen while a program draws there. What was written meanwhile shows
 // with the first write after; the serial side is unaffected.
 void fb_console_hide(int hidden);

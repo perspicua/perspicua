@@ -61,7 +61,7 @@ KERNEL_SUITES=(
     "Reboot:8"
     "SD Driver:48"
     "Page Cache:32"
-    "Block Requests:31"
+    "Block Requests:34"
     "Mailbox:4"
     "MMU Dynamic Mapping:46"
     "MMU Per-Process Page Tables:86"
@@ -88,7 +88,7 @@ KERNEL_SUITES=(
     "RWSEM-MultiTask:48"
     "Spinlock-MultiTask:3"
     "Per-CPU:6"
-    "TTY:22"
+    "TTY:24"
     "Kernel Timers:23"
     "Kernel Threads:17"
     "Hung Task:14"
@@ -109,12 +109,12 @@ LOCKDEP_MARKER="lockdep: initialized kernel lock dependency validator"
 # command's first word names the suite: it must print "<name>: all N tests passed" and exit 0.
 USER_SUITES=(
     "test_restart:20"
-    "test_tools:164"
+    "test_tools:168"
     "test_libc:461"
-    "test_syscall:251"
+    "test_syscall:258"
     "test_fcntl:13"
     "test_stop_cont:43"
-    "test_sh:52"
+    "test_sh:56"
     "stress -s 1:1290"
 )
 
@@ -289,6 +289,7 @@ if [ "$suites_finished" -eq 1 ]; then
     wait_briefly '^LE-D-\.$' 10 || job_control_failures+=("Ctrl-D did not leave the shell")
 
     printf 'sh &\n' >&3
+    wait_briefly '^\[[0-9][0-9]*\]$' 10 || job_control_failures+=("& did not print the job's group")
     printf 'echo JC-BGSH\n' >&3
     wait_briefly '^JC-BGSH$' 10 || job_control_failures+=("a background sh took the terminal")
 

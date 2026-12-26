@@ -118,6 +118,21 @@ static void test_head_tail(void)
     check("tail -n 0", outputs(fifteen, "", (char *[]){"tail", "-n", "0", NULL}));
 }
 
+static void test_dmesg(void)
+{
+    char out[OUT_MAX];
+    check("dmesg", run(NULL, out, (char *[]){"dmesg", NULL}) == 0 && out[0] == '[');
+    check("dmesg -n refuses an unknown level",
+          run(NULL, out, (char *[]){"dmesg", "-n", "loud", NULL}) == 1);
+
+    char was[OUT_MAX] = "";
+    run(NULL, was, (char *[]){"cat", "/proc/loglevel", NULL});
+    was[strcspn(was, "\n")] = '\0';
+    check("dmesg -n", run(NULL, out, (char *[]){"dmesg", "-n", "err", NULL}) == 0
+                          && outputs(NULL, "err\n", (char *[]){"cat", "/proc/loglevel", NULL}));
+    check("dmesg -n puts it back", run(NULL, out, (char *[]){"dmesg", "-n", was, NULL}) == 0);
+}
+
 static void test_sort_uniq(void)
 {
     check("sort", outputs("b\na\nc\n", "a\nb\nc\n", (char *[]){"sort", NULL}));
@@ -853,6 +868,7 @@ int main(void)
     test_sort_uniq();
     test_seq_sleep_clear();
     test_free_uptime();
+    test_dmesg();
     test_strace();
     test_clock();
     test_kfetch();

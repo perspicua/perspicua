@@ -1003,7 +1003,7 @@ struct vfs_file *vfs_open_file(const char *path, int flags, uint32_t pid, int *e
 // Gives file the lowest free descriptor; with file NULL, only looks for one.
 static int fd_install(struct process *p, struct vfs_file *file, int flags)
 {
-    int slot = -ENFILE;
+    int slot = -EMFILE;
     unsigned long irq = spin_lock_irqsave(&p->fd_lock);
     for (int i = 0; i < VFS_MAX_FDS && slot < 0; i++) {
         if (!p->fd_table[i]) {

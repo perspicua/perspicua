@@ -582,10 +582,10 @@ void test_vfs(void)
             vfs_close(fds[--n]);
         }
         struct stat st = {0};
-        TEST_ASSERT_EQ("no descriptor: open fails", refused, -ENFILE);
+        TEST_ASSERT_EQ("no descriptor: open fails", refused, -EMFILE);
         TEST_ASSERT_EQ("no descriptor: and does not truncate",
                        vfs_stat(SCRATCH_FILE, &st) == 0 ? (int)st.st_size : -1, 29);
-        TEST_ASSERT_EQ("no descriptor: nor create", no_new, -ENFILE);
+        TEST_ASSERT_EQ("no descriptor: nor create", no_new, -EMFILE);
         TEST_ASSERT_EQ("no descriptor: no file was made", vfs_stat("/tnofd.tmp", &st), -ENOENT);
     }
 

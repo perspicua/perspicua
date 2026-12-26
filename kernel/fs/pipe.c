@@ -308,7 +308,7 @@ int pipe_create(int pipefd[2])
         // Both ends are attached, so releasing them runs pipe_close and frees the pipe and node.
         vfs_file_put(f_read);
         vfs_file_put(f_write);
-        return -ENFILE;
+        return -EMFILE;
     }
 
     pipefd[0] = fd_r;

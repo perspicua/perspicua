@@ -11,8 +11,18 @@
 
 int execvp(const char *file, char *const argv[])
 {
+    static const char *const suffixes[] = {".elf", ""};
+    size_t flen = strlen(file);
+    char buf[PATH_BUF];
+
     if (strchr(file, '/')) {
-        return execve(file, argv, environ);
+        execve(file, argv, environ);
+        if (errno == ENOENT && flen + sizeof(".elf") <= sizeof(buf)) {
+            memcpy(buf, file, flen);
+            strcpy(buf + flen, ".elf");
+            execve(buf, argv, environ);
+        }
+        return -1;
     }
 
     const char *path = getenv("PATH");
@@ -20,9 +30,6 @@ int execvp(const char *file, char *const argv[])
         path = "/bin:/";
     }
 
-    static const char *const suffixes[] = {".elf", ""};
-    size_t flen = strlen(file);
-    char buf[PATH_BUF];
     int denied = 0;
 
     while (*path) {

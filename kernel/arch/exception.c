@@ -50,6 +50,9 @@ extern unsigned long __ex_table_end[];
 #define FSC_EXT_ABORT_WALK 0x14
 #define FSC_ALIGNMENT      0x21
 
+// How far below its stack a program's bad access still counts as running off the end of it.
+#define USER_STACK_OVERFLOW_SPAN 0x10000UL
+
 /*
  * exception_fixup - Attempts to recover from a kernel-space fault using the
  * exception table.
@@ -176,10 +179,14 @@ static void handle_abort(struct exception_trap_frame *tf, uint32_t ec, uintptr_t
         /* A process that handles the fault gets no console output; the report
          * is for one that is about to die of it. */
         if (signal_raise_fault(sig)) {
+            uintptr_t stack = process_current()->vaddr_user_stack;
             printk("\n[FAULT] %s abort in user process (PID %d)\n",
                    is_inst ? "Instruction" : "Data", pid);
             if (far < 0x1000) {
                 printk("  Type     : Likely NULL pointer dereference (FAR < 4K)\n");
+            } else if (far < stack && stack - far <= USER_STACK_OVERFLOW_SPAN) {
+                printk("  Type     : Likely stack overflow (the stack is %d KB)\n",
+                       (int)(PROCESS_USER_STACK_PAGES * PAGE_SIZE / 1024));
             }
             printk("  FAR_EL1  : 0x%016lx\n", far);
             printk("  ELR_EL1  : 0x%016lx  (faulting PC)\n", tf->elr_el1);

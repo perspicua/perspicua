@@ -207,8 +207,9 @@ Filesystems
 Kernel log
   printk writes each message to a 64 KB ring of records (core/klog.h) before it
   waits for the console. A record is a fixed header (timer ticks, core, type,
-  length) and a payload. /proc/kmsg and kdb's dmesg render the records as text,
-  from the first message of the boot until newer ones overwrite it.
+  length) and a payload. /proc/kmsg (which `dmesg` prints) and kdb's dmesg render
+  the records as text, from the first message of the boot until newer ones
+  overwrite it.
   /proc/loglevel sets the least important message the console shows: err, warn,
   info or debug. /proc/<pid>/trace set to 1 records that process's system calls
   in the same ring, as binary entry and exit records that are only turned into

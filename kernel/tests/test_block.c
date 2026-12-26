@@ -164,5 +164,15 @@ void test_block(void)
         TEST_ASSERT("neither is in flight", pair_dev.in_flight == NULL);
     }
 
+    // the raw device ends as a file does
+    {
+        int fd = vfs_open("/dev/sd0", O_RDONLY);
+        vfs_off_t end = (vfs_off_t)(dev->block_count * dev->block_size);
+        TEST_ASSERT_EQ("seek to the last block", vfs_lseek(fd, end - BLOCK, SEEK_SET), end - BLOCK);
+        TEST_ASSERT_EQ("a read across the end is cut short", vfs_read(fd, b, sizeof(b)), BLOCK);
+        TEST_ASSERT_EQ("and the next one reads nothing", vfs_read(fd, b, sizeof(b)), 0);
+        vfs_close(fd);
+    }
+
     TEST_SUITE_END("Block Requests");
 }

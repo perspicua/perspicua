@@ -191,9 +191,16 @@ void test_tty_scheduler(void)
                     r.x == mid.x + 2 * w && fb_console_test_cell(mid.x, mid.y, 1) == ' '
                         && fb_console_test_cell(mid.x + w, mid.y, 1) == 'z');
 
-        r = feed("\xe2\x94\x80z", mid);
+        r = feed("\xe2\x82\xacz", mid);
         TEST_ASSERT("fb: a character of several bytes is one blank",
-                    r.x == mid.x + 2 * w && fb_console_test_cell(mid.x + w, mid.y, 1) == 'z');
+                    r.x == mid.x + 2 * w && fb_console_test_cell(mid.x, mid.y, 1) == ' '
+                        && fb_console_test_cell(mid.x + w, mid.y, 1) == 'z');
+        r = feed("\xe2\x94\x80\xe2\x94\x82\xe2\x94\x9c", mid);
+        TEST_ASSERT("fb: lines are drawn as - | +",
+                    r.x == mid.x + 3 * w && fb_console_test_cell(mid.x, mid.y, 1) == '-'
+                        && fb_console_test_cell(mid.x + w, mid.y, 1) == '|'
+                        && fb_console_test_cell(mid.x + 2 * w, mid.y, 1) == '+');
+        feed("azz", mid);
 
         fb_console_hide(1);
         feed("hid", mid);
@@ -203,6 +210,12 @@ void test_tty_scheduler(void)
         feed("", mid);
         TEST_ASSERT("fb: what was written meanwhile shows after it",
                     fb_console_test_cell(mid.x + w, mid.y, 1) == 'i');
+
+        fb_console_hide(1);
+        fb_console_panic_write("\033[HP", 4);
+        TEST_ASSERT("fb: a panic takes the screen back",
+                    fb_console_test_cell(home.x, home.y, 1) == 'P');
+        fb_console_hide(0);
     }
 
     TEST_SUITE_END("TTY");

@@ -457,10 +457,10 @@ static int64_t gettimeofday_handler(struct exception_trap_frame *tf)
 {
     struct timeval *tv = (struct timeval *)tf->x[0];
 
-    unsigned long ms = timer_get_system_time();
+    uint64_t ns = timer_get_time_ns();
     struct timeval ktv;
-    ktv.tv_sec = timer_boot_epoch() + (time_t)(ms / 1000);
-    ktv.tv_usec = (long)((ms % 1000) * 1000);
+    ktv.tv_sec = timer_boot_epoch() + (time_t)(ns / 1000000000);
+    ktv.tv_usec = (long)(ns % 1000000000 / 1000);
 
     if (copy_out(tv, &ktv, sizeof(struct timeval)) != 0) {
         return -EFAULT;
@@ -478,10 +478,10 @@ static int64_t clock_gettime_handler(struct exception_trap_frame *tf)
         return -EINVAL;
     }
 
-    unsigned long ms = timer_get_system_time();
+    uint64_t ns = timer_get_time_ns();
     struct timespec ktp;
-    ktp.tv_sec = (time_t)(ms / 1000) + (clk_id == CLOCK_REALTIME ? timer_boot_epoch() : 0);
-    ktp.tv_nsec = (long)((ms % 1000) * 1000000);
+    ktp.tv_sec = (time_t)(ns / 1000000000) + (clk_id == CLOCK_REALTIME ? timer_boot_epoch() : 0);
+    ktp.tv_nsec = (long)(ns % 1000000000);
 
     if (copy_out(tp, &ktp, sizeof(struct timespec)) != 0) {
         return -EFAULT;

@@ -73,6 +73,13 @@ int main(void)
            "; echo $?",
            "l1\nl2\n1\n", 0);
 
+    // sh FILE does so too, and leaves stdin to the script's own commands.
+    EXPECT("echo 'cat; 3> /dev/null; echo l2; false' > " SCRATCH "; echo in | sh " SCRATCH
+           "; echo $?",
+           "in\nl2\n1\n", 0);
+    EXPECT("sh /tsh_none; echo $?", "sh: /tsh_none: No such file or directory\n127\n", 0);
+    EXPECT("sh /bin; echo $?", "sh: /bin: Is a directory\n126\n", 0);
+
     // & ends a command and runs it in the background, attached to its word or not.
     EXPECT("false & echo $?", "0\n", 0);
     EXPECT("sleep 1& echo b", "b\n", 0);
@@ -115,6 +122,9 @@ int main(void)
     EXPECT("echo hi > " SCRATCH "; " SCRATCH "; echo $?",
            "sh: " SCRATCH ": Exec format error\n126\n", 0);
     EXPECT("/tsh_none; echo $?", "sh: /tsh_none: No such file or directory\n127\n", 0);
+
+    // A path finds a program without its .elf, as a bare name does.
+    EXPECT("/bin/seq 2; cd /bin; ./seq 1", "1\n2\n1\n", 0);
 
     // true, false and : run in a pipeline, as everything else does.
     EXPECT("echo hi | true; echo $?", "0\n", 0);
