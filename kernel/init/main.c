@@ -12,6 +12,8 @@
 #include "arch/irq.h"
 
 #include "build_info.h"
+#include "core/cmdline.h"
+#include "core/klog.h"
 #include "core/lock.h"
 #include "core/lockdep.h"
 #include "core/timer.h"
@@ -138,6 +140,9 @@ __attribute__((used)) int main(uintptr_t global_dtb_ptr)
 {
     // Stage 0: Devicetree parser initialization
     fdt_init(global_dtb_ptr);
+    if (cmdline_has("quiet")) {
+        klog_set_level(KLOG_WARN);
+    }
 
     // Stage 1: Basic hardware and console bring-up
     driver_probe_core();

@@ -211,7 +211,8 @@ Kernel log
   the records as text, from the first message of the boot until newer ones
   overwrite it.
   /proc/loglevel sets the least important message the console shows: err, warn,
-  info or debug. /proc/<pid>/trace set to 1 records that process's system calls
+  info or debug; quiet on the boot command line starts it at warn.
+  /proc/<pid>/trace set to 1 records that process's system calls
   in the same ring, as binary entry and exit records that are only turned into
   text when read; `strace cmd` runs a command that way and prints its calls.
 
