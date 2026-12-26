@@ -416,8 +416,9 @@ static struct vfs_vnode late_root = {
 static volatile int racers_stop;
 static volatile int racers_running;
 
-static void look_up_until_stopped(void)
+static void look_up_until_stopped(void *arg)
 {
+    (void)arg;
     while (!racers_stop) {
         vfs_vnode_put(resolve("/trace_dir/name"));
         vfs_vnode_put(resolve("/trace_dir/other"));
@@ -440,8 +441,13 @@ static void test_lookup_races(void)
     vfs_mkdir("/trace_dir");
     racers_stop = 0;
     racers_running = 2;
-    sched_create_task(look_up_until_stopped);
-    sched_create_task(look_up_until_stopped);
+    struct task *racers[2];
+    for (int i = 0; i < 2; i++) {
+        racers[i] = sched_create_kernel_task(look_up_until_stopped, NULL, SCHED_ANY_CPU);
+        if (racers[i]) {
+            sched_enqueue(sched_task_get(racers[i]));
+        }
+    }
 
     for (int i = 0; i < 40; i++) {
         make_file("/trace_dir/name", "x");
@@ -454,6 +460,11 @@ static void test_lookup_races(void)
     }
     racers_stop = 1;
     WAIT_UNTIL(racers_running == 0);
+    // Gone for good, or their memory is freed in the middle of the leak test that follows.
+    for (int i = 0; i < 2; i++) {
+        WAIT_UNTIL(!racers[i] || !sched_test_task_linked(racers[i]));
+        sched_task_put(racers[i]);
+    }
     TEST_ASSERT_EQ("races: every change is seen at once", wrong, 0);
     TEST_ASSERT_EQ("races: the lookups ended", racers_running, 0);
     TEST_ASSERT_EQ("races: clean up", vfs_rmdir("/trace_dir"), 0);
