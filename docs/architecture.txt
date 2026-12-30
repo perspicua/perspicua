@@ -171,7 +171,8 @@ Scheduling and processes
   itself does. It starts after the boot-time test suites: its task stays on the
   heap, and the heap suite's placement checks depend on the layout boot leaves.
   A task that becomes runnable kicks an idle core with an IPI, so it runs at
-  once rather than at that core's next tick; a busy core is left its slice. The
+  once rather than at that core's next tick. With every core busy, a task woken
+  by an interrupt preempts what that interrupted; any other waits its turn. The
   IPIs are named in core/ipi.h, which also has smp_call, to run a function on
   another core and wait for it.
   A process owns an address space, a file-descriptor table, and signal state;
