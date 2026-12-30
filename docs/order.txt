@@ -43,11 +43,15 @@ later items assumed and no item built (Phase 2 items 13-17, Phase 3 items
 8-12), and named the mechanisms Phase 6 needs before its claims can hold.
 Three Phase 7 items that fail vision.txt's own test moved to the BACKLOG.
 
-Item numbers are stable, because code comments, commits and vision.txt cite
-them: a moved item leaves a pointer behind, a new item takes a new number at
-the end of its phase, and no number is reused. Where that leaves a phase's
-list out of build order, the phase opens with a WORKING ORDER line, and that
-line is the order.
+Item numbers are stable, because commits and vision.txt cite them: a moved
+item leaves a pointer behind, a new item takes a new number at the end of its
+phase, and no number is reused. Where that leaves a phase's list out of build
+order, the phase opens with a WORKING ORDER line, and that line is the order.
+
+A finished item keeps its number and title and loses its text, which would
+otherwise go on describing the tree as it was. Before cutting it, move what a
+reader of the code needs to architecture.txt, and what a later item needs to
+that item. The full text stays in this file's git history.
 
 ================================================================================
 PHASE 0: CLEAN THE SHAPE  [COMPLETE]
@@ -107,205 +111,13 @@ hardware table, filled in from a run on a real Pi.
 ================================================================================
 
    1. Generic wait-queue / condition-variable primitive [DONE]  (IMP-007, part 1)
-      Effort: M | Unlocks: select/poll, futexes, every future blocking driver
-      Scope: one struct wait_queue with wq_wait_event{,_interruptible,_timeout,
-        _locked,_interruptible_locked}(wq, condition) / wq_wake_one /
-        wq_wake_all, correct prepare-to-wait/finish-wait ordering, a condition
-        re-check loop, and signal-interruptibility (returns -ERESTARTSYS for the
-        restart path).
-      Done: tty, pipe, sd, AND kmutex are all converted to it and their bespoke
-        queues are deleted; a test covers wake, signal-interrupt, and spurious
-        wakeup.
-      Note: waiters link a struct wait_entry on their own stack, not the task, so
-        poll can later sleep on several queues at once; task->wait_next is gone.
-        An entry on two queues PANICs. A waker never touches an entry outside
-        wq->lock, and wq_finish always takes it, so no frame is written after
-        it returns. Wake-before-blocking-for-space stays at the call site (pipe),
-        since only the caller knows which other queue to wake.
-        The ->poll(file, wq) readiness hook rides on this — see Phase 3 item 1.
-
    2. Sleeping-lock family [DONE]
-      Effort: M | Unlocks: scalable read-mostly structures; safe long critical sections
-      Scope: built on the wait queue: ksem (counting semaphore with a lock-free
-        trydown), completion (complete hands out one pass; complete_all latches
-        open through COMPLETION_ALL), and rwsem (writer-preferring). lockdep
-        tracks sleeping locks per task, checks might_sleep at every sleeping
-        entry point, and asserts no sleeping lock is held returning to EL0 or
-        at task exit.
-      Done: FAT32's coarse kmutex can be split (e.g. rwsem for lookups) without
-        hand-rolling anything: the primitives are in place, and the FAT32 split
-        itself waits for item 5 (see Note).
-      Note: ksem and completion have no owner, so lockdep only checks might_sleep
-        for them. Sleeping-lock keys in lockdep are tagged with | 1, so a lock
-        never shares a graph node with its own guard spinlock. A recursive
-        down_read counts as a violation, because it deadlocks behind a waiting
-        writer.
-        The FAT32 audit: lookup calls open_track; revalidate runs on every read
-        and, after any entry-changing operation (every write is one), re-walks
-        the parent directory and rewrites the vnode; eviction never writes back
-        (item 5 removed that branch from pagecache.c); release can free a
-        cluster chain.
-        The prerequisites for a split: (a) a spinlock for fat32_opens;
-        (b) revalidate kept off the read path; (c) no writeback started while
-        holding the FS lock.
-
    3. preempt_count and a preemptible syscall path [DONE]              (IMP-003)
-      Effort: M-L | Unlocks: a genuinely preemptive kernel (Phase 5 item 3)
-      Scope: preempt_count belongs to the task, behind preempt_disable and
-        preempt_enable, and an unbalanced unlock panics; TPIDR_EL1 is zeroed
-        at el1_entry; the IRQ dispatcher is the only place that decides whether
-        to reschedule, and a refused request sets need_resched; the request is
-        served at the final preempt_enable (IRQs on, not in a handler), at the
-        next interrupt exit, and in ret_to_user; spin_unlock_irqrestore restores
-        IRQs before enabling preemption.
-      Done: holding a plain spinlock across a timer tick can no longer schedule;
-        schedule() asserts preempt_count == 0 across every path, not only the
-        voluntary ones, wired into the existing lockdep infrastructure, and the
-        test suite runs clean with it armed.
-      Note: exception_sync_handler unmasks IRQs for an EL0 trap once it has
-        read ESR and FAR, so syscalls are preemptible outside spinlocks; SD I/O
-        holds a sleeping mutex, not a spinlock. fb_console_lock, the one plain
-        spin_lock held with IRQs on at runtime, cannot be switched out while
-        held, because preempt_count holds. A wakeup reaches an idle core by
-        IPI (item 14), and a busy one at its next tick.
-
    4. Graceful out-of-memory handling [DONE]
-      Effort: M | Unlocks: a kernel that degrades instead of dying
-      Scope: replace PANIC-on-allocation-failure with unwinding error returns;
-        define an OOM policy for user allocations.
-      Done: a fault-injected allocation failure returns -ENOMEM to userspace
-        instead of taking down the machine.
-      Note: alloc_table_page() callers, process_create_from_file, process_fork,
-        elf_load and sched_create_task return -ENOMEM; boot-time init (heap_init,
-        slab_init, the idle tasks) still PANICs, before userspace exists. A CoW
-        allocation failure SIGKILLs the faulting process.
-
    5. Unified buffer cache [DONE]                                 (IMP-009, part 1)
-      Effort: M-L | Unlocks: demand paging; halves cache memory
-      Scope: collapse the page cache and block cache into one cache; the FS reads
-        through it. Move FAT-table and directory reads off raw read_blocks and
-        onto the cache, and cache the cluster chain per open vnode so sequential
-        reads stop re-walking it. Add a validation layer at the block-device
-        boundary that range-checks every LBA against the device size and returns
-        -EIO rather than trusting its caller.
-      Done: one cache layer, one writeback path, one eviction policy; FAT32 reads
-        no longer populate two caches with the same bytes, and a directory scan
-        does not re-read sectors the cache already holds.
-      Note: fs/pagecache.c keys on (node->ops, node->internal_info, page_index);
-        driver/block.c keys on (dev, block_nr). A FAT32 read currently populates
-        BOTH. Keep the pin/refcount discipline the page cache already has — pages
-        handed out must not be evictable. The LBA validation matters because
-        nothing today checks a cluster number or sector address derived from disk
-        content before it becomes a block read; on-disk data is untrusted input.
-        Once this lands, split fat32_lock into an rwsem, with prerequisites
-        (a) to (c) from item 2's note. This item handles (c) itself.
-        As built: the page cache holds both kinds of page, keyed by (owner ops,
-        owner id, page index), where a device page is 4 KB of a block device's
-        blocks. FAT and directory sectors are read through device pages; file
-        data goes straight from the device into the file's page; every write
-        goes through to the device and updates any cached device page, so a
-        device page is never dirty. Mounting drops the device's pages. The
-        block layer checks every request in block_device_register's wrapper,
-        so the SD driver's own -EINVAL check is now a second line. The chain
-        cache is a cursor (last cluster index reached, and its cluster) kept
-        per open file in fat32_opens rather than per vnode, so a truncate
-        through one vnode resets it for every vnode of the file. Prerequisite
-        (c): eviction takes only clean, unpinned pages and never writes back,
-        and truncate uses pagecache_truncate, which drops and zeroes without
-        writeback. pagecache_writeback, pagecache_sync and pagecache_invalidate
-        still write back, and must not be called under fat32_lock.
-
    6. VFS inode / dentry cache with refcounted vnodes, and a mount object [DONE]
-      Effort: M-L | Unlocks: hardlinks, safe rename, stable inode identity, perf
-      Scope: cache vnodes by stable identity (they are already refcounted
-        through vfs_vnode_put) and add a name cache. Give each mount an
-        allocated object holding the filesystem's operations, its private
-        state, its root and the vnode it covers, so that crossing a mount is a
-        property of the covered vnode and not of the path string.
-      Done: opening the same file twice yields the same vnode; a directory scan
-        isn't re-read from disk on every lookup; a filesystem mounted below a
-        subdirectory is reached by a relative path as well as an absolute one.
-      As built: a file has one vnode for as long as anything refers to it.
-        FAT32 finds it again by start cluster, or by the place of its directory
-        entry while it is empty, and keeps that place, so a size change or a
-        stat goes straight to the entry and follows a rename. procfs vnodes are
-        matched by directory and name in the VFS. The name cache holds 256
-        answers, missing names included, for a filesystem that sets
-        names_cached; one mutex, vfs_tree_mutex, serialises every change to a
-        directory. struct vfs_mount is the mount object. A walk crosses a mount
-        when it reaches the covered vnode; a name the filesystem does not have
-        (/dev and /proc on the card) gets a vnode of the VFS's own to cover.
-        There is still one FAT32 volume (current_fs): Phase 4 item 9 moves it
-        to the mount's fs_private.
-
    7. Robust and fast user-memory access [DONE]                       (IMP-005)
-      Effort: M | Unlocks: safety once threads share an address space; every
-        syscall gets cheaper
-      Scope: treat syscall_validate_user_buffer() as advisory; make the
-        fault-fixup copy_to/from_user path the source of truth; uniform access_ok
-        range checks. Rewrite the copy routines to align the destination and then
-        move 16 bytes per iteration with ldtr x/sttr x pairs, with a byte-wise
-        head and tail, each carrying its own __ex_table entry that reports the
-        correct residual count. Mask user pointers against the address-space
-        bound before use. Have copy_to/from_user assert, beside
-        lockdep_might_sleep, that no spinlock is held. Stop bouncing where the
-        callee can take the user buffer itself, starting with cached file
-        data, the bulk path.
-      Done: no syscall depends on a pre-check that a concurrent unmap can
-        invalidate, a bulk read is not bounded by a per-byte loop, a file read
-        copies once (cache page to user memory), and the suites run clean with
-        the no-spinlock assertion armed.
-      Note: syscall_validate_user_buffer walks the page tables then drops the
-        lock before the copy — a TOCTOU that only bites once two tasks share a
-        pgd. It is also largely redundant: the fixup path already catches the
-        fault, which is what makes deleting most of it safe. uaccess.S copies ONE
-        BYTE AT A TIME with ldtrb/sttrb, so a 4 MB read() is 4 million iterations
-        of a 4-instruction loop — and every syscall pays it twice, into the
-        bounce buffer and out. The Cortex-A72 is ARMv8.0 and has no PAN, so the
-        bounds check and the ldtr/sttr fixups are the only guard against a stray
-        kernel access to user memory; the pointer masking blunts speculative
-        out-of-bounds reads. Phase 5 item 5 covers the rest of that hardening.
-        read() and write() bounce the whole request, up to
-        SYSCALL_MAX_RW_SIZE (1 MB), through a kernel buffer (the page
-        allocator for a page or more, the heap below), copying in and out.
-        A read whose copy-out fails has still consumed what it took from a
-        pipe or the tty; copying straight into user memory fixes that.
-        That bounce is also what lets the tty and the pipe move bytes under
-        their spinlocks, so those two keep it until they are restructured;
-        the effort rose from S-M with this scope. The assertion is cheap now
-        and load-bearing later: once Phase 4 item 3 lands, a user copy can
-        sleep for a page.
-      As built: copy_to/from_user and strncpy_from_user (arch/uaccess.c) check
-        the range, mask the pointer and assert that no spinlock is held, then
-        call the copies in uaccess.S. Those move 16 bytes per iteration; a fault
-        in that loop drops to the byte loop, which stops at the exact byte.
-        syscall_validate_user_buffer stays only as a hint, where failing early
-        saves something: a pipe, tty or directory read that would lose what it
-        took, waitpid before it waits, and a new signal stack. Files gained a
-        read_user op, which FAT32 has: its reads copy from the cache page to the
-        user's, and one that meets an unmapped page returns the bytes before
-        it. Writes still go through the kernel buffer.
-
    8. dmesg ring buffer [DONE]                                        (V1 seed)
-      Effort: S-M | Unlocks: the boot log after the fact; the recorder's format
-      Scope: an in-memory record ring exposed as /proc/kmsg or a dmesg syscall;
-        symbolize the faulting PC (ELR) in the panic report.
-      Done: the boot log reads back after boot, and a panic report names the
-        function that faulted.
-      Note: core/klog.h. This ring is the embryo of the flight recorder
-        (vision.txt, V1): each record is a fixed 16-byte header (timestamp in
-        timer ticks, cpu, event type, length) plus payload, so the binary
-        events of Phase 3 item 13 are new types rather than a rewrite. kdb's
-        dmesg and /proc/kmsg consume records, not newline scans. The ring
-        header is two byte counts, tail and head, and nothing in it is an
-        address, which a test checks by reading a ring copied elsewhere: Phase
-        3 item 14 moves the backing store into RAM that the next boot reads
-        back, and adds the magic and CRC that make it trustworthy.
-        The ring is static and 64 KB, so it holds what is printed before the
-        UART is up. It is one ring under a spinlock; the per-core rings are
-        item 13's. printk formats at the producer and cuts a record at 256
-        bytes, though the console gets the whole message. The panic report
-        itself is not recorded: panic.c writes to the UART alone.
 
    9. Hung-task / watchdog detector                                   (V1 seed)
       Effort: S-M | Unlocks: deadlocks surface instead of hanging silently; the
@@ -353,211 +165,13 @@ hardware table, filled in from a run on a real Pi.
         probe and checks the second boot's report.
 
   10. Per-CPU data API [DONE]
-      Effort: S-M | Unlocks: cleaner SMP code; prerequisite for scalable counters
-      Scope: a small this_cpu()/per_cpu() abstraction whose accessors assert,
-        under lockdep, that preemption is off.
-      Note: core/percpu.h. DEFINE_PER_CPU makes a table indexed by cpu_id(),
-        since TPIDR_EL1 already holds the current task, with each core's copy on
-        its own cache lines and its name prefixed so that bare indexing does not
-        compile. The run queues and the other per-core state in sched.c,
-        irq_depth, the interrupt counts, cpu_asid_gen, lockdep's held locks and
-        item 13's timer queues use it. per_cpu() asserts as this_cpu() does, so
-        a reader of another core's copy, such as /proc/schedstat, masks IRQs to
-        take its snapshot.
-        Still bare arrays: exception_stacks, which vector.S indexes, and
-        sched_boot_tasks, which is storage for the boot tasks.
-
   11. Reference-counted task and process objects [DONE]                (IMP-004)
-      Effort: M-L | Unlocks: closes a whole bug class instead of one site at a time
-      Scope: give struct task an atomic_t refcount with get_task/put_task around
-        every stored pointer, the final put doing the stack free and heap_free.
-        Establish the rule that a task is unlinked from every list before its last
-        reference drops, and add a debug-build task_on_any_list() assertion in the
-        destructor. Do the same for struct process. Allocate pids from a
-        counter and look processes up by id, so that a pid stops being a
-        process-table index.
-      Done: a task freed while any queue still holds a pointer to it trips an
-        assertion in debug builds rather than corrupting memory in release ones,
-        and a pid is not handed out again while anything still holds the
-        process it named.
-      Note: three of the six critical audit findings were the same bug — an object
-        freed while another subsystem still held a pointer. struct task is
-        reachable from run queues, a core's timer queue (its sleep_timer),
-        sched_prev_task[], sched_cleanup[], process_table[]->main_task, and
-        through wait_entry->task while it waits, and is freed based on a single
-        core's view of its state.
-        Patching each site individually will not hold as more wait queues
-        appear. Refcounting struct process is also what makes waitpid's teardown
-        of a live PCB impossible rather than merely unlikely. Item 1's wait queue
-        is what makes "unlinked from every list" checkable.
-      As built: the scheduler holds one reference for all of its own pointers
-        (run queues, per-core current/previous/dead, the task list, the armed
-        sleep_timer) and drops it in cleanup_dead_task once the task is off all of
-        them. main_task, a queued wait_entry, a mutex's owner and an rwsem's
-        writer each hold their own. The last put checks task_on_any_list() in
-        lockdep and test builds.
-        A process is held by the table until it is reaped, by its task until that
-        is freed, and by every open vnode under /proc/<pid>. Its slot is
-        pid % PROCESS_TABLE_SIZE, so process_find(pid) is one probe. Pids count up
-        to PROCESS_PID_MAX and wrap past init's, skipping any id that a process
-        not yet freed has as its pid, group or session.
-        Thread ids (Phase 5 item 1) can share alloc_pid_locked.
-
   12. Per-CPU exception stacks [DONE]                                  (IMP-010)
-      Effort: S-M | Unlocks: stack overflow becomes a diagnosable fault
-      Scope: allocate a small per-core exception stack and switch SP_EL1 to it on
-        entry for aborts, keeping the syscall path on the task stack so syscall
-        handlers can still block. Detect "fault address is within one page below a
-        known task stack base" and report it as a stack overflow naming the
-        faulting task, rather than as a generic abort.
-      Done: a deliberately recursive kernel function prints a stack-overflow
-        report identifying the task, and nothing below the guard page is written.
-      Note: EL1 synchronous exceptions run on a 16 KB per-core stack
-        (el1_sync_handler in vector.S) with IRQs masked, so their handlers must
-        never sleep; EL0 entry and IRQs stay on the task stack. A nested entry
-        continues below the interrupted SP and halts the core when its slot has
-        less than EXCEPTION_NESTED_HEADROOM left, since the four slots are
-        adjacent with no guard between them. A fault address in the current
-        task's guard page panics as a stack overflow naming the task, and the
-        panic and kdb backtraces walk only frames inside known stacks.
-        `just crash-test` boots a deliberate recursion and checks the report.
-
   13. Kernel threads and kernel timers [DONE]
-      Effort: M | Unlocks: writeback, periodic sweeps, protocol timeouts; the
-        tickless half of Phase 7 item 10
-      Scope: kthread_create(fn, arg) returning a handle, with stop and join and
-        an optional core to stay on. A timer queue of (deadline, callback)
-        entries per core, with deadlines as absolute counter values; task
-        sleeps and wait-queue timeouts become its users. The 100 Hz tick
-        stays (tickless is Phase 7 item 10), but the timer is programmed for
-        the earlier of the next tick and the next deadline.
-      Done: a test starts a kernel thread with an argument, stops it and joins
-        it; a callback armed for 1 ms runs within a millisecond of its
-        deadline instead of at the next tick.
-      Note: kernel timers (core/ktimer.h) sit on a sorted queue per core, armed
-        on the core that calls ktimer_arm, and run in that core's timer
-        interrupt with IRQs masked, so a callback must not sleep. ktimer_cancel
-        returns only once the callback is not running on another core, so the
-        timer may then be freed. The tick is stepped on absolute compare values
-        (cntp_cval), so a late handler no longer delays every tick after it.
-        Every task carries a sleep_timer, which replaced the global sleep queue
-        and its drain in sched_schedule: sleeps and wait-queue timeouts end
-        within about a millisecond after their deadline, never before it,
-        instead of at the next tick. Their deadlines are still in ms, rounded
-        up by sched_deadline and converted at the timer by timer_ms_to_ticks.
-        Kernel threads (sched/kthread.h) are joined exactly once, and the
-        handle is reference counted so it outlives the task. kthread_stop
-        wakes only kthread_sleep_ms; a thread blocked anywhere else sees the
-        stop when that wait ends. kthread_create refuses a core that is not
-        online. A pinned thread is queued on its own core whoever wakes it.
-        A sleep that ends on a busy core leaves it its slice until the tick,
-        unless an idle core can take the sleeper (item 14). Kernel tasks
-        (pid 0) are never stolen by another core's balancing, but a wakeup
-        queues an unpinned one on the waker's core. The tests are the Kernel
-        Timers and Kernel Threads suites.
-
   14. IPI layer and the reschedule IPI [DONE]
-      Effort: S | Unlocks: prompt cross-core wakeups; tickless idle; supervisor
-        pings; stopping the other cores for kdb
-      Scope: name the SGIs (panic, reschedule, call-function, ping) and
-        dispatch them through one table; sched_unblock kicks an idle core when
-        it queues work; smp_call(core, fn, arg) runs a function on another
-        core and can wait for it.
-      Done: a task woken while another core idles starts running there without
-        waiting for that core's tick; a test measures wake-to-run latency
-        across cores and the tick no longer bounds it.
-      Note: core/ipi.h. The four SGIs are rows of the IRQ table like any other
-        interrupt, so /proc/interrupts counts them. Whatever makes a task
-        runnable (a wakeup, fork, a sleep's end) kicks one idle core: the
-        queue's own, or else any other if the task has a pid, since only those
-        may be stolen. An unpinned kernel task woken on a busy core still
-        waits there for the tick.
-        A core flags that it wants work before it searches the queues, so a
-        waker either has its task found or finds the flag. A task can be woken
-        before its old core has finished leaving it, when nobody may take it
-        yet; that core then repeats the kick as it lets go. The IPI suite
-        forces that case, and measures wake to run: about 50 us in QEMU, where
-        waiting for the tick took 7 ms.
-        smp_call refuses a caller with IRQs masked or a spinlock held, as two
-        such cores could wait on each other for good. smp_call_start is the
-        half that does not wait, and is allowed anywhere. ipi_ping is for the
-        supervisor (Phase 3 item 15).
-        An IPI is an ordinary IRQ and cannot reach a core that has interrupts
-        masked: the panic IPI does not stop a core spinning on an irqsave
-        lock. Phase 6 item 9 is where that limit is lifted.
-
   15. A device model with teardown and managed resources [DONE]       (V2 seed)
-      Effort: M | Unlocks: drivers that can be stopped and restarted; several
-        instances of one driver; the cell ledger
-      Scope: allocate struct device and keep it for the device's life; probe
-        every matching devicetree node; give struct device_driver a remove()
-        that is probe()'s inverse; acquire a device's MMIO mapping, IRQ line,
-        memory and timers through devm_* calls that record each one on the
-        device and release them, in reverse, on remove or on a failed probe.
-      Done: a test unbinds and rebinds a driver, and /proc/interrupts and
-        /proc/meminfo read the same before and after.
-      As built: each enabled devicetree node a driver is offered gets a struct
-        device that is never freed; the core drivers' come from a static pool,
-        since they probe before there is an allocator. A device records up to
-        DEVICE_MAX_RESOURCES things its driver took through devm_* calls: MMIO,
-        an IRQ line, memory, a timer, or an undo call. device_unbind runs the
-        driver's remove and then releases them, last first; a failed probe
-        releases them too. free_irq waits for a handler that is still running.
-        The SD and watchdog drivers have a remove; the test unbinds the SD
-        driver under the mounted root and binds it again. gpio, mailbox, gic
-        and uart have none, as the kernel calls into them at any time, and stay
-        bound. The record is the resource ledger of vision.txt V2 (b).
-
   16. Block requests as objects [DONE]                                (V2 seed)
-      Effort: S-M | Unlocks: requests that can be counted, timed out, failed
-        and replayed; read-ahead and asynchronous writeback later
-      Scope: a struct block_request (device, operation, first block, count,
-        buffer, status, completion) submitted through one entry point per
-        device and kept on a per-device in-flight list until it completes;
-        today's synchronous callers submit and wait.
-      Done: /proc shows each device's requests in flight; a fault-injected
-        failure of one request returns -EIO to its caller and leaves the list
-        empty.
-      Depends: item 5 (the cache is the main submitter).
-      As built: block_submit is the one way to a driver, whose submit calls
-        block_complete when it is done, before returning or later. block_read
-        and block_write submit and wait. The SD driver still does one transfer
-        at a time, in the submitter's own context, under sd_op_mutex; requests
-        waiting for that are on the list too. /proc/block shows the list, with
-        each request's age. Phase 6 item 4 needs exactly that list twice: to
-        drain a cell on quiesce, and as the intent journal it replays after a
-        restart.
-
   17. Sampled guard-page allocator [DONE]                             (V3 seed)
-      Effort: M | Unlocks: overflows and use-after-free caught at the access,
-        in release builds
-      Scope: a small pool of pages whose neighbours are unmapped; one
-        allocation in N from the slab and the heap is served from it, placed
-        against the edge of its page; freeing unmaps the page and holds it
-        back for a while. A fault on a pool address is reported with the
-        faulting PC and the call sites of the allocation and of the free.
-      Done: a deliberate one-byte overflow and a deliberate use-after-free in
-        a test each fault at the offending instruction, and the report names
-        who allocated and who freed; `bench` stays within its run-to-run
-        noise with sampling on.
-      Note: the mechanism is in the tree: the linear map covers RAM with 4 KB
-        pages (map_linear_gb in mm/mmu.c), and kstack_alloc already unmaps a
-        guard page from it. The heap's redzone is checked in heap_free and the
-        slab's free canary when the object is next handed out, so both report
-        after the damage and neither names the writer. The A72 has no MTE,
-        which leaves page permissions as the only detector that fires AT the
-        access. That is the detection half of "corruption caught at the
-        moment it happens" (Phase 6 item 5): arenas say who OWNS a page, and
-        only a fault says who touched it.
-        As built: mm/guard_pool.h. 31 object pages alternate with unmapped ones
-        in a 64-page block. slab_alloc and heap_malloc offer it every request
-        of up to a page, and it takes about one in 1024. An object ends at its
-        page's end, rounded up to 16 bytes; damage to the slack, which cannot
-        fault, is found when the object is freed. A freed page waits behind
-        every other free one, and below 7 free pages nothing is sampled. The
-        fault is reported before the exception table is searched, so a user
-        copy that overruns a kernel object is caught too. `just crash-test
-        heap` checks the panic.
 
 
 ================================================================================
@@ -638,24 +252,6 @@ before Phase 5 item 1. The rest (1, 2, 3, 4, 7, 8) is independent of these.
         in pi4-boot/ before building on it.
 
    6. Syscall tracing (strace-lite) + kernel log levels [DONE]        (V1 seed)
-      Effort: S-M | Unlocks: debugging userspace without a debugger
-      Scope: an opt-in trace of syscall entry/exit per process; runtime log levels.
-      Done: you can see why a ported program fails without adding printfs.
-      Depends: Phase 2 item 8 (the ring).
-      Note: writing 1 to /proc/<pid>/trace makes every syscall of that process
-        two binary records in the Phase 2 item 8 ring, entry and exit
-        (core/syscall_trace.h); fork passes the setting on. Path arguments are
-        copied into the entry record, every other argument is its register's
-        value, and the text is made when the log is read. `strace cmd` is the
-        tool. The controls are procfs files so that no syscall number is added
-        ahead of item 10.
-        The trace shares one 64 KB ring with the kernel's messages, at about
-        100 bytes a call, so some 600 traced calls push the boot log out: the
-        split by event rate is item 13's. A /proc/kmsg reader that is overtaken
-        gets a "(records lost" line at the gap, and strace passes it on.
-        /proc/loglevel (err, warn, info, debug) replaces CONFIG_DEBUG_LOG. It
-        decides what the console shows; the ring keeps info and up regardless,
-        and debug only while the level asks for it.
 
    7. eventfd / timerfd / signalfd
       Effort: S-M | Unlocks: clean event loops
@@ -783,6 +379,9 @@ before Phase 5 item 1. The rest (1, 2, 3, 4, 7, 8) is independent of these.
         vision.txt budgets overhead but not retention; how many seconds of
         history survive is the other half of "no failure is ever
         unexplained", so it gets a number too.
+        Today printk and the syscall trace share one 64 KB ring under a
+        spinlock. A traced call takes about 100 bytes of it, so some 600 of
+        them push the boot log out.
 
   14. Crash-persistent recorder backing + reboot forensics                  (V1)
       Effort: M | Unlocks: the black box — pre-crash history, post-crash
@@ -802,6 +401,8 @@ before Phase 5 item 1. The rest (1, 2, 3, 4, 7, 8) is independent of these.
         CRC are what make this trustworthy. Until the V4 warden exists, a
         wild kernel write can still corrupt the region; that known gap is the
         warden's justification, not a reason to wait for it.
+        The panic report is not in the ring: panic.c prints it without
+        printk, so it has to be recorded before /proc/lastcrash can show it.
         Was Phase 6 item 2.
 
   15. The supervisor core                                                   (V1)
@@ -998,7 +599,8 @@ Goal: Use the hardware fully and safely.
         process_current() reads process_table[t->pid] lock-free (safe only
         because a task's own process cannot exit under it), signal delivery
         wakes p->main_task, and signal state lives on the process, not the task.
-        TPIDR_EL0 is not saved across switches yet.
+        TPIDR_EL0 is not saved across switches yet. Thread ids can come from
+        alloc_pid_locked (sched/process.c), which skips every id in use.
 
    2. Futexes -> a real pthreads library
       Effort: L | Depends: Phase 5 item 1 (threads), Phase 2 item 1 (wait queue);
@@ -1046,8 +648,9 @@ Goal: Use the hardware fully and safely.
       Note: the kernel already sets PXN/UXN and enforces per-segment permissions,
         and user mappings are already W^X: ELF code is RO+X; data, stack and
         anonymous mmaps are UXN; PROT_EXEC does not exist. .rodata shares the
-        executable text segment (user/user.ld). The A72 has no PAN (Phase 2
-        item 7).
+        executable text segment (user/user.ld). The A72 has no PAN, so the
+        range check, the pointer mask (arch/uaccess.c) and the ldtr/sttr
+        copies are the only guard against a stray kernel access to user memory.
 
    6. Multi-user: uid/gid + a permission model
       Effort: L | Unlocks: login, real access control
@@ -1329,6 +932,13 @@ Promote an item into a phase when something depends on it.
 
   - seccomp-style syscall filtering. Long-term, and it wants the
       privilege model from Phase 5 first.
+
+  - Splitting fat32_lock into an rwsem, so that cached reads run side by
+      side (the SD driver does one transfer at a time regardless). Three
+      things stand in the way. An rwsem is not recursive, and dropping a
+      vnode's last reference under the lock calls release, which takes it
+      again. Every lookup can change the fat32_nodes list. Every read moves
+      its file's chain cursor.
 
   - RCU for read-mostly state. Was half of Phase 5 item 4; wants a
       contention number from that item's counters that a seqlock cannot fix.
