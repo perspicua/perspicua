@@ -115,12 +115,18 @@ Structure Order:
 --------------------------------------------------------------------------------
 Group includes separated by a blank line:
 
-#include "own_header.h"
+#include "fs/vfs.h"        // The file's own header
 
-#include "uapi/syscall.h"  // Shared user/kernel headers
+#include <stddef.h>        // Compiler headers
+#include <stdint.h>
 
-#include "arch/mmu.h"      // Architecture specifics
+#include "stdio.h"         // The kernel's C library
+#include "string.h"
 
-#include "kernel/pmm.h"    // Other kernel subsystems
-#include "kernel/vfs.h"
+#include "uapi/errno.h"    // Shared user/kernel headers
+
+#include "arch/uaccess.h"  // Architecture specifics
+
+#include "core/lock.h"     // Other kernel subsystems
+#include "mm/pmm.h"
 ================================================================================

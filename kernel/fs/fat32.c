@@ -36,8 +36,8 @@ static struct fat32_fs current_fs;
 /*
  * Coarse filesystem lock. FAT32 does blocking SD I/O, so this must be a
  * sleeping mutex (a spinlock can't be held across sched_schedule()). It is recursive
- * because a read/write already holding it can re-enter write_page via the page
- * cache eviction path.
+ * because dropping a vnode's last reference while holding it calls fat32_op_release,
+ * which takes it again.
  */
 static struct kmutex fat32_lock = KMUTEX_INIT;
 
@@ -2793,8 +2793,6 @@ static int fat32_op_stat(struct vfs_vnode *node, struct stat *buf)
 /*
  * Registered vnode ops. Each is a thin wrapper that serializes a FAT32 entry
  * point under fat32_lock; the internal helpers above assume the lock is held.
- * The lock is recursive so page-cache eviction can re-enter write_page while a
- * read/write already holds it.
  */
 static int fat32_op_read(struct vfs_file *file, void *buffer, size_t size, vfs_off_t *pos)
 {

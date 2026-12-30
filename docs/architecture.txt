@@ -138,6 +138,16 @@ Memory
   exhausted during a copy-on-write page fault, the kernel logs an OOM diagnostic
   and terminates the faulting process with SIGKILL to avoid unbounded fault loops.
 
+Exceptions and stacks
+  System calls, user faults and interrupts run on the current task's kernel
+  stack, so a system call can sleep. A fault in the kernel itself runs on a
+  16 KB per-core exception stack with IRQs masked (el1_sync_handler in
+  arch/vector.S), since the task's stack may be what overflowed; its handler must
+  never sleep. An unmapped guard page lies below each task's stack, and a fault
+  there panics as a stack overflow naming the task. The exception stacks have no
+  guard between them, so a nested fault with less than EXCEPTION_NESTED_HEADROOM
+  left halts its core.
+
 Scheduling and processes
   Per-core runqueues with round-robin selection. A woken task is queued ahead of
   new and preempted ones, and one an interrupt wakes preempts a busy core; the
@@ -162,7 +172,9 @@ Scheduling and processes
   sorted by absolute generic-timer count. The timer interrupt fires at the
   earlier of the 100 Hz tick and the first deadline and runs callbacks with
   IRQs masked. Kernel threads (sched/kthread.h) take an argument, can be
-  pinned to a core, and are stopped and joined through a handle.
+  pinned to a core, and are stopped and joined through a handle. Other cores
+  steal only user tasks; a wakeup queues an unpinned kernel task on the waker's
+  core.
   The hung-task detector (sched/hung_task.h) is a kernel thread that wakes once
   a second. It reports a task that has spent 10 s in an uninterruptible wait
   with no timeout, with its backtrace, and a core whose tick count stopped
@@ -171,7 +183,8 @@ Scheduling and processes
   itself does. It starts after the boot-time test suites: its task stays on the
   heap, and the heap suite's placement checks depend on the layout boot leaves.
   A task that becomes runnable kicks an idle core with an IPI, so it runs at
-  once rather than at that core's next tick; a busy core is left its slice. The
+  once rather than at that core's next tick. With every core busy, a task woken
+  by an interrupt preempts what that interrupted; any other waits its turn. The
   IPIs are named in core/ipi.h, which also has smp_call, to run a function on
   another core and wait for it.
   A process owns an address space, a file-descriptor table, and signal state;
@@ -190,21 +203,23 @@ Filesystems
   mount covers. What lookups found, missing names included, is kept in a small
   name cache, and every change to a directory goes through vfs_tree_mutex and
   drops what it made stale. FAT32 is the on-disk root and is serialized under a
-  sleeping mutex (recursive because page-cache eviction re-enters write_page).
+  sleeping mutex (recursive because dropping a vnode's last reference under it
+  calls release, which takes it again).
   devfs exposes device nodes (console, null, fb0, block devices); procfs exposes
   kernel state as text; pipes round out the set. One page cache (fs/pagecache.h)
   holds every cached byte of disk: a file's pages, and a block device's pages for
-  the FAT, directories and raw /dev access, on one LRU under one 4 MB cap. File
+  the FAT, directories and raw /dev access, on one LRU under one 32 MB cap. File
   data is read straight from the card into the file's page, so it is cached once.
   Device-page writes go through to the card before they return, so the card is
   never behind the cache. A page is pinned while a caller holds it; eviction
   takes only clean, unpinned pages and never writes back, so it is safe under a
   filesystem's lock. All disk I/O is a struct block_request handed to the block
   layer (driver/block.h), which keeps it on its device's in-flight list, shown in
-  /proc/block, until the driver completes it. A request that leaves its device
-  fails with -EIO before the driver sees it, since block numbers are often worked
-  out from untrusted disk contents. FAT32 keeps a cursor into each open file's
-  cluster chain, so reading a file in order walks each link once.
+  /proc/block, until the driver completes it. The SD driver does one transfer at
+  a time, so requests waiting for it are on that list too. A request that leaves
+  its device fails with -EIO before the driver sees it, since block numbers are
+  often worked out from untrusted disk contents. FAT32 keeps a cursor into each
+  open file's cluster chain, so reading a file in order walks each link once.
 
 Kernel log
   printk writes each message to a 64 KB ring of records (core/klog.h) before it
@@ -223,6 +238,8 @@ Drivers and interrupts
   struct device (driver/device.h), which records the registers, IRQ lines,
   memory and timers the driver takes for it. A driver with a remove hook can be
   unbound while the kernel runs, which gives all of them back, and bound again.
+  SD and the watchdog have one; the kernel calls into gpio, mailbox, gic and uart
+  at any time, so those stay bound.
   The UART is the serial console and is decoupled from
   the tty (the tty registers callbacks with it). The framebuffer
   stack is fb (mailbox-allocated surface) -> graphics (primitives) -> fb_console
@@ -241,8 +258,10 @@ The user/kernel boundary
   layouts in uapi/. Kernel code never trusts a user pointer: the uaccess helpers
   (arch/uaccess.c, uaccess.S) check the range and copy with fault fixup, so a bad
   pointer returns an error instead of faulting the kernel. Only the copy itself
-  decides whether a pointer was good. A file read copies straight from its cache
-  page to user memory; pipes and ttys go through a kernel buffer.
+  decides whether a pointer was good; syscall_validate_user_buffer is a hint, for
+  calls that would lose data by failing late. A file read copies straight from
+  its cache page to user memory. File writes, pipes and ttys go through a kernel
+  buffer; the last two move bytes under a spinlock, where a user copy is refused.
 
 
 ================================================================================
