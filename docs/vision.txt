@@ -127,10 +127,12 @@ V2. CELLS  (restartable subsystems)
     cell, revokes the ledger, reinitializes from scratch, and replays a
     small intent journal. Crash-only design, applied inside the kernel: a
     cell's recovery path IS its boot path, so recovery is tested every boot.
-    First cell: the block/SD driver — it has real hardware faults (yank the
-    card mid-I/O), a natural quiesce point (block.c's read and write entry
-    points), and a bounded ledger. The USB and network stacks (order.txt
-    Phase 7) are built AS cells from birth, never retrofitted.
+    First cell: the ramdisk, where the protocol is debugged with injected
+    faults and no hardware (order.txt Phase 6 item 4). Then the block/SD
+    driver — it has real hardware faults (yank the card mid-I/O), a natural
+    quiesce point (block_submit, the one way to a driver), and a bounded
+    ledger. The USB and network stacks (order.txt Phase 7) are built AS
+    cells from birth, never retrofitted.
 
 V3. THE INVARIANT ENGINE AND TIME TRAVEL
     lockdep generalized: subsystems DECLARE invariants ("no page is both in

@@ -190,11 +190,12 @@ Filesystems
   mount covers. What lookups found, missing names included, is kept in a small
   name cache, and every change to a directory goes through vfs_tree_mutex and
   drops what it made stale. FAT32 is the on-disk root and is serialized under a
-  sleeping mutex (recursive because page-cache eviction re-enters write_page).
+  sleeping mutex (recursive because dropping a vnode's last reference under it
+  calls release, which takes it again).
   devfs exposes device nodes (console, null, fb0, block devices); procfs exposes
   kernel state as text; pipes round out the set. One page cache (fs/pagecache.h)
   holds every cached byte of disk: a file's pages, and a block device's pages for
-  the FAT, directories and raw /dev access, on one LRU under one 4 MB cap. File
+  the FAT, directories and raw /dev access, on one LRU under one 32 MB cap. File
   data is read straight from the card into the file's page, so it is cached once.
   Device-page writes go through to the card before they return, so the card is
   never behind the cache. A page is pinned while a caller holds it; eviction

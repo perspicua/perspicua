@@ -751,8 +751,8 @@ before Phase 5 item 1. The rest (1, 2, 3, 4, 7, 8) is independent of these.
         hand-written cases of test_fat32_corrupt.c. The UBSan half is done:
         CONFIG_UBSAN, a CI entry that runs the suites under it, and
         `just crash-test ubsan` to prove that a check panics. The fuzzer
-        remains. Everything stays on the target, as testing.txt has it: no
-        host-side harness.
+        remains. It runs on the target, as testing.txt has it for everything
+        but the C library: no host-side harness.
 
   13. The unified trace ring ("the flight recorder")                        (V1)
       Effort: L | Unlocks: every later pillar; every future debugging session
@@ -933,7 +933,7 @@ nowhere to mount; 7; 8; the rest of 9. Item 2 is folded into item 1.
         here. This item was "COW and reclaim refinements"; its demand-zero
         pages and stack growth are item 3's, which leaves reclaim, and the
         victim policy item 3 makes necessary. The page cache is capped at
-        PAGECACHE_MAX_PAGES, 1024 pages (4 MB) of file and device pages
+        PAGECACHE_MAX_PAGES, 8192 pages (32 MB) of file and device pages
         together, whatever the board's RAM.
         This file plans no swap, so reclaim means dropping clean cache pages,
         and past that the only thing left to free is a process.

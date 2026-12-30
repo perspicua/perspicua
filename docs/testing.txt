@@ -10,7 +10,8 @@ THE MODEL
 There is no separate test binary and no host-side unit framework — the system
 tests itself on the target (QEMU, or real hardware), printing assertions to the
 serial console, and the harness reads that console output to decide pass or
-fail. Tests run in two phases.
+fail. The one exception is `just host-libc-test` (below), which checks the C
+library on the host. Tests on the target run in two phases.
 
 KERNEL PHASE. Compiled INTO the kernel, gated behind CONFIG_TESTS, run at boot:
 before init starts, except the post-init suites, which run just after it is
@@ -66,6 +67,20 @@ RUNNING THE TESTS
                          which RAM pages kept the last boot's pattern, then
                          hangs until the watchdog resets the board; the test
                          checks the second boot's report.
+
+  just boot-test         Build the kernel that ships, with no test code in it,
+                         into build-boot/ and boot it headless in QEMU via
+                         scripts/run_boot_test.sh. Passes once the shell's
+                         banner appears; a panic or 60 s without it (just's
+                         boot_timeout) fails. Test-only code could otherwise
+                         hide a boot failure.
+
+  just host-libc-test    Build libc/src (printf, string, stdlib, ctype) for the
+                         host and compare it with the host's libc over
+                         generated inputs, via scripts/host_libc_test.sh.
+                         Needs a host C compiler, but no QEMU.
+
+CI runs both of these, and the crash tests, beside `just test`.
 
 Override configuration the same way as a normal build, e.g.:
   just cmake_args="-DCONFIG_SMP=OFF -DCONFIG_LOCKDEP=OFF" test
